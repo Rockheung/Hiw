@@ -207,6 +207,7 @@ struct PlayerLayer: NSViewRepresentable {
     @Published var converting = false
     @Published var undecodable = false   // 이 Mac 이 디코딩하지 못하는 코덱 → 프록시 필요
     @Published var convertError: String?
+    @Published var loop = true         // 반복 재생 (끝에 닿으면 처음부터)
     @Published var ownMode = false     // true: 직접 그린 프레임 표시, false: AVPlayerView (재생 중)
     @Published var natural = CGSize(width: 16, height: 9)
     @Published var xf = CGAffineTransform.identity
@@ -225,6 +226,7 @@ struct PlayerLayer: NSViewRepresentable {
     private var dir = 0                // 최근 스와이프/이동 방향
     private var soft: SoftFrameSource?        // AVFoundation 이 못 여는 영상용 ffmpeg 소프트웨어 디코더
     private var playTimer: Timer?
+    private var endObserver: NSObjectProtocol?
     private var poller: Timer?
     private var pollDeadline = Date.distantPast
 
@@ -235,6 +237,9 @@ struct PlayerLayer: NSViewRepresentable {
         output = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
         item.add(output)
         player = AVPlayer(playerItem: item)
+        endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.didPlayToEnd() }
+        }
         Task {
             if let tr = try? await asset.loadTracks(withMediaType: .video).first {
                 if let size = try? await tr.load(.naturalSize), let t = try? await tr.load(.preferredTransform) {
@@ -282,6 +287,20 @@ struct PlayerLayer: NSViewRepresentable {
             else if r == nil { problem = "AVFoundation 이 이 파일을 읽지 못했습니다" }
             else if keyframes.isEmpty { problem = "키프레임을 찾지 못했습니다" }
             else if r!.invalid > 0 { problem = "타임스탬프가 깨진 키프레임 \(r!.invalid)개 제외됨" }
+        }
+    }
+
+    deinit { if let o = endObserver { NotificationCenter.default.removeObserver(o) } }
+
+    /// 재생이 끝에 닿았을 때: 반복이 켜져 있으면 처음부터 다시 재생, 아니면 끝에서 정지.
+    private func didPlayToEnd() {
+        guard loop else { stopPlayTimer(); return }
+        player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.loop else { return }
+                self.player.play()
+                if self.soft != nil { self.startPlayTimer() }
+            }
         }
     }
 
@@ -497,7 +516,9 @@ struct VideoDetail: View {
             }
             HStack { Text(m.loading ? "키프레임 스캔 중…" : "키프레임 \(m.keyframes.count)개").font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                Text("←/→ 키프레임  F/⇧F 프레임  R 회전  space 재생").font(.caption).foregroundStyle(.secondary)
+                Button { m.loop.toggle() } label: { Image(systemName: "repeat") }
+                    .buttonStyle(.plain).foregroundStyle(m.loop ? Color.accentColor : Color.secondary).help("반복 재생 (L)")
+                Text("←/→ 키프레임  F/⇧F 프레임  R 회전  L 반복  space 재생").font(.caption).foregroundStyle(.secondary)
             }.padding(.horizontal, 8).padding(.top, 4)
             ScrollViewReader { proxy in
                 ScrollView(.horizontal) {
@@ -522,6 +543,7 @@ struct VideoDetail: View {
             case 126: m.jump(-1)
             case 125: m.jump(1)
             case 49: m.toggle()
+            case 37: m.loop.toggle()                             // L: 반복 재생
             default: return false
             }
             return true
