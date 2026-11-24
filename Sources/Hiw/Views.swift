@@ -497,7 +497,7 @@ struct VideoDetail: View {
             }
             HStack { Text(m.loading ? "키프레임 스캔 중…" : "키프레임 \(m.keyframes.count)개").font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                Text("←/→ 키프레임  ⇧←/⇧→ 1프레임  space 재생").font(.caption).foregroundStyle(.secondary)
+                Text("←/→ 키프레임  F/⇧F 프레임  R 회전  space 재생").font(.caption).foregroundStyle(.secondary)
             }.padding(.horizontal, 8).padding(.top, 4)
             ScrollViewReader { proxy in
                 ScrollView(.horizontal) {
@@ -512,10 +512,13 @@ struct VideoDetail: View {
             }
         }
         .onKey { code, mods in
+            guard mods.intersection([.command, .control, .option]).isEmpty else { return false }
             let shift = mods.contains(.shift)
             switch code {
-            case 123: shift ? m.step(-1) : m.jump(-1)
-            case 124: shift ? m.step(1) : m.jump(1)
+            case 3: m.step(shift ? -1 : 1)                       // F / ⇧F: 다음 / 이전 프레임
+            case 123, 124:                                       // ←/→: 키프레임 (⇧ 조합은 사용하지 않음)
+                if shift { return false }
+                m.jump(code == 124 ? 1 : -1)
             case 126: m.jump(-1)
             case 125: m.jump(1)
             case 49: m.toggle()
