@@ -1,0 +1,601 @@
+import SwiftUI
+import AVKit
+import UniformTypeIdentifiers
+
+struct MediaItem: Identifiable, Hashable {
+    let url: URL
+    let isVideo: Bool
+    var id: URL { url }
+}
+
+func scan(_ urls: [URL]) -> [MediaItem] {
+    var out: [MediaItem] = []
+    func add(_ u: URL) {
+        guard let t = UTType(filenameExtension: u.pathExtension) else { return }
+        if t.conforms(to: .movie) || t.conforms(to: .video) { out.append(.init(url: u, isVideo: true)) }
+        else if t.conforms(to: .image) { out.append(.init(url: u, isVideo: false)) }
+    }
+    for u in urls {
+        var isDir: ObjCBool = false
+        FileManager.default.fileExists(atPath: u.path, isDirectory: &isDir)
+        if isDir.boolValue {
+            let e = FileManager.default.enumerator(at: u, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+            while let f = e?.nextObject() as? URL { add(f) }
+        } else { add(u) }
+    }
+    return out.sorted { $0.url.path.localizedStandardCompare($1.url.path) == .orderedAscending }
+}
+
+struct ContentView: View {
+    @State private var items: [MediaItem] = []
+    @State private var opened: MediaItem?
+    @State private var showURI = false
+    @State private var uri = ""
+    @State private var error: String?
+
+    var body: some View {
+        Group {
+            if let m = opened {
+                DetailView(item: m, items: items, onClose: { opened = nil }, onNav: { opened = $0 })
+            } else if items.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "photo.on.rectangle.angled").font(.system(size: 48))
+                    Text("폴더/파일을 드롭하거나 ⌘O").foregroundStyle(.secondary)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 6)], spacing: 6) {
+                        ForEach(items) { it in
+                            GridCell(item: it).onTapGesture(count: 2) { opened = it }
+                        }
+                    }.padding(6)
+                }
+            }
+        }
+        .frame(minWidth: 800, minHeight: 560)
+        .onAppear {
+            let args = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-") }.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
+            guard !args.isEmpty else { return }
+            items = scan(args)
+            if args.count == 1, items.count == 1 { opened = items.first }
+        }
+        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+            Task {
+                var urls: [URL] = []
+                for p in providers {
+                    if let d = try? await p.loadItem(forTypeIdentifier: "public.file-url") as? Data,
+                       let u = URL(dataRepresentation: d, relativeTo: nil) { urls.append(u) }
+                }
+                items = scan(urls); opened = nil
+            }
+            return true
+        }
+        .toolbar {
+            Button("열기") { open() }.keyboardShortcut("o")
+            Button("URI…") { showURI = true }.keyboardShortcut("l")
+        }
+        .alert("URI 열기", isPresented: $showURI) {
+            TextField("smb://host/share/dir, file://…, ~/Movies", text: $uri)
+            Button("열기") { openURI() }
+            Button("취소", role: .cancel) {}
+        } message: { Text("Finder 가 해석하는 경로/URI") }
+        .alert("실패", isPresented: .constant(error != nil)) { Button("확인") { error = nil } } message: { Text(error ?? "") }
+    }
+
+    func openURI() {
+        let input = uri
+        Task {
+            do { items = scan([try await URIResolver.resolve(input)]); opened = nil }
+            catch { self.error = error.localizedDescription }
+        }
+    }
+
+    func open() {
+        let p = NSOpenPanel()
+        p.canChooseDirectories = true; p.canChooseFiles = true; p.allowsMultipleSelection = true
+        if p.runModal() == .OK { items = scan(p.urls); opened = nil }
+    }
+}
+
+struct GridCell: View {
+    let item: MediaItem
+    @State private var img: NSImage?
+    var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            Rectangle().fill(.quaternary)
+            if let img { Image(nsImage: img).resizable().scaledToFill() }
+            if item.isVideo { Image(systemName: "play.fill").padding(4).background(.black.opacity(0.5), in: Circle()).padding(4) }
+        }
+        .aspectRatio(1, contentMode: .fit).clipped()
+        .task(id: item.url) { img = await ThumbCache.shared.gridThumb(item.url) }
+        .help(item.url.lastPathComponent)
+    }
+}
+
+// MARK: - Detail
+
+struct DetailView: View {
+    let item: MediaItem
+    let items: [MediaItem]
+    let onClose: () -> Void
+    let onNav: (MediaItem) -> Void
+
+    func go(_ d: Int) {
+        let i = items.firstIndex(of: item)
+        guard let i, items.indices.contains(i + d) else { return }
+        onNav(items[i + d])
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button { onClose() } label: { Label("목록", systemImage: "chevron.left") }.keyboardShortcut(.escape, modifiers: [])
+                Text(item.url.lastPathComponent).lineLimit(1)
+                Spacer()
+            }.padding(8)
+            if item.isVideo { VideoDetail(url: item.url, onConverted: { onNav(MediaItem(url: $0, isVideo: true)) }).id(item.url) }
+            else { ImageDetail(url: item.url).id(item.url) }
+        }
+        .onKey { code, _ in
+            guard !item.isVideo, code == 123 || code == 124 else { return false }
+            go(code == 124 ? 1 : -1); return true
+        }
+        .onSwipe(enabled: !item.isVideo) { d in go(d) }
+    }
+}
+
+struct ImageDetail: View {
+    let url: URL
+    @State private var img: NSImage?
+    var body: some View {
+        Group {
+            if let img { Image(nsImage: img).resizable().scaledToFit() } else { ProgressView() }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task { img = await Task.detached { NSImage(contentsOf: url) }.value }
+    }
+}
+
+struct PlayerLayer: NSViewRepresentable {
+    let player: AVPlayer
+    func makeNSView(context: Context) -> AVPlayerView {
+        let v = AVPlayerView(); v.player = player; v.controlsStyle = .none; return v
+    }
+    func updateNSView(_ v: AVPlayerView, context: Context) {}
+}
+
+@MainActor final class VideoModel: ObservableObject {
+    let url: URL
+    let asset: AVURLAsset
+    let player: AVPlayer
+    let output: AVPlayerItemVideoOutput
+    let display = FrameDisplay()
+    @Published var keyframes: [CMTime] = []
+    @Published var current = -1
+    @Published var shown = -1          // 필름스트립 강조/스크롤 대상 (현재 시각 이하의 가장 가까운 키프레임)
+    @Published var loading = true
+    @Published var problem: String?
+    @Published var aspect: CGFloat = 16.0 / 9.0
+    @Published var converting = false
+    @Published var undecodable = false   // 이 Mac 이 디코딩하지 못하는 코덱 → 프록시 필요
+    @Published var convertError: String?
+    @Published var ownMode = false     // true: 직접 그린 프레임 표시, false: AVPlayerView (재생 중)
+    @Published var natural = CGSize(width: 16, height: 9)
+    @Published var xf = CGAffineTransform.identity
+
+    private var scrubTime = 0.0
+    private var lastScrub = Date.distantPast
+    private var duration = 0.0
+    private var frameDur = 1.0 / 30
+    private var origin = 0.0
+    private var tick: Int32 = 600
+    private var lastFrame = -1
+    private var seeking = false
+    private var pending: CMTime?
+    private var displayedIdx = -1      // 지금 직접 그리고 있는 프레임
+    private var wanted = -1            // 가장 최근에 요청한 프레임
+    private var dir = 0                // 최근 스와이프/이동 방향
+    private var soft: SoftFrameSource?        // AVFoundation 이 못 여는 영상용 ffmpeg 소프트웨어 디코더
+    private var playTimer: Timer?
+    private var poller: Timer?
+    private var pollDeadline = Date.distantPast
+
+    init(url: URL) {
+        self.url = url
+        asset = AVURLAsset(url: url)
+        let item = AVPlayerItem(asset: asset)
+        output = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+        item.add(output)
+        player = AVPlayer(playerItem: item)
+        Task {
+            if let tr = try? await asset.loadTracks(withMediaType: .video).first {
+                if let size = try? await tr.load(.naturalSize), let t = try? await tr.load(.preferredTransform) {
+                    natural = size; xf = t
+                    let d = size.applying(t)
+                    if abs(d.height) > 0 { aspect = max(0.3, min(abs(d.width / d.height), 4)) }
+                }
+                if let fd = try? await tr.load(.minFrameDuration), fd.isNumeric, fd.seconds > 0 { frameDur = fd.seconds }
+                else if let r = try? await tr.load(.nominalFrameRate), r > 0 { frameDur = Double(1 / r) }
+                if let ts = try? await tr.load(.naturalTimeScale), ts > 0 { tick = ts }
+                if let dec = try? await tr.load(.isDecodable), dec == false {
+                    var codec = "알 수 없는"
+                    if let fd = (try? await tr.load(.formatDescriptions))?.first {
+                        let c = CMFormatDescriptionGetMediaSubType(fd)
+                        codec = String(bytes: [UInt8((c >> 24) & 255), UInt8((c >> 16) & 255), UInt8((c >> 8) & 255), UInt8(c & 255)], encoding: .ascii) ?? codec
+                    }
+                    undecodable = true
+                    problem = "이 Mac 은 이 영상의 코덱(\(codec))을 디코딩하지 못해 재생·프레임 표시가 불가능합니다"
+                }
+            }
+            if let d = try? await asset.load(.duration).seconds, d.isFinite { duration = d }
+            if undecodable {
+                // AVFoundation 으론 불가 → ffmpeg 소프트웨어 디코딩 (소리·시계는 AVPlayer 가 담당)
+                do {
+                    let sfs = try await SoftFrameSource.make(url: url)
+                    frameDur = sfs.frameDur; origin = sfs.origin; duration = sfs.duration
+                    keyframes = sfs.keyframes.map { CMTime(seconds: $0, preferredTimescale: 90000) }
+                    natural = CGSize(width: sfs.outW, height: sfs.outH); xf = .identity
+                    aspect = max(0.3, min(CGFloat(sfs.outW) / CGFloat(sfs.outH), 4))
+                    sfs.onFrames = { [weak self] in DispatchQueue.main.async { self?.softTick() } }
+                    soft = sfs
+                    loading = false
+                    problem = "이 Mac 은 이 코덱을 디코딩하지 못해 ffmpeg 소프트웨어 디코딩으로 표시합니다 (최대 1600폭, 처음 지나가는 구간은 느릴 수 있음)"
+                    present(0, dir: 0)
+                    return
+                } catch {
+                    problem = "소프트웨어 디코딩도 실패했습니다: \(error.localizedDescription)"
+                }
+            }
+            let r = try? await Keyframes.times(of: asset)
+            keyframes = r?.times ?? []
+            origin = (keyframes.first?.seconds ?? 0).truncatingRemainder(dividingBy: frameDur)
+            loading = false
+            if undecodable { /* 위에서 설정한 메시지 유지 */ }
+            else if r == nil { problem = "AVFoundation 이 이 파일을 읽지 못했습니다" }
+            else if keyframes.isEmpty { problem = "키프레임을 찾지 못했습니다" }
+            else if r!.invalid > 0 { problem = "타임스탬프가 깨진 키프레임 \(r!.invalid)개 제외됨" }
+        }
+    }
+
+    // MARK: 프레임 격자
+    private func idx(at t: Double) -> Int { Int(floor((t - origin) / frameDur + 1e-6)) }
+    private func midTime(_ i: Int) -> CMTime {
+        let mid = origin + (Double(i) + 0.5) * frameDur       // CMTime(seconds:) 는 내림 → 프레임 중앙을 정확한 틱으로
+        return CMTime(value: Int64((mid * Double(tick)).rounded()), timescale: tick)
+    }
+    private var maxIdx: Int { max(0, Int(((duration - origin) / frameDur + 1e-6).rounded(.down)) - 1) }
+    /// 지금 보이는(또는 가장 최근에 요청한) 시각
+    private func currentSeconds() -> Double {
+        if ownMode, wanted >= 0 { return origin + (Double(wanted) + 0.5) * frameDur }
+        return player.currentTime().seconds
+    }
+
+    // MARK: 표시: 요청 → 시크 → 출력 폴링 → 방향 필터 → 직접 그리기
+    private func present(_ i0: Int, dir d: Int) {
+        let i = min(max(i0, 0), maxIdx)
+        player.pause()
+        wanted = i; dir = d
+        if let soft {                    // 소프트 경로: 조작 중에는 재생(소리)을 멈추고 캐시된 프레임만 그린다
+            stopPlayTimer()
+            soft.request(i, dir: d)
+            softTick()
+            return
+        }
+        pending = midTime(i)
+        if !seeking { drain() }
+        pollDeadline = Date().addingTimeInterval(1.5)
+        if poller == nil {
+            poller = Timer.scheduledTimer(withTimeInterval: 1.0 / 120, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.poll() }
+            }
+        }
+    }
+
+    private func poll() {
+        var disp = CMTime.zero
+        if let pb = output.copyPixelBuffer(forItemTime: player.currentTime(), itemTimeForDisplay: &disp), disp.isNumeric {
+            let i = idx(at: disp.seconds)
+            // 방향을 고려해 '지나온 프레임으로의 역행'이나 목표 너머의 프레임은 그리지 않고 이전 프레임을 유지한다.
+            let ok: Bool
+            if displayedIdx < 0 || dir == 0 { ok = (i == wanted) }
+            else if dir > 0 { ok = i >= displayedIdx && i <= wanted }
+            else { ok = i <= displayedIdx && i >= wanted }
+            if ok {
+                display.show(pb)
+                displayedIdx = i
+                ownMode = true
+                updateShown(seconds: disp.seconds)
+            }
+        }
+        if Date() > pollDeadline || (displayedIdx == wanted && !seeking) { poller?.invalidate(); poller = nil }
+    }
+
+    private func updateShown(seconds t: Double) {
+        var lo = 0, hi = keyframes.count
+        while lo < hi { let m = (lo + hi) / 2; if keyframes[m].seconds <= t + 0.001 { lo = m + 1 } else { hi = m } }
+        if lo - 1 >= 0, lo - 1 != shown { shown = lo - 1 }
+    }
+
+    /// 시크는 한 번에 하나만. 진행 중에 들어온 목표는 마지막 것만 남겨 이어서 수행.
+    private func drain() {
+        guard let t = pending else { seeking = false; return }
+        pending = nil; seeking = true
+        player.seek(to: t, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in self?.drain() }
+        }
+    }
+
+    // MARK: 입력
+    func seek(toKeyframe i: Int) {
+        guard keyframes.indices.contains(i) else { return }
+        current = i; shown = i; lastFrame = -1
+        present(Int(((keyframes[i].seconds - origin) / frameDur).rounded()), dir: 0)
+    }
+    /// 현재 키프레임 인덱스: 기억한 값 우선, 없으면(프레임 스텝/스크럽 후) 시각으로 ≤ 1ms 허용해 계산.
+    private func currentIndex() -> Int {
+        if current >= 0 { return current }
+        let now = currentSeconds() + 0.001
+        var lo = 0, hi = keyframes.count
+        while lo < hi { let m = (lo + hi) / 2; if keyframes[m].seconds <= now { lo = m + 1 } else { hi = m } }
+        return lo - 1   // -1 이면 첫 키프레임 이전
+    }
+    func jump(_ d: Int) {
+        guard !keyframes.isEmpty else { return }
+        let i = currentIndex()
+        var target = i + d
+        if current < 0, d < 0, i >= 0 { target = i }   // 키프레임 사이에 있을 때 '이전' = 바로 앞 키프레임
+        seek(toKeyframe: min(max(target, 0), keyframes.count - 1))
+    }
+    func step(_ n: Int) {
+        let base = ownMode && wanted >= 0 ? wanted : idx(at: player.currentTime().seconds)
+        current = -1; lastFrame = -1
+        present(base + n, dir: n > 0 ? 1 : -1)
+    }
+    // MARK: 소프트웨어 디코딩 경로
+    /// 정지/스크럽 중: 요청한 프레임이 캐시에 있으면 그린다. 없으면 이전 프레임 유지(디코딩이 끝나면 다시 호출됨).
+    private func softTick() {
+        guard let soft, wanted >= 0, player.timeControlStatus == .paused, wanted != displayedIdx else { return }
+        if let pb = soft.frame(wanted) {
+            display.show(pb)
+            displayedIdx = wanted; ownMode = true
+            updateShown(seconds: soft.time(of: wanted))
+        } else if dir != 0, let (j, pb) = soft.nearest(atOrBefore: wanted), j != displayedIdx,
+                  dir > 0 ? j > displayedIdx : j < displayedIdx {
+            // 목표 프레임은 아직 디코딩 중: 방향이 맞는 가장 가까운 프레임(보통 GOP 의 키프레임)을 먼저 보여 준다.
+            display.show(pb)
+            displayedIdx = j; ownMode = true
+            updateShown(seconds: soft.time(of: j))
+        }
+    }
+    private func startPlayTimer() {
+        guard playTimer == nil else { return }
+        playTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 120, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.playTick() }
+        }
+    }
+    private func stopPlayTimer() { playTimer?.invalidate(); playTimer = nil }
+    /// 재생 중: AVPlayer(오디오) 시계에 맞는 프레임을 그린다. 디코딩이 늦으면 이전 프레임 유지.
+    private func playTick() {
+        guard let soft else { return }
+        if player.timeControlStatus == .paused { stopPlayTimer(); return }
+        let i = min(max(idx(at: player.currentTime().seconds), 0), maxIdx)
+        wanted = i
+        soft.request(i, dir: 1)
+        if i != displayedIdx, let pb = soft.frame(i) {
+            display.show(pb); displayedIdx = i; ownMode = true
+            updateShown(seconds: soft.time(of: i))
+        }
+    }
+    func thumb(at t: CMTime) async -> NSImage? {
+        if let soft { return await soft.thumbnail(at: t.seconds) }
+        return await Keyframes.thumb(url: url, asset: asset, at: t)
+    }
+
+    func toggle() {
+        if soft != nil {
+            if player.timeControlStatus == .paused {
+                // 소리는 조작하지 않는 이 시점에만: 보이는 프레임 위치부터 재생
+                let t = midTime(max(wanted, 0))
+                current = -1
+                player.seek(to: t, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                    Task { @MainActor in self?.player.play(); self?.startPlayTimer() }
+                }
+            } else {
+                player.pause(); stopPlayTimer()
+                present(idx(at: player.currentTime().seconds), dir: 0)
+            }
+            return
+        }
+        if player.timeControlStatus == .paused {
+            ownMode = false            // 재생 중에는 AVPlayerView
+            player.play()
+        } else {
+            player.pause()
+            displayedIdx = -1
+            present(idx(at: player.currentTime().seconds), dir: 0)
+        }
+    }
+
+    /// 스와이프 스크럽(QuickTime 규약): 손가락을 오른쪽으로 밀면 앞으로, 왼쪽이면 뒤로. Shift = 1/6 속도.
+    static let secondsPerPoint = 0.004
+    func scrub(dx: CGFloat, shift: Bool) {
+        player.pause()
+        if Date().timeIntervalSince(lastScrub) > 0.4 { scrubTime = currentSeconds() }
+        lastScrub = Date()
+        scrubTime += Double(dx) * Self.secondsPerPoint / (shift ? 6 : 1)
+        scrubTime = min(max(scrubTime, 0), max(duration - 0.001, 0))
+        current = -1
+        let i = idx(at: scrubTime)
+        if i == lastFrame { return }
+        lastFrame = i
+        present(i, dir: dx > 0 ? 1 : (dx < 0 ? -1 : dir))
+    }
+}
+
+struct VideoDetail: View {
+    @StateObject private var m: VideoModel
+    let onConverted: (URL) -> Void
+    init(url: URL, onConverted: @escaping (URL) -> Void) { _m = StateObject(wrappedValue: VideoModel(url: url)); self.onConverted = onConverted }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ZStack {
+                PlayerLayer(player: m.player)
+                FrameLayerView(display: m.display, natural: m.natural, xf: m.xf, visible: m.ownMode)
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            Divider()
+            if let pr = m.problem {
+                HStack {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow)
+                    Text(pr).font(.caption)
+                    if let e = m.convertError { Text(e).font(.caption).foregroundStyle(.red).lineLimit(2) }
+                    Spacer()
+                    if m.converting { ProgressView().controlSize(.small) }
+                    Button(m.undecodable ? "미리보기용 프록시 만들기 (손실, HEVC 최대 1080p)" : "열화 없이 변환 (스트림 복사)") {
+                        m.converting = true; m.convertError = nil
+                        let proxy = m.undecodable
+                        Task {
+                            do { onConverted(try await (proxy ? Converter.previewProxy(m.url) : Converter.losslessRemux(m.url))) }
+                            catch { m.convertError = error.localizedDescription }
+                            m.converting = false
+                        }
+                    }.disabled(m.converting)
+                }.padding(.horizontal, 8).padding(.vertical, 4).background(.yellow.opacity(0.12))
+            }
+            HStack { Text(m.loading ? "키프레임 스캔 중…" : "키프레임 \(m.keyframes.count)개").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Text("←/→ 키프레임  ⇧←/⇧→ 1프레임  space 재생").font(.caption).foregroundStyle(.secondary)
+            }.padding(.horizontal, 8).padding(.top, 4)
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal) {
+                    LazyHStack(spacing: 4) {
+                        ForEach(Array(m.keyframes.enumerated()), id: \.offset) { i, t in
+                            KeyframeCell(m: m, index: i, time: t).id(i)
+                        }
+                    }.padding(8)
+                }
+                .frame(height: 140)
+                .onChange(of: m.shown) { _, c in if c >= 0 { proxy.scrollTo(c, anchor: .center) } }
+            }
+        }
+        .onKey { code, mods in
+            let shift = mods.contains(.shift)
+            switch code {
+            case 123: shift ? m.step(-1) : m.jump(-1)
+            case 124: shift ? m.step(1) : m.jump(1)
+            case 126: m.jump(-1)
+            case 125: m.jump(1)
+            case 49: m.toggle()
+            default: return false
+            }
+            return true
+        }
+        .onScrollX { dx, shift in m.scrub(dx: dx, shift: shift) }
+        .onDisappear { m.player.pause() }
+    }
+}
+
+struct KeyframeCell: View {
+    @ObservedObject var m: VideoModel
+    let index: Int
+    let time: CMTime
+    @State private var img: NSImage?
+    var body: some View {
+        VStack(spacing: 2) {
+            ZStack {
+                Rectangle().fill(.quaternary)
+                if let img { Image(nsImage: img).resizable().scaledToFit() }
+            }
+            .frame(width: (90 * m.aspect).rounded(), height: 90)
+            .overlay(Rectangle().stroke(m.shown == index ? Color.accentColor : .clear, lineWidth: 3))
+            Text(fmt(time.seconds)).font(.caption2.monospacedDigit())
+        }
+        .onTapGesture { m.seek(toKeyframe: index) }
+        .task { img = await m.thumb(at: time) }
+    }
+    func fmt(_ s: Double) -> String {
+        guard s.isFinite, s >= 0 else { return "--:--" }
+        let t = Int(s); return String(format: "%d:%02d:%02d.%03d", t / 3600, t / 60 % 60, t % 60, Int((s - Double(t)) * 1000))
+    }
+}
+
+
+/// 포커스와 무관한 키 입력. handler 가 true 를 돌려주면 이벤트를 소비. 텍스트 입력 중에는 통과.
+struct KeyModifier: ViewModifier {
+    let handler: (UInt16, NSEvent.ModifierFlags) -> Bool
+    @State private var monitor: Any?
+    @State private var box = HandlerBox<(UInt16, NSEvent.ModifierFlags) -> Bool>({ _, _ in false })
+    func body(content: Content) -> some View {
+        box.f = handler
+        return content
+            .onAppear {
+                monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
+                    if NSApp.keyWindow?.firstResponder is NSText { return e }
+                    return box.f(e.keyCode, e.modifierFlags) ? nil : e
+                }
+            }
+            .onDisappear { if let m = monitor { NSEvent.removeMonitor(m); monitor = nil } }
+    }
+}
+extension View { func onKey(_ h: @escaping (UInt16, NSEvent.ModifierFlags) -> Bool) -> some View { modifier(KeyModifier(handler: h)) } }
+
+
+
+final class HandlerBox<F> { var f: F; init(_ f: F) { self.f = f } }
+
+/// 이미지용: 두 손가락 가로 스와이프 → -1(이전)/+1(다음), 제스처당 1회. (관성 구간 포함, began/공백으로 제스처 경계)
+struct SwipeModifier: ViewModifier {
+    let enabled: Bool
+    let handler: (Int) -> Void
+    @State private var monitor: Any?
+    @State private var box = HandlerBox<(Int) -> Void>({ _ in })
+    @State private var on = HandlerBox<Bool>(true)
+    func body(content: Content) -> some View {
+        box.f = handler; on.f = enabled
+        return content
+            .onAppear {
+                var accum: CGFloat = 0, fired = false, last = Date.distantPast
+                monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { e in
+                    guard on.f, e.phase != [] || e.momentumPhase != [] else { return e }
+                    let now = Date()
+                    if e.phase.contains(.began) || e.phase.contains(.mayBegin) || now.timeIntervalSince(last) > 0.4 { accum = 0; fired = false }
+                    last = now
+                    let horizontal = abs(e.scrollingDeltaX) > abs(e.scrollingDeltaY)
+                    if horizontal, !fired {
+                        accum += e.scrollingDeltaX
+                        if abs(accum) > 30 { fired = true; box.f(accum < 0 ? 1 : -1) }
+                    }
+                    return horizontal ? nil : e
+                }
+            }
+            .onDisappear { if let m = monitor { NSEvent.removeMonitor(m); monitor = nil } }
+    }
+}
+extension View { func onSwipe(enabled: Bool = true, _ h: @escaping (Int) -> Void) -> some View { modifier(SwipeModifier(enabled: enabled, handler: h)) } }
+
+/// 영상용: 가로 스크롤을 손가락 이동량(오른쪽 +)과 shift 여부로 전달. 관성 포함. 가로 이벤트는 소비해 필름스트립이 따로 스크롤되지 않게 한다.
+struct ScrollModifier: ViewModifier {
+    let handler: (CGFloat, Bool) -> Void
+    @State private var monitor: Any?
+    @State private var box = HandlerBox<(CGFloat, Bool) -> Void>({ _, _ in })
+    func body(content: Content) -> some View {
+        box.f = handler
+        return content
+            .onAppear {
+                monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { e in
+                    guard e.phase != [] || e.momentumPhase != [] else { return e }
+                    guard abs(e.scrollingDeltaX) > abs(e.scrollingDeltaY) else { return e }
+                    // 실제 손가락 이동량으로 정규화: 자연스러운 스크롤(inverted)이면 부호 그대로, 아니면 반전
+                    let finger = e.isDirectionInvertedFromDevice ? e.scrollingDeltaX : -e.scrollingDeltaX
+                    box.f(finger, e.modifierFlags.contains(.shift))
+                    return nil
+                }
+            }
+            .onDisappear { if let m = monitor { NSEvent.removeMonitor(m); monitor = nil } }
+    }
+}
+extension View { func onScrollX(_ h: @escaping (CGFloat, Bool) -> Void) -> some View { modifier(ScrollModifier(handler: h)) } }
+
+
+
+
