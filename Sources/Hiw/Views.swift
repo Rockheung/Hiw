@@ -72,7 +72,7 @@ struct ContentView: View {
         }
         .toolbar {
             Button("열기") { open() }.keyboardShortcut("o")
-            Button("URI…") { showURI = true }.keyboardShortcut("g", modifiers: [.command, .shift])
+            Button("URI…") { showURI = true }.keyboardShortcut("l")
         }
         .alert("URI 열기", isPresented: $showURI) {
             TextField("smb://host/share/dir, file://…, ~/Movies", text: $uri)
@@ -135,20 +135,16 @@ struct DetailView: View {
                 Button { onClose() } label: { Label("목록", systemImage: "chevron.left") }.keyboardShortcut(.escape, modifiers: [])
                 Text(item.url.lastPathComponent).lineLimit(1)
                 Spacer()
-                Button { rotate(-1) } label: { Image(systemName: "rotate.left") }.help("왼쪽으로 90° 회전 (⌘L, ⇧R)")
-                Button { rotate(1) } label: { Image(systemName: "rotate.right") }.help("오른쪽으로 90° 회전 (⌘R, R)")
+                Button { rotate(-1) } label: { Image(systemName: "rotate.left") }.help("반시계 방향 90° (⇧R)")
+                Button { rotate(1) } label: { Image(systemName: "rotate.right") }.help("시계 방향 90° (R)")
             }.padding(8)
             if item.isVideo { VideoDetail(url: item.url, rotation: rotation, onConverted: { onNav(MediaItem(url: $0, isVideo: true)) }).id(item.url) }
             else { ImageDetail(url: item.url, rotation: rotation).id(item.url) }
         }
         .onChange(of: item) { _, _ in rotation = 0 }
         .onKey { code, mods in
-            // 회전: 미리보기 규약 ⌘R(오른쪽)/⌘L(왼쪽), 그리고 R(오른쪽)/⇧R(왼쪽)
-            if mods.intersection([.control, .option]).isEmpty {
-                if code == 15 {                                   // R
-                    rotate(mods.contains(.command) ? 1 : (mods.contains(.shift) ? -1 : 1)); return true
-                }
-                if code == 37, mods.contains(.command) { rotate(-1); return true }   // ⌘L
+            if code == 15, mods.intersection([.command, .control, .option]).isEmpty {   // R
+                rotate(mods.contains(.shift) ? -1 : 1); return true
             }
             guard !item.isVideo, code == 123 || code == 124 else { return false }
             go(code == 124 ? 1 : -1); return true
