@@ -119,6 +119,9 @@ struct DetailView: View {
     let items: [MediaItem]
     let onClose: () -> Void
     let onNav: (MediaItem) -> Void
+    @State private var rotation = 0     // 시계 방향 90° 단위 (0...3), 보기 전용 — 파일은 바꾸지 않는다
+
+    func rotate(_ d: Int) { rotation = (rotation + d + 4) % 4 }
 
     func go(_ d: Int) {
         let i = items.firstIndex(of: item)
@@ -132,11 +135,17 @@ struct DetailView: View {
                 Button { onClose() } label: { Label("목록", systemImage: "chevron.left") }.keyboardShortcut(.escape, modifiers: [])
                 Text(item.url.lastPathComponent).lineLimit(1)
                 Spacer()
+                Button { rotate(-1) } label: { Image(systemName: "rotate.left") }.help("반시계 방향 90° (⇧R)")
+                Button { rotate(1) } label: { Image(systemName: "rotate.right") }.help("시계 방향 90° (R)")
             }.padding(8)
-            if item.isVideo { VideoDetail(url: item.url, onConverted: { onNav(MediaItem(url: $0, isVideo: true)) }).id(item.url) }
-            else { ImageDetail(url: item.url).id(item.url) }
+            if item.isVideo { VideoDetail(url: item.url, rotation: rotation, onConverted: { onNav(MediaItem(url: $0, isVideo: true)) }).id(item.url) }
+            else { ImageDetail(url: item.url, rotation: rotation).id(item.url) }
         }
-        .onKey { code, _ in
+        .onChange(of: item) { _, _ in rotation = 0 }
+        .onKey { code, mods in
+            if code == 15, mods.intersection([.command, .control, .option]).isEmpty {   // R
+                rotate(mods.contains(.shift) ? -1 : 1); return true
+            }
             guard !item.isVideo, code == 123 || code == 124 else { return false }
             go(code == 124 ? 1 : -1); return true
         }
@@ -144,12 +153,31 @@ struct DetailView: View {
     }
 }
 
+/// 콘텐츠를 90° 단위로 돌리되, 돌린 결과가 영역에 꽉 맞도록 가로·세로를 바꿔서 배치한다.
+struct RotatedBox<Content: View>: View {
+    let rotation: Int
+    @ViewBuilder let content: Content
+    var body: some View {
+        GeometryReader { g in
+            let quarter = rotation % 2 == 1
+            content
+                .frame(width: quarter ? g.size.height : g.size.width, height: quarter ? g.size.width : g.size.height)
+                .rotationEffect(.degrees(Double(rotation) * 90))
+                .position(x: g.size.width / 2, y: g.size.height / 2)
+        }
+    }
+}
+
 struct ImageDetail: View {
     let url: URL
+    let rotation: Int
     @State private var img: NSImage?
     var body: some View {
-        Group {
-            if let img { Image(nsImage: img).resizable().scaledToFit() } else { ProgressView() }
+        RotatedBox(rotation: rotation) {
+            Group {
+                if let img { Image(nsImage: img).resizable().scaledToFit() } else { ProgressView() }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task { img = await Task.detached { NSImage(contentsOf: url) }.value }
@@ -434,14 +462,19 @@ struct PlayerLayer: NSViewRepresentable {
 
 struct VideoDetail: View {
     @StateObject private var m: VideoModel
+    let rotation: Int
     let onConverted: (URL) -> Void
-    init(url: URL, onConverted: @escaping (URL) -> Void) { _m = StateObject(wrappedValue: VideoModel(url: url)); self.onConverted = onConverted }
+    init(url: URL, rotation: Int, onConverted: @escaping (URL) -> Void) {
+        _m = StateObject(wrappedValue: VideoModel(url: url)); self.rotation = rotation; self.onConverted = onConverted
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            ZStack {
-                PlayerLayer(player: m.player)
-                FrameLayerView(display: m.display, natural: m.natural, xf: m.xf, visible: m.ownMode)
+            RotatedBox(rotation: rotation) {
+                ZStack {
+                    PlayerLayer(player: m.player)
+                    FrameLayerView(display: m.display, natural: m.natural, xf: m.xf, visible: m.ownMode)
+                }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
             if let pr = m.problem {
