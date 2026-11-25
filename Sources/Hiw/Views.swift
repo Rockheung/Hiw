@@ -11,6 +11,7 @@ struct MediaItem: Identifiable, Hashable {
 func scan(_ urls: [URL]) -> [MediaItem] {
     var out: [MediaItem] = []
     func add(_ u: URL) {
+        if videoExts.contains(u.pathExtension.lowercased()) { out.append(.init(url: u, isVideo: true)); return }
         guard let t = UTType(filenameExtension: u.pathExtension) else { return }
         if t.conforms(to: .movie) || t.conforms(to: .video) { out.append(.init(url: u, isVideo: true)) }
         else if t.conforms(to: .image) { out.append(.init(url: u, isVideo: false)) }
@@ -227,6 +228,10 @@ struct PlayerLayer: NSViewRepresentable {
     private var soft: SoftFrameSource?        // AVFoundation 이 못 여는 영상용 ffmpeg 소프트웨어 디코더
     private var playTimer: Timer?
     private var endObserver: NSObjectProtocol?
+    private var foreign = false            // AVFoundation 이 컨테이너를 못 여는 파일 (webm/mkv…)
+    private var audioReady = false
+    private var playWhenReady = false
+    private var clockOffset = 0.0          // 플레이어 시각 + offset = 영상 pts
     private var poller: Timer?
     private var pollDeadline = Date.distantPast
 
@@ -237,10 +242,9 @@ struct PlayerLayer: NSViewRepresentable {
         output = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
         item.add(output)
         player = AVPlayer(playerItem: item)
-        endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.didPlayToEnd() }
-        }
+        observeEnd(item)
         Task {
+            var useSoft = false
             if let tr = try? await asset.loadTracks(withMediaType: .video).first {
                 if let size = try? await tr.load(.naturalSize), let t = try? await tr.load(.preferredTransform) {
                     natural = size; xf = t
@@ -256,24 +260,40 @@ struct PlayerLayer: NSViewRepresentable {
                         let c = CMFormatDescriptionGetMediaSubType(fd)
                         codec = String(bytes: [UInt8((c >> 24) & 255), UInt8((c >> 16) & 255), UInt8((c >> 8) & 255), UInt8(c & 255)], encoding: .ascii) ?? codec
                     }
-                    undecodable = true
+                    undecodable = true; useSoft = true
                     problem = "이 Mac 은 이 영상의 코덱(\(codec))을 디코딩하지 못해 재생·프레임 표시가 불가능합니다"
                 }
+            } else {
+                // AVFoundation 이 컨테이너 자체를 못 연다 (webm, mkv 등) → 전부 ffmpeg 로
+                useSoft = true; foreign = true; undecodable = true
             }
             if let d = try? await asset.load(.duration).seconds, d.isFinite { duration = d }
-            if undecodable {
+            if useSoft {
                 // AVFoundation 으론 불가 → ffmpeg 소프트웨어 디코딩 (소리·시계는 AVPlayer 가 담당)
                 do {
                     let sfs = try await SoftFrameSource.make(url: url)
-                    frameDur = sfs.frameDur; origin = sfs.origin; duration = sfs.duration
+                    frameDur = sfs.frameDur; duration = sfs.duration
+                    clockOffset = foreign ? sfs.startTime : 0
                     keyframes = sfs.keyframes.map { CMTime(seconds: $0, preferredTimescale: 90000) }
                     natural = CGSize(width: sfs.outW, height: sfs.outH); xf = .identity
                     aspect = max(0.3, min(CGFloat(sfs.outW) / CGFloat(sfs.outH), 4))
                     sfs.onFrames = { [weak self] in DispatchQueue.main.async { self?.softTick() } }
                     soft = sfs
                     loading = false
-                    problem = "이 Mac 은 이 코덱을 디코딩하지 못해 ffmpeg 소프트웨어 디코딩으로 표시합니다 (최대 1600폭, 처음 지나가는 구간은 느릴 수 있음)"
+                    problem = foreign ? "이 형식은 macOS 가 열지 못해 ffmpeg 로 표시합니다 (최대 1600폭, 처음 지나가는 구간은 느릴 수 있음)"
+                                      : "이 Mac 은 이 코덱을 디코딩하지 못해 ffmpeg 소프트웨어 디코딩으로 표시합니다 (최대 1600폭, 처음 지나가는 구간은 느릴 수 있음)"
                     present(0, dir: 0)
+                    if foreign {
+                        // 소리·재생 시계: 오디오(없으면 무음)를 뽑아 AVPlayer 에 붙인다. 조작 중엔 재생하지 않으므로 소리도 나지 않는다.
+                        let dur = sfs.duration
+                        if let a = await SoftFrameSource.extractAudio(url: url, duration: dur) {
+                            let it = AVPlayerItem(url: a)
+                            player.replaceCurrentItem(with: it)
+                            observeEnd(it)
+                            audioReady = true
+                            if playWhenReady { playWhenReady = false; toggle() }
+                        } else { problem = (problem ?? "") + " — 오디오 추출 실패: 재생 불가" }
+                    }
                     return
                 } catch {
                     problem = "소프트웨어 디코딩도 실패했습니다: \(error.localizedDescription)"
@@ -287,6 +307,13 @@ struct PlayerLayer: NSViewRepresentable {
             else if r == nil { problem = "AVFoundation 이 이 파일을 읽지 못했습니다" }
             else if keyframes.isEmpty { problem = "키프레임을 찾지 못했습니다" }
             else if r!.invalid > 0 { problem = "타임스탬프가 깨진 키프레임 \(r!.invalid)개 제외됨" }
+        }
+    }
+
+    private func observeEnd(_ item: AVPlayerItem) {
+        if let o = endObserver { NotificationCenter.default.removeObserver(o) }
+        endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.didPlayToEnd() }
         }
     }
 
@@ -305,14 +332,28 @@ struct PlayerLayer: NSViewRepresentable {
     }
 
     // MARK: 프레임 격자
-    private func idx(at t: Double) -> Int { Int(floor((t - origin) / frameDur + 1e-6)) }
+    private func idx(at t: Double) -> Int {
+        if let soft { return max(soft.index(at: t), 0) }
+        return Int(floor((t - origin) / frameDur + 1e-6))
+    }
+    /// 소프트 경로: 플레이어(오디오) 시각 ↔ 영상 pts
+    private func playerTime(forFrame i: Int) -> CMTime {
+        guard let soft else { return midTime(i) }
+        let t = soft.time(of: i) + (i + 1 < soft.frameCount ? (soft.time(of: i + 1) - soft.time(of: i)) / 2 : soft.frameDur / 2) - clockOffset
+        return CMTime(seconds: max(t, 0), preferredTimescale: 90000)
+    }
     private func midTime(_ i: Int) -> CMTime {
         let mid = origin + (Double(i) + 0.5) * frameDur       // CMTime(seconds:) 는 내림 → 프레임 중앙을 정확한 틱으로
         return CMTime(value: Int64((mid * Double(tick)).rounded()), timescale: tick)
     }
-    private var maxIdx: Int { max(0, Int(((duration - origin) / frameDur + 1e-6).rounded(.down)) - 1) }
+    private var maxIdx: Int {
+        if let soft { return max(0, soft.frameCount - 1) }
+        return maxIdxGrid
+    }
+    private var maxIdxGrid: Int { max(0, Int(((duration - origin) / frameDur + 1e-6).rounded(.down)) - 1) }
     /// 지금 보이는(또는 가장 최근에 요청한) 시각
     private func currentSeconds() -> Double {
+        if let soft, ownMode, wanted >= 0 { return soft.time(of: wanted) }
         if ownMode, wanted >= 0 { return origin + (Double(wanted) + 0.5) * frameDur }
         return player.currentTime().seconds
     }
@@ -376,6 +417,7 @@ struct PlayerLayer: NSViewRepresentable {
     func seek(toKeyframe i: Int) {
         guard keyframes.indices.contains(i) else { return }
         current = i; shown = i; lastFrame = -1
+        if let soft { present(soft.frameIndex(round: keyframes[i].seconds), dir: 0); return }
         present(Int(((keyframes[i].seconds - origin) / frameDur).rounded()), dir: 0)
     }
     /// 현재 키프레임 인덱스: 기억한 값 우선, 없으면(프레임 스텝/스크럽 후) 시각으로 ≤ 1ms 허용해 계산.
@@ -394,7 +436,7 @@ struct PlayerLayer: NSViewRepresentable {
         seek(toKeyframe: min(max(target, 0), keyframes.count - 1))
     }
     func step(_ n: Int) {
-        let base = ownMode && wanted >= 0 ? wanted : idx(at: player.currentTime().seconds)
+        let base = ownMode && wanted >= 0 ? wanted : idx(at: player.currentTime().seconds + clockOffset)
         current = -1; lastFrame = -1
         present(base + n, dir: n > 0 ? 1 : -1)
     }
@@ -425,7 +467,7 @@ struct PlayerLayer: NSViewRepresentable {
     private func playTick() {
         guard let soft else { return }
         if player.timeControlStatus == .paused { stopPlayTimer(); return }
-        let i = min(max(idx(at: player.currentTime().seconds), 0), maxIdx)
+        let i = min(max(idx(at: player.currentTime().seconds + clockOffset), 0), maxIdx)
         wanted = i
         soft.request(i, dir: 1)
         if i != displayedIdx, let pb = soft.frame(i) {
@@ -441,15 +483,16 @@ struct PlayerLayer: NSViewRepresentable {
     func toggle() {
         if soft != nil {
             if player.timeControlStatus == .paused {
+                if foreign && !audioReady { playWhenReady = true; return }     // 오디오 추출이 끝나면 재생 시작
                 // 소리는 조작하지 않는 이 시점에만: 보이는 프레임 위치부터 재생
-                let t = midTime(max(wanted, 0))
+                let t = playerTime(forFrame: max(wanted, 0))
                 current = -1
                 player.seek(to: t, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
                     Task { @MainActor in self?.player.play(); self?.startPlayTimer() }
                 }
             } else {
                 player.pause(); stopPlayTimer()
-                present(idx(at: player.currentTime().seconds), dir: 0)
+                present(idx(at: player.currentTime().seconds + clockOffset), dir: 0)
             }
             return
         }

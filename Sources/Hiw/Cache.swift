@@ -1,3 +1,4 @@
+import UniformTypeIdentifiers
 import AppKit
 import AVFoundation
 import CryptoKit
@@ -42,7 +43,12 @@ final class ThumbCache: @unchecked Sendable {
         if let i = get(k) { return i }
         let req = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: size, height: size),
                                                scale: 2, representationTypes: .thumbnail)
-        guard let rep = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: req) else { return nil }
+        guard let rep = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: req) else {
+            // QuickLook 이 못 만드는 영상(webm/mkv 등)은 ffmpeg 로 대표 프레임을 뽑는다.
+            guard let t = UTType(filenameExtension: url.pathExtension), t.conforms(to: .movie) || t.conforms(to: .video) || videoExts.contains(url.pathExtension.lowercased()),
+                  let img = await SoftFrameSource.poster(url: url, size: size), let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+            return put(k, cg: cg)
+        }
         return put(k, cg: rep.cgImage)
     }
 }
@@ -99,3 +105,6 @@ enum Keyframes {
         return ThumbCache.shared.put(k, cg: r.image)
     }
 }
+
+/// UTType 이 영상으로 인식하지 못할 수 있는 확장자 (IINA 등이 없는 환경 대비)
+let videoExts: Set<String> = ["webm", "mkv", "avi", "flv", "wmv", "ogv", "m2ts", "mts", "vob"]

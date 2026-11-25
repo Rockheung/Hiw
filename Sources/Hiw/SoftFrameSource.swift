@@ -9,10 +9,11 @@ final class SoftFrameSource: @unchecked Sendable {
     let url: URL
     let ffmpegPath: String
     let outW: Int, outH: Int      // 표시(회전 반영) 해상도 — 최대 1600 폭으로 축소
-    let frameDur: Double
-    let origin: Double
+    let frameDur: Double          // 프레임 간격 중앙값 (참고용; 실제 시각은 pts 배열)
     let duration: Double
     let keyframes: [Double]
+    let pts: [Double]             // 모든 프레임의 표시 시각 (정렬) — 가변 프레임률도 정확
+    let startTime: Double         // 컨테이너 start_time (ffmpeg -ss / 오디오 추출 기준 오프셋)
     var onFrames: (() -> Void)?
 
     private final class GOP {
@@ -26,9 +27,9 @@ final class SoftFrameSource: @unchecked Sendable {
     private var lru: [Int] = []
     private let maxFrames = 200
 
-    private init(url: URL, ffmpegPath: String, outW: Int, outH: Int, frameDur: Double, origin: Double, duration: Double, keyframes: [Double]) {
+    private init(url: URL, ffmpegPath: String, outW: Int, outH: Int, frameDur: Double, duration: Double, keyframes: [Double], pts: [Double], startTime: Double) {
         self.url = url; self.ffmpegPath = ffmpegPath; self.outW = outW; self.outH = outH
-        self.frameDur = frameDur; self.origin = origin; self.duration = duration; self.keyframes = keyframes
+        self.frameDur = frameDur; self.duration = duration; self.keyframes = keyframes; self.pts = pts; self.startTime = startTime
     }
 
     // MARK: 준비 (ffprobe)
@@ -38,41 +39,59 @@ final class SoftFrameSource: @unchecked Sendable {
                 throw Failure(errorDescription: "ffmpeg 가 없습니다 (brew install ffmpeg)")
             }
             let (rc, data, _) = try Converter.run(ffprobe, ["-v", "error", "-select_streams", "v:0",
-                "-show_entries", "stream=width,height,r_frame_rate:stream_side_data=rotation:format=duration", "-of", "json", url.path])
+                "-show_entries", "stream=width,height,r_frame_rate:stream_side_data=rotation:format=duration,start_time", "-of", "json", url.path])
             guard rc == 0, let j = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let st = (j["streams"] as? [[String: Any]])?.first,
                   let w = st["width"] as? Int, let h = st["height"] as? Int else { throw Failure(errorDescription: "ffprobe 실패") }
-            var fps = 30.0
-            if let r = st["r_frame_rate"] as? String, case let p = r.split(separator: "/"), p.count == 2,
-               let n = Double(p[0]), let d = Double(p[1]), d > 0, n > 0 { fps = n / d }
             let rot = ((st["side_data_list"] as? [[String: Any]])?.compactMap { $0["rotation"] as? Double }.first) ?? 0
             let swapped = Int(abs(rot)) % 180 == 90
             let dw = swapped ? h : w, dh = swapped ? w : h
             let ow = min(1600, dw) & ~1
             let oh = Int((Double(dh) * Double(ow) / Double(dw)).rounded()) & ~1
-            let duration = Double(((j["format"] as? [String: Any])?["duration"] as? String) ?? "") ?? 0
+            let fmt = j["format"] as? [String: Any]
+            let fmtDur = Double((fmt?["duration"] as? String) ?? "") ?? 0
+            let startTime = Double((fmt?["start_time"] as? String) ?? "") ?? 0
             // 키프레임: 패킷 플래그만 읽으므로 디코딩 없이 빠르다.
             let (rc2, kd, _) = try Converter.run(ffprobe, ["-v", "error", "-select_streams", "v:0",
                 "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", url.path])
             guard rc2 == 0 else { throw Failure(errorDescription: "키프레임 목록을 읽지 못했습니다") }
             var kfs: [Double] = []
+            var all: [Double] = []
             for line in String(data: kd, encoding: .utf8)?.split(separator: "\n") ?? [] {
                 let f = line.split(separator: ",")
-                if f.count >= 2, f[1].contains("K"), let t = Double(f[0]), t.isFinite { kfs.append(t) }
+                guard f.count >= 1, let t = Double(f[0]), t.isFinite else { continue }
+                all.append(t)
+                if f.count >= 2, f[1].contains("K") { kfs.append(t) }
             }
-            kfs.sort()
-            guard !kfs.isEmpty else { throw Failure(errorDescription: "키프레임이 없습니다") }
-            let fd = 1.0 / fps
+            all.sort(); kfs.sort()
+            guard !kfs.isEmpty, !all.isEmpty else { throw Failure(errorDescription: "키프레임이 없습니다") }
+            var pts: [Double] = []
+            for t in all where pts.isEmpty || t - pts[pts.count - 1] > 1e-6 { pts.append(t) }
+            var gaps: [Double] = []
+            for i in 1..<max(pts.count, 1) where i < pts.count { gaps.append(pts[i] - pts[i - 1]) }
+            let fd = gaps.isEmpty ? 1.0 / 30 : gaps.sorted()[gaps.count / 2]
+            // 길이 정보가 없는 파일(녹화 직후 webm 등)은 마지막 프레임 시각으로 대신한다.
+            let duration = max(fmtDur, pts[pts.count - 1] + fd)
             return SoftFrameSource(url: url, ffmpegPath: ffmpeg, outW: ow, outH: oh, frameDur: fd,
-                                   origin: kfs[0].truncatingRemainder(dividingBy: fd), duration: duration, keyframes: kfs)
+                                   duration: duration, keyframes: kfs, pts: pts, startTime: startTime)
         }.value
     }
 
-    // MARK: 프레임 격자
-    var frameCount: Int { max(1, Int(((duration - origin) / frameDur + 1e-6).rounded(.down))) }
-    func time(of idx: Int) -> Double { origin + Double(idx) * frameDur }
-    func index(at t: Double) -> Int { Int(((t - origin) / frameDur + 1e-6).rounded(.down)) }
-    private func frameIndex(round t: Double) -> Int { Int(((t - origin) / frameDur).rounded()) }
+    // MARK: 프레임 격자 (pts 배열 기반)
+    var frameCount: Int { pts.count }
+    func time(of idx: Int) -> Double { pts[min(max(idx, 0), pts.count - 1)] }
+    /// t 이하(1e-4 허용)의 마지막 프레임 번호. t 가 첫 프레임 이전이면 -1.
+    func index(at t: Double) -> Int {
+        var lo = 0, hi = pts.count
+        while lo < hi { let m = (lo + hi) / 2; if pts[m] <= t + 1e-4 { lo = m + 1 } else { hi = m } }
+        return lo - 1
+    }
+    /// t 에 가장 가까운 프레임 번호
+    func frameIndex(round t: Double) -> Int {
+        let i = index(at: t)
+        if i + 1 < pts.count, abs(pts[i + 1] - t) < abs(t - pts[max(i, 0)]) { return i + 1 }
+        return max(i, 0)
+    }
 
     private func gopIndex(forFrame idx: Int) -> Int {
         let t = time(of: idx) + 0.0005
@@ -90,7 +109,7 @@ final class SoftFrameSource: @unchecked Sendable {
     /// idx 이하에서 같은 GOP 안에 이미 디코딩된 가장 가까운 프레임 (목표 프레임이 아직 없을 때의 대체 표시용)
     func nearest(atOrBefore idx: Int) -> (Int, CVPixelBuffer)? {
         let k = gopIndex(forFrame: idx)
-        let lo = max(0, frameIndex(round: keyframes[k]))
+        let lo = frameIndex(round: keyframes[k])
         lock.lock(); defer { lock.unlock() }
         guard let g = gops[k] else { return nil }
         var j = idx
@@ -138,11 +157,12 @@ final class SoftFrameSource: @unchecked Sendable {
     private func decode(_ k: Int, _ gop: GOP) {
         let start = keyframes[k]
         let end = k + 1 < keyframes.count ? keyframes[k + 1] : duration
-        let lo = frameIndex(round: start), hi = frameIndex(round: end)      // [lo, hi)
+        let lo = frameIndex(round: start)
+        let hi = k + 1 < keyframes.count ? frameIndex(round: end) : pts.count      // [lo, hi)
         let p = Process()
         p.executableURL = URL(fileURLWithPath: ffmpegPath)
-        p.arguments = ["-nostdin", "-v", "error", "-ss", String(format: "%.6f", start), "-i", url.path,
-                       "-map", "0:v:0", "-an", "-t", String(format: "%.6f", max(end - start - 0.25 * frameDur, frameDur)),
+        p.arguments = ["-nostdin", "-v", "error", "-ss", String(format: "%.6f", max(start - startTime, 0)), "-i", url.path,
+                       "-map", "0:v:0", "-an", "-fps_mode", "passthrough", "-t", String(format: "%.6f", max(end - start - 0.25 * frameDur, frameDur)),
                        "-vf", "scale=\(outW):\(outH):flags=fast_bilinear", "-pix_fmt", "nv12", "-f", "rawvideo", "pipe:1"]
         let out = Pipe()
         p.standardOutput = out; p.standardError = FileHandle.nullDevice; p.standardInput = FileHandle.nullDevice
@@ -200,14 +220,52 @@ final class SoftFrameSource: @unchecked Sendable {
         let k = ThumbCache.shared.key(url, "soft\(Int((t * 1000).rounded()))/\(width)")
         if let i = ThumbCache.shared.get(k) { return i }
         await Self.gate.enter(); defer { Task { await Self.gate.leave() } }
-        let data: Data? = await Task.detached { [ffmpegPath, url] () -> Data? in
-            guard let (rc, d, _) = try? Converter.run(ffmpegPath, ["-nostdin", "-v", "error", "-ss", String(format: "%.6f", t), "-i", url.path,
+        let data: Data? = await Task.detached { [ffmpegPath, url, startTime] () -> Data? in
+            guard let (rc, d, _) = try? Converter.run(ffmpegPath, ["-nostdin", "-v", "error", "-ss", String(format: "%.6f", max(t - startTime, 0)), "-i", url.path,
                 "-map", "0:v:0", "-an", "-frames:v", "1", "-vf", "scale=\(width):-2", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1"]), rc == 0, !d.isEmpty
             else { return nil }
             return d
         }.value
         guard let data, let src = CGImageSourceCreateWithData(data as CFData, nil), let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
         return ThumbCache.shared.put(k, cg: cg)
+    }
+
+    // MARK: 그리드용 대표 프레임 (QuickLook 이 못 만드는 webm/mkv 등)
+    static func poster(url: URL, size: CGFloat) async -> NSImage? {
+        guard let ffmpeg = Converter.ffmpeg else { return nil }
+        await gate.enter(); defer { Task { await gate.leave() } }
+        let w = Int(size * 2)
+        let data: Data? = await Task.detached { () -> Data? in
+            for ss in ["1", "0"] {
+                if let (rc, d, _) = try? Converter.run(ffmpeg, ["-nostdin", "-v", "error", "-ss", ss, "-i", url.path,
+                    "-map", "0:v:0", "-an", "-frames:v", "1", "-vf", "scale='min(\(w),iw)':-2", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1"]), rc == 0, !d.isEmpty { return d }
+            }
+            return nil
+        }.value
+        guard let data, let src = CGImageSourceCreateWithData(data as CFData, nil), let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+        return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+    }
+
+    // MARK: 소리·시계용 오디오 추출 (AVFoundation 이 컨테이너를 못 여는 파일용)
+    /// 오디오를 ALAC(무손실) m4a 로 뽑는다. 오디오가 없으면 같은 길이의 무음 파일. 결과는 캐시된다.
+    static func extractAudio(url: URL, duration: Double) async -> URL? {
+        guard let ffmpeg = Converter.ffmpeg else { return nil }
+        return await Task.detached { () -> URL? in
+            let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/Hiw/audio")
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let out = dir.appendingPathComponent(ThumbCache.shared.key(url, "audio") + ".m4a")
+            if FileManager.default.fileExists(atPath: out.path) { return out }
+            let tmp = dir.appendingPathComponent(UUID().uuidString + ".m4a")
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            func ok() -> Bool { ((try? FileManager.default.attributesOfItem(atPath: tmp.path)[.size] as? Int) ?? 0) > 1024 }
+            if let (rc, _, _) = try? Converter.run(ffmpeg, ["-nostdin", "-v", "error", "-y", "-i", url.path, "-map", "0:a:0", "-vn", "-c:a", "alac", tmp.path]),
+               rc == 0, ok() { try? FileManager.default.moveItem(at: tmp, to: out); return out }
+            try? FileManager.default.removeItem(at: tmp)
+            if let (rc, _, _) = try? Converter.run(ffmpeg, ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+                                                           "-t", String(format: "%.3f", duration + 1), "-c:a", "alac", tmp.path]),
+               rc == 0, ok() { try? FileManager.default.moveItem(at: tmp, to: out); return out }
+            return nil
+        }.value
     }
 }
 
