@@ -1,67 +1,54 @@
 import AVFoundation
 import AppKit
+import CFFmpeg
+import VideoToolbox
 
 /// AVFoundation 이 디코딩하지 못하는 영상(AV1 등)용 소프트웨어 프레임 소스.
-/// ffmpeg(libdav1d 등)로 GOP 를 디코딩해 프레임 캐시에 넣는다. 프레임 번호 = origin + idx * frameDur 격자.
+/// FFmpeg 라이브러리(libdav1d 등)로 GOP 를 디코딩해 프레임 캐시에 넣는다. 프레임 번호 = origin + idx * frameDur 격자.
 final class SoftFrameSource: @unchecked Sendable {
     struct Failure: LocalizedError { let errorDescription: String? }
 
     let url: URL
-    let ffmpegPath: String
     let outW: Int, outH: Int      // 표시(회전 반영) 해상도 — 최대 1600 폭으로 축소
     let frameDur: Double          // 프레임 간격 중앙값 (참고용; 실제 시각은 pts 배열)
     let duration: Double
     let keyframes: [Double]
     let pts: [Double]             // 모든 프레임의 표시 시각 (정렬) — 가변 프레임률도 정확
-    let startTime: Double         // 컨테이너 start_time (ffmpeg -ss / 오디오 추출 기준 오프셋)
+    let startTime: Double         // 컨테이너 start_time
     var onFrames: (() -> Void)?
 
     private final class GOP {
         var frames: [Int: CVPixelBuffer] = [:]
-        var proc: Process?
         var cancelled = false
         var done = false          // 끝까지 디코딩 완료
     }
     private let lock = NSLock()
     private var gops: [Int: GOP] = [:]
     private var lru: [Int] = []
+    private var idle: [FFVideoReader] = []      // 열어 둔 파일/디코더 재사용
     private let maxFrames = 200
+    static let maxWidth = 1600
 
-    private init(url: URL, ffmpegPath: String, outW: Int, outH: Int, frameDur: Double, duration: Double, keyframes: [Double], pts: [Double], startTime: Double) {
-        self.url = url; self.ffmpegPath = ffmpegPath; self.outW = outW; self.outH = outH
+    private init(url: URL, outW: Int, outH: Int, frameDur: Double, duration: Double, keyframes: [Double], pts: [Double], startTime: Double) {
+        self.url = url; self.outW = outW; self.outH = outH
         self.frameDur = frameDur; self.duration = duration; self.keyframes = keyframes; self.pts = pts; self.startTime = startTime
     }
 
-    // MARK: 준비 (ffprobe)
+    // MARK: 준비 (패킷만 훑어 프레임 시각·키프레임 수집 — 디코딩 없음)
     static func make(url: URL) async throws -> SoftFrameSource {
         try await Task.detached { () -> SoftFrameSource in
-            guard let ffmpeg = Converter.ffmpeg, let ffprobe = Converter.ffprobe else {
-                throw Failure(errorDescription: "ffmpeg 가 없습니다 (brew install ffmpeg)")
-            }
-            let (rc, data, _) = try Converter.run(ffprobe, ["-v", "error", "-select_streams", "v:0",
-                "-show_entries", "stream=width,height,r_frame_rate:stream_side_data=rotation:format=duration,start_time", "-of", "json", url.path])
-            guard rc == 0, let j = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let st = (j["streams"] as? [[String: Any]])?.first,
-                  let w = st["width"] as? Int, let h = st["height"] as? Int else { throw Failure(errorDescription: "ffprobe 실패") }
-            let rot = ((st["side_data_list"] as? [[String: Any]])?.compactMap { $0["rotation"] as? Double }.first) ?? 0
-            let swapped = Int(abs(rot)) % 180 == 90
-            let dw = swapped ? h : w, dh = swapped ? w : h
-            let ow = min(1600, dw) & ~1
-            let oh = Int((Double(dh) * Double(ow) / Double(dw)).rounded()) & ~1
-            let fmt = j["format"] as? [String: Any]
-            let fmtDur = Double((fmt?["duration"] as? String) ?? "") ?? 0
-            let startTime = Double((fmt?["start_time"] as? String) ?? "") ?? 0
-            // 키프레임: 패킷 플래그만 읽으므로 디코딩 없이 빠르다.
-            let (rc2, kd, _) = try Converter.run(ffprobe, ["-v", "error", "-select_streams", "v:0",
-                "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", url.path])
-            guard rc2 == 0 else { throw Failure(errorDescription: "키프레임 목록을 읽지 못했습니다") }
-            var kfs: [Double] = []
-            var all: [Double] = []
-            for line in String(data: kd, encoding: .utf8)?.split(separator: "\n") ?? [] {
-                let f = line.split(separator: ",")
-                guard f.count >= 1, let t = Double(f[0]), t.isFinite else { continue }
-                all.append(t)
-                if f.count >= 2, f[1].contains("K") { kfs.append(t) }
+            let reader = try FFVideoReader(url: url, maxWidth: maxWidth)
+            let input = reader.input, v = reader.decoder.index, tb = input.timeBase(v)
+            var packet: UnsafeMutablePointer<AVPacket>? = av_packet_alloc()
+            defer { av_packet_free(&packet) }
+            var kfs: [Double] = [], all: [Double] = []
+            while av_read_frame(input.fmt, packet) >= 0 {
+                if packet!.pointee.stream_index == Int32(v), packet!.pointee.pts != hiw_NOPTS {
+                    let t = Double(packet!.pointee.pts) * tb
+                    all.append(t)
+                    if packet!.pointee.flags & AV_PKT_FLAG_KEY != 0 { kfs.append(t) }
+                }
+                av_packet_unref(packet)
             }
             all.sort(); kfs.sort()
             guard !kfs.isEmpty, !all.isEmpty else { throw Failure(errorDescription: "키프레임이 없습니다") }
@@ -71,9 +58,11 @@ final class SoftFrameSource: @unchecked Sendable {
             for i in 1..<max(pts.count, 1) where i < pts.count { gaps.append(pts[i] - pts[i - 1]) }
             let fd = gaps.isEmpty ? 1.0 / 30 : gaps.sorted()[gaps.count / 2]
             // 길이 정보가 없는 파일(녹화 직후 webm 등)은 마지막 프레임 시각으로 대신한다.
-            let duration = max(fmtDur, pts[pts.count - 1] + fd)
-            return SoftFrameSource(url: url, ffmpegPath: ffmpeg, outW: ow, outH: oh, frameDur: fd,
-                                   duration: duration, keyframes: kfs, pts: pts, startTime: startTime)
+            let duration = max(input.duration, pts[pts.count - 1] + fd)
+            let s = SoftFrameSource(url: url, outW: reader.scaler.displayWidth, outH: reader.scaler.displayHeight, frameDur: fd,
+                                    duration: duration, keyframes: kfs, pts: pts, startTime: input.startTime)
+            s.idle = [reader]
+            return s
         }.value
     }
 
@@ -129,7 +118,6 @@ final class SoftFrameSource: @unchecked Sendable {
         // 더 이상 필요 없는 GOP 의 진행 중 디코딩은 취소 (받은 프레임은 유지, 필요해지면 다시 시작)
         for (gk, g) in gops where !want.contains(gk) && !g.done && !g.cancelled {
             g.cancelled = true
-            if g.proc?.isRunning == true { g.proc?.terminate() }
         }
         for g in want { touch(g) }
         evict(keep: Set(want))
@@ -147,73 +135,42 @@ final class SoftFrameSource: @unchecked Sendable {
     private func evict(keep: Set<Int>) {
         func total() -> Int { gops.values.reduce(0) { $0 + $1.frames.count } }
         while total() > maxFrames, let victim = lru.first(where: { !keep.contains($0) }) {
-            if let g = gops[victim] { g.cancelled = true; if g.proc?.isRunning == true { g.proc?.terminate() } }
+            gops[victim]?.cancelled = true
             gops[victim] = nil
             lru.removeAll { $0 == victim }
         }
     }
 
-    // MARK: GOP 디코딩 (ffmpeg → raw NV12 → CVPixelBuffer)
+    // MARK: GOP 디코딩 (프로세스 없이 라이브러리로)
     private func decode(_ k: Int, _ gop: GOP) {
         let start = keyframes[k]
-        let end = k + 1 < keyframes.count ? keyframes[k + 1] : duration
         let lo = frameIndex(round: start)
-        let hi = k + 1 < keyframes.count ? frameIndex(round: end) : pts.count      // [lo, hi)
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: ffmpegPath)
-        p.arguments = ["-nostdin", "-v", "error", "-ss", String(format: "%.6f", max(start - startTime, 0)), "-i", url.path,
-                       "-map", "0:v:0", "-an", "-fps_mode", "passthrough", "-t", String(format: "%.6f", max(end - start - 0.25 * frameDur, frameDur)),
-                       "-vf", "scale=\(outW):\(outH):flags=fast_bilinear", "-pix_fmt", "nv12", "-f", "rawvideo", "pipe:1"]
-        let out = Pipe()
-        p.standardOutput = out; p.standardError = FileHandle.nullDevice; p.standardInput = FileHandle.nullDevice
-        lock.lock(); gop.proc = p; let cancelled = gop.cancelled; lock.unlock()
+        let hi = k + 1 < keyframes.count ? frameIndex(round: keyframes[k + 1]) : pts.count      // [lo, hi)
+        lock.lock(); let pooled = idle.popLast(); let cancelled = gop.cancelled; lock.unlock()
+        defer { if let pooled { recycle(pooled) } }
         if cancelled { return }
-        guard (try? p.run()) != nil else { return }
-        let frameBytes = outW * outH * 3 / 2
-        var buf = Data(); var idx = lo; var n = 0
-        let fh = out.fileHandleForReading
-        while true {
-            lock.lock(); let c = gop.cancelled; lock.unlock()
-            if c { break }
-            guard let chunk = try? fh.read(upToCount: frameBytes), !chunk.isEmpty else { break }
-            buf.append(chunk)
-            while buf.count >= frameBytes {
-                let fdata = buf.prefix(frameBytes)
-                buf = Data(buf.dropFirst(frameBytes))
-                if idx < hi, let pb = makeBuffer(fdata) {
-                    lock.lock(); gop.frames[idx] = pb; lock.unlock()
-                    n += 1; if n % 6 == 0 { onFrames?() }
-                }
-                idx += 1
+        let fresh = pooled == nil ? try? FFVideoReader(url: url, maxWidth: Self.maxWidth) : nil
+        guard let reader = pooled ?? fresh else { return }
+        defer { if let fresh { recycle(fresh) } }
+        var n = 0
+        reader.decode(from: start) { t, f in
+            let idx = frameIndex(round: t)
+            if idx >= hi { return false }
+            lock.lock(); let c = gop.cancelled; let have = gop.frames[idx] != nil; lock.unlock()
+            if c { return false }
+            if idx >= lo, !have, let pb = reader.scaler.convert(f) {
+                lock.lock(); gop.frames[idx] = pb; lock.unlock()
+                n += 1; if n % 6 == 0 { onFrames?() }
             }
+            return true
         }
-        if p.isRunning { p.terminate() }
         lock.lock(); if !gop.cancelled { gop.done = true }; lock.unlock()
         onFrames?()
     }
 
-    private func makeBuffer(_ d: Data) -> CVPixelBuffer? { Self.makeNV12(d, w: outW, h: outH) }
-
-    static func makeNV12(_ d: Data, w outW: Int, h outH: Int) -> CVPixelBuffer? {
-        var pb: CVPixelBuffer?
-        let attrs = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary
-        guard CVPixelBufferCreate(nil, outW, outH, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, attrs, &pb) == kCVReturnSuccess, let pb else { return nil }
-        CVPixelBufferLockBaseAddress(pb, [])
-        defer { CVPixelBufferUnlockBaseAddress(pb, []) }
-        d.withUnsafeBytes { raw in
-            let src = raw.bindMemory(to: UInt8.self).baseAddress!
-            for plane in 0..<2 {
-                let h = plane == 0 ? outH : outH / 2
-                let dst = CVPixelBufferGetBaseAddressOfPlane(pb, plane)!.assumingMemoryBound(to: UInt8.self)
-                let stride = CVPixelBufferGetBytesPerRowOfPlane(pb, plane)
-                let srcBase = src + (plane == 0 ? 0 : outW * outH)
-                for y in 0..<h { memcpy(dst + y * stride, srcBase + y * outW, outW) }
-            }
-        }
-        CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
-        CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
-        CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
-        return pb
+    private func recycle(_ r: FFVideoReader) {
+        lock.lock(); defer { lock.unlock() }
+        if idle.count < 3 { idle.append(r) }
     }
 
     // MARK: 키프레임 썸네일 (동시 실행 2개로 제한)
@@ -222,30 +179,26 @@ final class SoftFrameSource: @unchecked Sendable {
         let k = ThumbCache.shared.key(url, "soft\(Int((t * 1000).rounded()))/\(width)")
         if let i = ThumbCache.shared.get(k) { return i }
         await Self.gate.enter(); defer { Task { await Self.gate.leave() } }
-        let data: Data? = await Task.detached { [ffmpegPath, url, startTime] () -> Data? in
-            guard let (rc, d, _) = try? Converter.run(ffmpegPath, ["-nostdin", "-v", "error", "-ss", String(format: "%.6f", max(t - startTime, 0)), "-i", url.path,
-                "-map", "0:v:0", "-an", "-frames:v", "1", "-vf", "scale=\(width):-2", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1"]), rc == 0, !d.isEmpty
-            else { return nil }
-            return d
-        }.value
-        guard let data, let src = CGImageSourceCreateWithData(data as CFData, nil), let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+        guard let cg = await Self.still(url: url, at: t, width: width) else { return nil }
         return ThumbCache.shared.put(k, cg: cg)
+    }
+
+    private static func still(url: URL, at t: Double, width: Int) async -> CGImage? {
+        await Task.detached { () -> CGImage? in
+            guard let r = try? FFVideoReader(url: url, maxWidth: width), let pb = r.frame(at: t) else { return nil }
+            var cg: CGImage?
+            VTCreateCGImageFromCVPixelBuffer(pb, options: nil, imageOut: &cg)
+            return cg
+        }.value
     }
 
     // MARK: 그리드용 대표 프레임 (QuickLook 이 못 만드는 webm/mkv 등)
     static func poster(url: URL, size: CGFloat) async -> NSImage? {
-        guard let ffmpeg = Converter.ffmpeg else { return nil }
         await gate.enter(); defer { Task { await gate.leave() } }
         let w = Int(size * 2)
-        let data: Data? = await Task.detached { () -> Data? in
-            for ss in ["1", "0"] {
-                if let (rc, d, _) = try? Converter.run(ffmpeg, ["-nostdin", "-v", "error", "-ss", ss, "-i", url.path,
-                    "-map", "0:v:0", "-an", "-frames:v", "1", "-vf", "scale='min(\(w),iw)':-2", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1"]), rc == 0, !d.isEmpty { return d }
-            }
-            return nil
-        }.value
-        guard let data, let src = CGImageSourceCreateWithData(data as CFData, nil), let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
-        return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        var cg = await still(url: url, at: 1, width: w)
+        if cg == nil { cg = await still(url: url, at: 0, width: w) }
+        return cg.map { NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height)) }
     }
 
     // MARK: 소리·시계용 오디오 추출 (AVFoundation 이 컨테이너를 못 여는 파일용)
