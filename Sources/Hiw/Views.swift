@@ -152,7 +152,6 @@ struct GridCell: View {
                 ZStack {
                     Rectangle().fill(.black.opacity(0.08))
                     if let tex { Image(nsImage: tex).resizable().scaledToFit() }
-                    if playing { HoverPlayer(url: item.url) }
                 }
                 .frame(width: hover ? hw : w, height: hover ? hh : h)
                 .clipped()
@@ -167,6 +166,10 @@ struct GridCell: View {
             .frame(width: s, height: s, alignment: .center)
             .mask { Rectangle().frame(width: hover ? s * 8 : s, height: hover ? s * 8 : s) }   // 평소엔 칸 밖을 숨김, 호버 시 해제
             .animation(.easeOut(duration: Self.zoomDuration), value: hover)
+            // 플레이어(NSView)는 mask/shadow/clip 같은 오프스크린 효과 밖에 둔다 — 그 안에 있으면 그려지지 않는다.
+            .overlay {
+                if playing && hover { HoverPlayer(url: item.url).frame(width: hw, height: hh).allowsHitTesting(false) }
+            }
         } else {
             Rectangle().fill(.quaternary).frame(width: s, height: s)
                 .overlay { if let tex { Image(nsImage: tex).resizable().scaledToFill() } }
@@ -789,6 +792,7 @@ struct ScrollModifier: ViewModifier {
     }
 }
 extension View { func onScrollX(_ h: @escaping (CGFloat, Bool) -> Void) -> some View { modifier(ScrollModifier(handler: h)) } }
+
 
 
 
