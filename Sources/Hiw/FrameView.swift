@@ -30,11 +30,13 @@ final class FrameHostView: NSView {
     let display: FrameDisplay
     var natural = CGSize(width: 16, height: 9) { didSet { needsLayout = true } }
     var xf = CGAffineTransform.identity { didSet { needsLayout = true } }
+    var fill = false { didSet { needsLayout = true } }
 
     init(display: FrameDisplay) {
         self.display = display
         super.init(frame: .zero)
         wantsLayer = true
+        layer?.masksToBounds = true
         layer?.addSublayer(display.layer)
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -47,7 +49,7 @@ final class FrameHostView: NSView {
         let r = natural.applying(rot)
         let rw = abs(r.width), rh = abs(r.height)
         guard rw > 0, rh > 0, bounds.width > 0, bounds.height > 0 else { return }
-        let scale = min(bounds.width / rw, bounds.height / rh)
+        let scale = (fill ? max : min)(bounds.width / rw, bounds.height / rh)
         CATransaction.begin(); CATransaction.setDisableActions(true)
         display.layer.bounds = CGRect(origin: .zero, size: natural)
         display.layer.position = CGPoint(x: bounds.midX, y: bounds.midY)
@@ -60,9 +62,10 @@ struct FrameLayerView: NSViewRepresentable {
     let display: FrameDisplay
     let natural: CGSize
     let xf: CGAffineTransform
+    let fill: Bool
     let visible: Bool
     func makeNSView(context: Context) -> FrameHostView { FrameHostView(display: display) }
     func updateNSView(_ v: FrameHostView, context: Context) {
-        v.natural = natural; v.xf = xf; v.alphaValue = visible ? 1 : 0
+        v.natural = natural; v.xf = xf; v.fill = fill; v.alphaValue = visible ? 1 : 0
     }
 }
