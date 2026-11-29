@@ -200,28 +200,6 @@ final class SoftFrameSource: @unchecked Sendable {
         if cg == nil { cg = await still(url: url, at: 0, width: w) }
         return cg.map { NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height)) }
     }
-
-    // MARK: 소리·시계용 오디오 추출 (AVFoundation 이 컨테이너를 못 여는 파일용)
-    /// 오디오를 ALAC(무손실) m4a 로 뽑는다. 오디오가 없으면 같은 길이의 무음 파일. 결과는 캐시된다.
-    static func extractAudio(url: URL, duration: Double) async -> URL? {
-        guard let ffmpeg = Converter.ffmpeg else { return nil }
-        return await Task.detached { () -> URL? in
-            let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/Hiw/audio")
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let out = dir.appendingPathComponent(ThumbCache.shared.key(url, "audio") + ".m4a")
-            if FileManager.default.fileExists(atPath: out.path) { return out }
-            let tmp = dir.appendingPathComponent(UUID().uuidString + ".m4a")
-            defer { try? FileManager.default.removeItem(at: tmp) }
-            func ok() -> Bool { ((try? FileManager.default.attributesOfItem(atPath: tmp.path)[.size] as? Int) ?? 0) > 1024 }
-            if let (rc, _, _) = try? Converter.run(ffmpeg, ["-nostdin", "-v", "error", "-y", "-i", url.path, "-map", "0:a:0", "-vn", "-c:a", "alac", tmp.path]),
-               rc == 0, ok() { try? FileManager.default.moveItem(at: tmp, to: out); return out }
-            try? FileManager.default.removeItem(at: tmp)
-            if let (rc, _, _) = try? Converter.run(ffmpeg, ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
-                                                           "-t", String(format: "%.3f", duration + 1), "-c:a", "alac", tmp.path]),
-               rc == 0, ok() { try? FileManager.default.moveItem(at: tmp, to: out); return out }
-            return nil
-        }.value
-    }
 }
 
 /// 간단한 동시 실행 제한
