@@ -112,6 +112,7 @@ struct GridCell: View {
     @State private var inBase = false
     @State private var inExp = false
     @State private var playing = false
+    @State private var badge: String?
 
     static let zoomDuration = 0.2
     private var hover: Bool { item.isVideo && (inBase || inExp || testHover) }
@@ -124,6 +125,7 @@ struct GridCell: View {
             .onHover { inBase = $0 }
             .zIndex(hover ? 10 : 0)
             .task(id: item.url) { if let t = testImage { img = t } else { img = await ThumbCache.shared.gridThumb(item.url) } }
+            .task(id: item.url) { if item.isVideo { badge = await MediaInfo.badge(for: item.url) } }
             .task(id: hover) {                       // 확대가 끝나면, 재생 가능한 영상이면 재생
                 guard hover else { playing = false; return }
                 if testHover { playing = false; return }
@@ -158,6 +160,9 @@ struct GridCell: View {
                 .onHover { inExp = $0 }
                 if !hover { Image(systemName: "play.fill").font(.caption).padding(4).background(.black.opacity(0.5), in: Circle()).foregroundStyle(.white)
                     .frame(width: s, height: s, alignment: .bottomTrailing).padding(4).allowsHitTesting(false) }
+                if !hover, let badge { Text(badge).font(.system(size: 9, weight: .medium, design: .monospaced)).foregroundStyle(.white)
+                    .padding(.horizontal, 4).padding(.vertical, 1).background(.black.opacity(0.55), in: Capsule())
+                    .frame(width: s, height: s, alignment: .topTrailing).padding(4).allowsHitTesting(false) }
             }
             .frame(width: s, height: s, alignment: .center)
             .mask { Rectangle().frame(width: hover ? s * 8 : s, height: hover ? s * 8 : s) }   // 평소엔 칸 밖을 숨김, 호버 시 해제
