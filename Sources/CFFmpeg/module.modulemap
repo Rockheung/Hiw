@@ -1,0 +1,9 @@
+module CFFmpeg {
+    header "shim.h"
+    link "avformat"
+    link "avcodec"
+    link "swscale"
+    link "swresample"
+    link "avutil"
+    export *
+}

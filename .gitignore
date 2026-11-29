@@ -4,3 +4,4 @@ build/
 *.proxy.mp4
 *.fixed.mov
 dist/
+vendor/
