@@ -13,7 +13,16 @@ APP=build/Hiw.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
 cp "$BIN" "$APP/Contents/MacOS/Hiw"
+# FFmpeg 라이브러리와 라이선스를 번들에 넣는다
+mkdir -p "$APP/Contents/Frameworks" "$APP/Contents/Resources/licenses"
+for lib in avformat avcodec avutil swscale swresample; do
+  src=$(ls vendor/ffmpeg/lib/lib$lib.[0-9]*.dylib | grep -E "lib$lib\.[0-9]+\.dylib$")
+  cp -L "$src" "$APP/Contents/Frameworks/"
+done
+cp vendor/ffmpeg/COPYING.LGPLv2.1 vendor/ffmpeg/COPYING.dav1d scripts/build-ffmpeg.sh packaging/THIRD-PARTY.txt "$APP/Contents/Resources/licenses/"
+install_name_tool -delete_rpath "$PWD/vendor/ffmpeg/lib" "$APP/Contents/MacOS/Hiw"
 sed -e "s/__VERSION__/$VERSION/" -e "s/__BUILD__/$BUILD/" packaging/Info.plist > "$APP/Contents/Info.plist"
+for f in "$APP"/Contents/Frameworks/*.dylib; do codesign --force --sign - "$f"; done
 codesign --force --sign - "$APP"
 codesign --verify --strict "$APP"
 echo "$APP  v$VERSION ($BUILD)"

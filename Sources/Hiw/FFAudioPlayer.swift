@@ -4,7 +4,6 @@ import CFFmpeg
 /// FFmpeg 로 오디오를 디코딩해 바로 재생하고, 소프트 경로의 재생 시계가 된다.
 /// 시각은 파일의 pts 그대로라 영상 프레임 시각과 바로 비교할 수 있다. 오디오가 없으면 시계로만 동작한다.
 final class FFAudioPlayer: @unchecked Sendable {
-    private static let rate = 48000.0
     private let url: URL
     private let sync = AVSampleBufferRenderSynchronizer()
     private let renderer = AVSampleBufferAudioRenderer()
@@ -12,21 +11,9 @@ final class FFAudioPlayer: @unchecked Sendable {
     // 아래는 queue 에서만 사용
     private var input: FFInput?
     private var decoder: FFDecoder?
-    private var swr: OpaquePointer?
-    private var swrKey: (Int32, Int32, Int32) = (0, 0, 0)
-    private var nextSample: Int64 = -1
+    private var pcm = FFPCM()
     private var startAt = 0.0
     private var generation = 0
-    private lazy var format: CMAudioFormatDescription? = {
-        var d = AudioStreamBasicDescription(mSampleRate: Self.rate, mFormatID: kAudioFormatLinearPCM,
-            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked, mBytesPerPacket: 8, mFramesPerPacket: 1,
-            mBytesPerFrame: 8, mChannelsPerFrame: 2, mBitsPerChannel: 32, mReserved: 0)
-        var f: CMAudioFormatDescription?
-        CMAudioFormatDescriptionCreate(allocator: nil, asbd: &d, layoutSize: 0, layout: nil, magicCookieSize: 0,
-                                       magicCookie: nil, extensions: nil, formatDescriptionOut: &f)
-        return f
-    }()
-
     private(set) var isPlaying = false      // 메인 스레드에서 사용
     let hasAudio: Bool
 
@@ -38,7 +25,7 @@ final class FFAudioPlayer: @unchecked Sendable {
         } else { hasAudio = false }
         sync.delaysRateChangeUntilHasSufficientMediaData = false
     }
-    deinit { renderer.stopRequestingMediaData(); swr_free(&swr) }
+    deinit { renderer.stopRequestingMediaData() }
 
     var time: Double { sync.currentTime().seconds }
 
@@ -51,9 +38,9 @@ final class FFAudioPlayer: @unchecked Sendable {
                 generation += 1
                 let g = generation
                 renderer.flush()
-                swr_free(&swr)
+                pcm = FFPCM()
                 decoder?.seek(to: max(t - 0.1, 0))      // 코덱 프리롤
-                startAt = t; nextSample = -1
+                startAt = t
                 renderer.requestMediaDataWhenReady(on: queue) { [weak self] in self?.feed(g) }
             }
         }
@@ -73,11 +60,29 @@ final class FFAudioPlayer: @unchecked Sendable {
             guard let (pts, f) = decoder?.next() else { renderer.stopRequestingMediaData(); return }
             let n = Int(f.pointee.nb_samples), sr = Double(f.pointee.sample_rate)
             if pts >= 0, pts + Double(n) / sr <= startAt { continue }
-            if let sb = convert(pts, f) { renderer.enqueue(sb) }
+            if let sb = pcm.convert(pts, f) { renderer.enqueue(sb) }
         }
     }
+}
 
-    private func convert(_ pts: Double, _ f: UnsafeMutablePointer<AVFrame>) -> CMSampleBuffer? {
+/// 디코딩한 오디오 프레임 → 48kHz 스테레오 float CMSampleBuffer (시각은 첫 pts 부터 샘플 수로 이어 붙인다)
+final class FFPCM {
+    private static let rate = 48000.0
+    private var swr: OpaquePointer?
+    private var swrKey: (Int32, Int32, Int32) = (0, 0, 0)
+    private var nextSample: Int64 = -1
+    private let format: CMAudioFormatDescription? = {
+        var d = AudioStreamBasicDescription(mSampleRate: 48000, mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked, mBytesPerPacket: 8, mFramesPerPacket: 1,
+            mBytesPerFrame: 8, mChannelsPerFrame: 2, mBitsPerChannel: 32, mReserved: 0)
+        var f: CMAudioFormatDescription?
+        CMAudioFormatDescriptionCreate(allocator: nil, asbd: &d, layoutSize: 0, layout: nil, magicCookieSize: 0,
+                                       magicCookie: nil, extensions: nil, formatDescriptionOut: &f)
+        return f
+    }()
+    deinit { swr_free(&swr) }
+
+    func convert(_ pts: Double, _ f: UnsafeMutablePointer<AVFrame>) -> CMSampleBuffer? {
         let key = (f.pointee.sample_rate, f.pointee.format, f.pointee.ch_layout.nb_channels)
         if swr == nil || key != swrKey {
             swr_free(&swr)
