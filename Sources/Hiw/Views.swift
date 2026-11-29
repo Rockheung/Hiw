@@ -102,14 +102,21 @@ struct GridCell: View {
     let item: MediaItem
     @State private var img: NSImage?
     var body: some View {
-        ZStack(alignment: .bottomTrailing) {
-            Rectangle().fill(.quaternary)
-            if let img { Image(nsImage: img).resizable().scaledToFill() }
-            if item.isVideo { Image(systemName: "play.fill").padding(4).background(.black.opacity(0.5), in: Circle()).padding(4) }
-        }
-        .aspectRatio(1, contentMode: .fit).clipped()
-        .task(id: item.url) { img = await ThumbCache.shared.gridThumb(item.url) }
-        .help(item.url.lastPathComponent)
+        // 칸 크기는 정사각형으로 고정하고, 이미지는 overlay 로 얹어 크기 제안에 영향을 주지 못하게 한다
+        // (scaledToFill 이 ZStack 안에 있으면 이미지 비율대로 칸이 늘어나 이웃 칸을 침범한다).
+        Color.clear
+            .aspectRatio(1, contentMode: .fit)
+            .background(.quaternary)
+            .overlay {
+                if let img { Image(nsImage: img).resizable().scaledToFill() }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if item.isVideo { Image(systemName: "play.fill").padding(4).background(.black.opacity(0.5), in: Circle()).padding(4) }
+            }
+            .clipped()
+            .contentShape(Rectangle())
+            .task(id: item.url) { img = await ThumbCache.shared.gridThumb(item.url) }
+            .help(item.url.lastPathComponent)
     }
 }
 
