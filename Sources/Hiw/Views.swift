@@ -35,27 +35,55 @@ struct ContentView: View {
     @State private var error: String?
     @State private var hovered: URL?      // 호버 중인 영상 칸 — 나머지를 어둡게
 
-    var body: some View {
-        Group {
+    @AppStorage("playerOnRight") private var playerOnRight = false
+    @State private var fill = false
+    private static let minGrid: CGFloat = 172
+
+    private func player(side: CGFloat) -> some View {
+        ZStack {
+            Color.black
             if let m = opened {
-                DetailView(item: m, items: items, onClose: { opened = nil }, onNav: { opened = $0 })
-            } else if items.isEmpty {
+                PlayerPane(item: m, items: items, fill: fill, underTrafficLights: !playerOnRight, onNav: { opened = $0 })
+            } else {
                 VStack(spacing: 12) {
                     Image(systemName: "photo.on.rectangle.angled").font(.system(size: 48))
-                    Text("폴더/파일을 드롭하거나 ⌘O").foregroundStyle(.secondary)
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 6)], spacing: 6) {
-                        ForEach(items) { it in
-                            GridCell(item: it, hovered: $hovered).onTapGesture(count: 2) { opened = it }
-                        }
-                    }.padding(6)
-                }
-                .background(Color.black.opacity(hovered != nil ? 0.3 : 0))      // 칸 사이·바탕도 함께 어둡게
-                .animation(.easeOut(duration: GridCell.zoomDuration), value: hovered)
+                    Text(items.isEmpty ? "폴더/파일을 드롭하거나 ⌘O" : "목록에서 선택하세요")
+                }.foregroundStyle(.gray)
             }
         }
+        .frame(width: side).frame(maxHeight: .infinity)
+        .clipped()
+    }
+
+    private var grid: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 6)], spacing: 6) {
+                    ForEach(items) { it in
+                        GridCell(item: it, hovered: $hovered)
+                            .overlay { if opened == it { Rectangle().stroke(Color.accentColor, lineWidth: 3).allowsHitTesting(false) } }
+                            .onTapGesture { opened = it }
+                            .id(it.id)
+                    }
+                }.padding(6).padding(.top, playerOnRight ? 24 : 0)      // 목록이 왼쪽이면 창 버튼 자리를 비운다
+            }
+            .background(Color.black.opacity(hovered != nil ? 0.3 : 0))      // 칸 사이·바탕도 함께 어둡게
+            .animation(.easeOut(duration: GridCell.zoomDuration), value: hovered)
+            .onChange(of: opened) { _, o in if let o { proxy.scrollTo(o.id) } }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    var body: some View {
+        GeometryReader { g in
+            // 영상 영역은 창 높이만큼의 정사각형. 창이 좁으면 목록 한 칸 폭을 남기고 줄인다.
+            let side = max(0, min(g.size.height, g.size.width - Self.minGrid))
+            HStack(spacing: 0) {
+                if playerOnRight { grid; player(side: side) } else { player(side: side); grid }
+            }
+        }
+        .ignoresSafeArea()
         .frame(minWidth: 800, minHeight: 560)
         .onChange(of: items) { _, _ in hovered = nil }       // 드롭 등으로 목록이 바뀌면 호버 해제
         .onChange(of: opened) { _, _ in hovered = nil }
@@ -76,9 +104,20 @@ struct ContentView: View {
             }
             return true
         }
-        .toolbar {
-            Button("열기") { open() }.keyboardShortcut("o")
-            Button("URI…") { showURI = true }.keyboardShortcut("l")
+        .background {      // 헤더 없이 단축키만
+            Group {
+                Button("열기") { open() }.keyboardShortcut("o")
+                Button("URI…") { showURI = true }.keyboardShortcut("l")
+            }.opacity(0).allowsHitTesting(false)
+        }
+        .onKey { code, mods in
+            guard mods.intersection([.command, .control, .option, .shift]).isEmpty else { return false }
+            switch code {
+            case 1: playerOnRight.toggle()      // S: 영상 영역 좌우 바꾸기
+            case 6: fill.toggle()               // Z: 전체 보기 ↔ 가득 채우기
+            default: return false
+            }
+            return true
         }
         .alert("URI 열기", isPresented: $showURI) {
             TextField("smb://host/share/dir, file://…, ~/Movies", text: $uri)
@@ -283,12 +322,14 @@ struct HoverPlayer: NSViewRepresentable {
 
 // MARK: - Detail
 
-struct DetailView: View {
+struct PlayerPane: View {
     let item: MediaItem
     let items: [MediaItem]
-    let onClose: () -> Void
+    let fill: Bool
+    let underTrafficLights: Bool
     let onNav: (MediaItem) -> Void
     @State private var badge: MediaInfo.Badge?
+    @State private var over = false
     @State private var rotation = 0     // 시계 방향 90° 단위 (0...3), 보기 전용 — 파일은 바꾸지 않는다
 
     func rotate(_ d: Int) { rotation = (rotation + d + 4) % 4 }
@@ -300,23 +341,19 @@ struct DetailView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Button { onClose() } label: { Label("목록", systemImage: "chevron.left") }.keyboardShortcut(.escape, modifiers: [])
-                Text(item.url.lastPathComponent).lineLimit(1)
-                Spacer()
-                Button { rotate(-1) } label: { Image(systemName: "rotate.left") }.help("반시계 방향 90° (⇧R)")
-                Button { rotate(1) } label: { Image(systemName: "rotate.right") }.help("시계 방향 90° (R)")
-            }.padding(8)
-            if item.isVideo { VideoDetail(url: item.url, rotation: rotation, onConverted: { onNav(MediaItem(url: $0, isVideo: true)) }).id(item.url)
-                .overlay(alignment: .top) {      // 그리드와 같은 요소·크기: 좌상단 형식·코덱, 우상단 해상도·비트레이트
-                    if let badge {
-                        HStack { BadgeChip(text: badge.type); Spacer(); BadgeChip(text: badge.spec) }
-                            .padding(8).allowsHitTesting(false)
-                    }
-                } }
-            else { ImageDetail(url: item.url, rotation: rotation).id(item.url) }
+        ZStack {
+            if item.isVideo {
+                VideoDetail(url: item.url, rotation: rotation, fill: fill, over: over,
+                            onConverted: { onNav(MediaItem(url: $0, isVideo: true)) }).id(item.url)
+            } else { ImageDetail(url: item.url, rotation: rotation, fill: fill).id(item.url) }
         }
+        .overlay(alignment: .top) {      // 그리드와 같은 요소·크기: 좌상단 형식·코덱, 우상단 해상도·비트레이트
+            if item.isVideo, let badge {
+                HStack { BadgeChip(text: badge.type); Spacer(); BadgeChip(text: badge.spec) }
+                    .padding(8).padding(.top, underTrafficLights ? 22 : 0).allowsHitTesting(false)
+            }
+        }
+        .onHover { over = $0 }
         .task(id: item.url) { badge = nil; if item.isVideo { badge = await MediaInfo.badge(for: item.url) } }
         .onChange(of: item) { _, _ in rotation = 0 }
         .onKey { code, mods in
@@ -326,7 +363,7 @@ struct DetailView: View {
             guard !item.isVideo, code == 123 || code == 124 else { return false }
             go(code == 124 ? 1 : -1); return true
         }
-        .onSwipe(enabled: !item.isVideo) { d in go(d) }
+        .onSwipe(enabled: !item.isVideo && over) { d in go(d) }
     }
 }
 
@@ -348,13 +385,14 @@ struct RotatedBox<Content: View>: View {
 struct ImageDetail: View {
     let url: URL
     let rotation: Int
+    let fill: Bool
     @State private var img: NSImage?
     var body: some View {
         RotatedBox(rotation: rotation) {
-            Group {
-                if let img { Image(nsImage: img).resizable().scaledToFit() } else { ProgressView() }
+            Color.clear.overlay {
+                if let img { Image(nsImage: img).resizable().aspectRatio(contentMode: fill ? .fill : .fit) } else { ProgressView() }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task { img = await Task.detached { NSImage(contentsOf: url) }.value }
@@ -363,10 +401,11 @@ struct ImageDetail: View {
 
 struct PlayerLayer: NSViewRepresentable {
     let player: AVPlayer
+    let fill: Bool
     func makeNSView(context: Context) -> AVPlayerView {
         let v = AVPlayerView(); v.player = player; v.controlsStyle = .none; return v
     }
-    func updateNSView(_ v: AVPlayerView, context: Context) {}
+    func updateNSView(_ v: AVPlayerView, context: Context) { v.videoGravity = fill ? .resizeAspectFill : .resizeAspect }
 }
 
 @MainActor final class VideoModel: ObservableObject {
@@ -386,6 +425,7 @@ struct PlayerLayer: NSViewRepresentable {
     @Published var convertError: String?
     @Published var loop = true         // 반복 재생 (끝에 닿으면 처음부터)
     @Published var ownMode = false     // true: 직접 그린 프레임 표시, false: AVPlayerView (재생 중)
+    @Published var activity = 0        // 탐색 조작 횟수 — 키프레임 줄을 잠깐 띄운다
     @Published var natural = CGSize(width: 16, height: 9)
     @Published var xf = CGAffineTransform.identity
 
@@ -596,6 +636,7 @@ struct PlayerLayer: NSViewRepresentable {
     func seek(toKeyframe i: Int) {
         guard keyframes.indices.contains(i) else { return }
         autoplay = false
+        activity += 1
         current = i; shown = i; lastFrame = -1
         if let soft { present(soft.frameIndex(round: keyframes[i].seconds), dir: 0); return }
         present(Int(((keyframes[i].seconds - origin) / frameDur).rounded()), dir: 0)
@@ -617,6 +658,7 @@ struct PlayerLayer: NSViewRepresentable {
     }
     func step(_ n: Int) {
         autoplay = false
+        activity += 1
         let base = ownMode && wanted >= 0 ? wanted : idx(at: player.currentTime().seconds)
         current = -1; lastFrame = -1
         present(base + n, dir: n > 0 ? 1 : -1)
@@ -697,6 +739,7 @@ struct PlayerLayer: NSViewRepresentable {
     static let secondsPerPoint = 0.004
     func scrub(dx: CGFloat, shift: Bool) {
         autoplay = false
+        activity += 1
         pausePlayback()
         if Date().timeIntervalSince(lastScrub) > 0.4 { scrubTime = currentSeconds() }
         lastScrub = Date()
@@ -713,28 +756,29 @@ struct PlayerLayer: NSViewRepresentable {
 struct VideoDetail: View {
     @StateObject private var m: VideoModel
     let rotation: Int
+    let fill: Bool
+    let over: Bool          // 커서가 영상 영역 위에 있는가
     let onConverted: (URL) -> Void
-    init(url: URL, rotation: Int, onConverted: @escaping (URL) -> Void) {
-        _m = StateObject(wrappedValue: VideoModel(url: url)); self.rotation = rotation; self.onConverted = onConverted
+    @State private var navigating = false       // 방금 탐색함
+    @State private var nearBottom = false       // 커서가 아래쪽에 있음
+    init(url: URL, rotation: Int, fill: Bool, over: Bool, onConverted: @escaping (URL) -> Void) {
+        _m = StateObject(wrappedValue: VideoModel(url: url)); self.rotation = rotation; self.fill = fill; self.over = over
+        self.onConverted = onConverted
     }
+    private var controls: Bool { navigating || nearBottom }
+    private static let sheetHeight: CGFloat = 190
 
-    var body: some View {
-        VStack(spacing: 0) {
-            RotatedBox(rotation: rotation) {
-                ZStack {
-                    PlayerLayer(player: m.player)
-                    FrameLayerView(display: m.display, natural: m.natural, xf: m.xf, visible: m.ownMode)
-                }
-            }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            Divider()
+    /// 영상 아래에 뜨는 어두운 판: 안내/변환, 키프레임 줄
+    private var sheet: some View {
+        VStack(alignment: .leading, spacing: 4) {
             if let pr = m.problem {
                 HStack {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow)
-                    Text(pr).font(.caption)
-                    if let e = m.convertError { Text(e).font(.caption).foregroundStyle(.red).lineLimit(2) }
+                    Text(pr).font(.caption2).lineLimit(2)
+                    if let e = m.convertError { Text(e).font(.caption2).foregroundStyle(.red).lineLimit(2) }
                     Spacer()
                     if m.converting { ProgressView().controlSize(.small) }
-                    Button(m.undecodable ? "미리보기용 프록시 만들기 (손실, HEVC 최대 1080p)" : "열화 없이 변환 (스트림 복사)") {
+                    Button(m.undecodable ? "프록시 만들기 (손실)" : "열화 없이 변환") {
                         m.converting = true; m.convertError = nil
                         let proxy = m.undecodable
                         Task {
@@ -742,27 +786,58 @@ struct VideoDetail: View {
                             catch { m.convertError = error.localizedDescription }
                             m.converting = false
                         }
-                    }.disabled(m.converting)
-                }.padding(.horizontal, 8).padding(.vertical, 4).background(.yellow.opacity(0.12))
+                    }.controlSize(.small).disabled(m.converting)
+                }.padding(.horizontal, 8)
             }
-            HStack { Text(m.loading ? "키프레임 스캔 중…" : "키프레임 \(m.keyframes.count)개").font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Text(m.url.lastPathComponent).lineLimit(1)
                 Spacer()
+                Text(m.loading ? "키프레임 스캔 중…" : "키프레임 \(m.keyframes.count)개").foregroundStyle(.secondary)
                 Button { m.loop.toggle() } label: { Image(systemName: "repeat") }
-                    .buttonStyle(.plain).foregroundStyle(m.loop ? Color.accentColor : Color.secondary).help("반복 재생 (L)")
-                Text("←/→ 키프레임  F/⇧F 프레임  R 회전  L 반복  space 재생").font(.caption).foregroundStyle(.secondary)
-            }.padding(.horizontal, 8).padding(.top, 4)
+                    .buttonStyle(.plain).foregroundStyle(m.loop ? Color.accentColor : Color.secondary)
+                    .help("반복 재생 (L)  ·  ←/→ 키프레임  F/⇧F 프레임  R 회전  Z 채우기  S 좌우  space 재생")
+            }.font(.caption).padding(.horizontal, 8)
             ScrollViewReader { proxy in
-                ScrollView(.horizontal) {
+                ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: 4) {
                         ForEach(Array(m.keyframes.enumerated()), id: \.offset) { i, t in
                             KeyframeCell(m: m, index: i, time: t).id(i)
                         }
-                    }.padding(8)
+                    }.padding(.horizontal, 8).padding(.bottom, 6)
                 }
-                .frame(height: 140)
+                .frame(height: 122)
                 .onChange(of: m.shown) { _, c in if c >= 0 { proxy.scrollTo(c, anchor: .center) } }
+                .onChange(of: controls) { _, v in if v, m.shown >= 0 { proxy.scrollTo(m.shown, anchor: .center) } }
             }
         }
+        .padding(.top, 24)
+        .background(LinearGradient(colors: [.clear, .black.opacity(0.7), .black.opacity(0.85)], startPoint: .top, endPoint: .bottom))
+        .environment(\.colorScheme, .dark)
+    }
+
+    var body: some View {
+        GeometryReader { g in
+            RotatedBox(rotation: rotation) {
+                ZStack {
+                    if !m.undecodable { PlayerLayer(player: m.player, fill: fill) }     // 소프트 경로에선 숨김 (재생 불가 아이콘 방지)
+                    FrameLayerView(display: m.display, natural: m.natural, xf: m.xf, fill: fill, visible: m.ownMode)
+                }
+            }
+            .frame(width: g.size.width, height: g.size.height)
+            .overlay(alignment: .bottom) { sheet.opacity(controls ? 1 : 0).allowsHitTesting(controls) }
+            .animation(.easeOut(duration: 0.18), value: controls)
+            .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                if case .active(let p) = phase { nearBottom = p.y > g.size.height - Self.sheetHeight } else { nearBottom = false }
+            }
+        }
+        .task(id: m.activity) {
+            guard m.activity > 0 else { return }
+            navigating = true
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            if !Task.isCancelled { navigating = false }
+        }
+        .overlay(alignment: .center) { if m.loading { ProgressView().controlSize(.small) } }
         .onDisappear { m.close() }
         .onKey { code, mods in
             guard mods.intersection([.command, .control, .option]).isEmpty else { return false }
@@ -780,7 +855,7 @@ struct VideoDetail: View {
             }
             return true
         }
-        .onScrollX { dx, shift in m.scrub(dx: dx, shift: shift) }
+        .onScrollX(enabled: over) { dx, shift in m.scrub(dx: dx, shift: shift) }
         .onDisappear { m.player.pause() }
     }
 }
@@ -865,15 +940,17 @@ extension View { func onSwipe(enabled: Bool = true, _ h: @escaping (Int) -> Void
 
 /// 영상용: 가로 스크롤을 손가락 이동량(오른쪽 +)과 shift 여부로 전달. 관성 포함. 가로 이벤트는 소비해 필름스트립이 따로 스크롤되지 않게 한다.
 struct ScrollModifier: ViewModifier {
+    let enabled: Bool
     let handler: (CGFloat, Bool) -> Void
     @State private var monitor: Any?
     @State private var box = HandlerBox<(CGFloat, Bool) -> Void>({ _, _ in })
+    @State private var on = HandlerBox<Bool>(true)
     func body(content: Content) -> some View {
-        box.f = handler
+        box.f = handler; on.f = enabled
         return content
             .onAppear {
                 monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { e in
-                    guard e.phase != [] || e.momentumPhase != [] else { return e }
+                    guard on.f, e.phase != [] || e.momentumPhase != [] else { return e }
                     guard abs(e.scrollingDeltaX) > abs(e.scrollingDeltaY) else { return e }
                     // 실제 손가락 이동량으로 정규화: 자연스러운 스크롤(inverted)이면 부호 그대로, 아니면 반전
                     let finger = e.isDirectionInvertedFromDevice ? e.scrollingDeltaX : -e.scrollingDeltaX
@@ -884,7 +961,7 @@ struct ScrollModifier: ViewModifier {
             .onDisappear { if let m = monitor { NSEvent.removeMonitor(m); monitor = nil } }
     }
 }
-extension View { func onScrollX(_ h: @escaping (CGFloat, Bool) -> Void) -> some View { modifier(ScrollModifier(handler: h)) } }
+extension View { func onScrollX(enabled: Bool = true, _ h: @escaping (CGFloat, Bool) -> Void) -> some View { modifier(ScrollModifier(enabled: enabled, handler: h)) } }
 
 
 
