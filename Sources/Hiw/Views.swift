@@ -407,6 +407,25 @@ struct PlayerLayer: NSViewRepresentable {
     private var foreign = false            // AVFoundation 이 컨테이너를 못 여는 파일 (webm/mkv…)
     private var audioReady = false
     private var playWhenReady = false
+    private var autoplay = true            // 열면 자동 재생 — 사용자가 먼저 조작하면 취소
+    private var closed = false
+
+    /// 준비가 되면 재생 시작. ffmpeg 경로는 앞부분(약 1초)이 디코딩될 때까지 기다린다.
+    private func autoPlay() async {
+        if let soft {
+            let ahead = min(Int(1 / soft.frameDur), soft.frameCount - 1)
+            for _ in 0..<300 where autoplay && !closed {          // 최대 30초
+                if soft.frame(ahead) != nil && (!foreign || audioReady) { break }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+        }
+        guard autoplay, !closed, player.timeControlStatus == .paused else { return }
+        autoplay = false
+        toggle()
+    }
+
+    /// 화면을 떠날 때: 대기 중인 자동 재생을 취소하고 소리를 멈춘다.
+    func close() { closed = true; playWhenReady = false; player.pause(); stopPlayTimer() }
     private var clockOffset = 0.0          // 플레이어 시각 + offset = 영상 pts
     private var poller: Timer?
     private var pollDeadline = Date.distantPast
@@ -467,9 +486,10 @@ struct PlayerLayer: NSViewRepresentable {
                             player.replaceCurrentItem(with: it)
                             observeEnd(it)
                             audioReady = true
-                            if playWhenReady { playWhenReady = false; toggle() }
+                            if playWhenReady { playWhenReady = false; if !closed { toggle() } }
                         } else { problem = (problem ?? "") + " — 오디오 추출 실패: 재생 불가" }
                     }
+                    await autoPlay()
                     return
                 } catch {
                     problem = "소프트웨어 디코딩도 실패했습니다: \(error.localizedDescription)"
@@ -483,6 +503,7 @@ struct PlayerLayer: NSViewRepresentable {
             else if r == nil { problem = "AVFoundation 이 이 파일을 읽지 못했습니다" }
             else if keyframes.isEmpty { problem = "키프레임을 찾지 못했습니다" }
             else if r!.invalid > 0 { problem = "타임스탬프가 깨진 키프레임 \(r!.invalid)개 제외됨" }
+            if r != nil { await autoPlay() }
         }
     }
 
@@ -592,6 +613,7 @@ struct PlayerLayer: NSViewRepresentable {
     // MARK: 입력
     func seek(toKeyframe i: Int) {
         guard keyframes.indices.contains(i) else { return }
+        autoplay = false
         current = i; shown = i; lastFrame = -1
         if let soft { present(soft.frameIndex(round: keyframes[i].seconds), dir: 0); return }
         present(Int(((keyframes[i].seconds - origin) / frameDur).rounded()), dir: 0)
@@ -612,6 +634,7 @@ struct PlayerLayer: NSViewRepresentable {
         seek(toKeyframe: min(max(target, 0), keyframes.count - 1))
     }
     func step(_ n: Int) {
+        autoplay = false
         let base = ownMode && wanted >= 0 ? wanted : idx(at: player.currentTime().seconds + clockOffset)
         current = -1; lastFrame = -1
         present(base + n, dir: n > 0 ? 1 : -1)
@@ -658,6 +681,7 @@ struct PlayerLayer: NSViewRepresentable {
     }
 
     func toggle() {
+        autoplay = false
         if soft != nil {
             if player.timeControlStatus == .paused {
                 if foreign && !audioReady { playWhenReady = true; return }     // 오디오 추출이 끝나면 재생 시작
@@ -686,6 +710,7 @@ struct PlayerLayer: NSViewRepresentable {
     /// 스와이프 스크럽(QuickTime 규약): 손가락을 오른쪽으로 밀면 앞으로, 왼쪽이면 뒤로. Shift = 1/6 속도.
     static let secondsPerPoint = 0.004
     func scrub(dx: CGFloat, shift: Bool) {
+        autoplay = false
         player.pause()
         if Date().timeIntervalSince(lastScrub) > 0.4 { scrubTime = currentSeconds() }
         lastScrub = Date()
@@ -752,6 +777,7 @@ struct VideoDetail: View {
                 .onChange(of: m.shown) { _, c in if c >= 0 { proxy.scrollTo(c, anchor: .center) } }
             }
         }
+        .onDisappear { m.close() }
         .onKey { code, mods in
             guard mods.intersection([.command, .control, .option]).isEmpty else { return false }
             let shift = mods.contains(.shift)
