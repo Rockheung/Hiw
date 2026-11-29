@@ -122,9 +122,9 @@ final class SoftFrameSource: @unchecked Sendable {
         let k = gopIndex(forFrame: idx)
         lock.lock(); defer { lock.unlock() }
         var want: [Int] = []
-        let margin = 45 * frameDur
-        if dir > 0, k + 1 < keyframes.count, time(of: idx) + margin >= keyframes[k + 1] { want.append(k + 1) }
-        if dir < 0, k > 0, time(of: idx) - margin <= keyframes[k] { want.append(k - 1) }
+        let margin = 150 * frameDur       // 이웃 GOP 를 일찍 준비 (4K AV1 은 GOP 하나 디코딩에 수 초)
+        if dir >= 0, k + 1 < keyframes.count, time(of: idx) + margin >= keyframes[k + 1] { want.append(k + 1) }
+        if dir <= 0, k > 0, time(of: idx) - margin <= keyframes[k] { want.append(k - 1) }
         want.append(k)
         // 더 이상 필요 없는 GOP 의 진행 중 디코딩은 취소 (받은 프레임은 유지, 필요해지면 다시 시작)
         for (gk, g) in gops where !want.contains(gk) && !g.done && !g.cancelled {
@@ -192,7 +192,9 @@ final class SoftFrameSource: @unchecked Sendable {
         onFrames?()
     }
 
-    private func makeBuffer(_ d: Data) -> CVPixelBuffer? {
+    private func makeBuffer(_ d: Data) -> CVPixelBuffer? { Self.makeNV12(d, w: outW, h: outH) }
+
+    static func makeNV12(_ d: Data, w outW: Int, h outH: Int) -> CVPixelBuffer? {
         var pb: CVPixelBuffer?
         let attrs = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary
         guard CVPixelBufferCreate(nil, outW, outH, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, attrs, &pb) == kCVReturnSuccess, let pb else { return nil }

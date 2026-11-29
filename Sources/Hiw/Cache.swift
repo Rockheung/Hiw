@@ -38,12 +38,20 @@ final class ThumbCache: @unchecked Sendable {
     }
 
     /// 그리드용: QuickLook 이 이미지/영상/RAW 등 전부 처리.
+    static func imageIOThumb(_ url: URL, maxPixel: Int) -> CGImage? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil), CGImageSourceGetCount(src) > 0 else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(src, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: maxPixel] as CFDictionary)
+    }
+
     func gridThumb(_ url: URL, size: CGFloat = 256) async -> NSImage? {
         let k = key(url, "grid\(Int(size))")
         if let i = get(k) { return i }
         let req = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: size, height: size),
                                                scale: 2, representationTypes: .thumbnail)
         guard let rep = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: req) else {
+            // QuickLook 은 확장자와 실제 내용이 다른 파일(PNG 인데 .jpg 등)을 못 만든다 → 내용을 보는 ImageIO 로 대체
+            if let cg = Self.imageIOThumb(url, maxPixel: Int(size * 2)) { return put(k, cg: cg) }
             // QuickLook 이 못 만드는 영상(webm/mkv 등)은 ffmpeg 로 대표 프레임을 뽑는다.
             guard let t = UTType(filenameExtension: url.pathExtension), t.conforms(to: .movie) || t.conforms(to: .video) || videoExts.contains(url.pathExtension.lowercased()),
                   let img = await SoftFrameSource.poster(url: url, size: size), let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }

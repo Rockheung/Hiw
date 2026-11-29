@@ -33,6 +33,7 @@ struct ContentView: View {
     @State private var showURI = false
     @State private var uri = ""
     @State private var error: String?
+    @State private var hovered: URL?      // 호버 중인 영상 칸 — 나머지를 어둡게
 
     var body: some View {
         Group {
@@ -47,13 +48,17 @@ struct ContentView: View {
                 ScrollView {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 6)], spacing: 6) {
                         ForEach(items) { it in
-                            GridCell(item: it).onTapGesture(count: 2) { opened = it }
+                            GridCell(item: it, hovered: $hovered).onTapGesture(count: 2) { opened = it }
                         }
                     }.padding(6)
                 }
+                .background(Color.black.opacity(hovered != nil ? 0.3 : 0))      // 칸 사이·바탕도 함께 어둡게
+                .animation(.easeOut(duration: GridCell.zoomDuration), value: hovered)
             }
         }
         .frame(minWidth: 800, minHeight: 560)
+        .onChange(of: items) { _, _ in hovered = nil }       // 드롭 등으로 목록이 바뀌면 호버 해제
+        .onChange(of: opened) { _, _ in hovered = nil }
         .onAppear {
             let args = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-") }.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
             guard !args.isEmpty else { return }
@@ -98,19 +103,182 @@ struct ContentView: View {
     }
 }
 
+/// 그리드·상세 공통의 작은 정보 캡슐 (형식·코덱, 해상도·비트레이트)
+struct BadgeChip: View {
+    let text: String
+    var body: some View {
+        Text(text).font(.system(size: 9, weight: .medium, design: .monospaced)).foregroundStyle(.white)
+            .padding(.horizontal, 4).padding(.vertical, 1).background(.black.opacity(0.55), in: Capsule())
+    }
+}
+
+/// 그리드 칸. 칸은 항상 정사각형.
+/// - 이미지·영상 공통: 평소엔 칸과 같은 면적을 영상 비율로 변형해 칸 안에 overflow hidden 으로 표시한다
+///   (칸 100×100, 영상 2:1 → 141×71 을 가운데 정렬해 100×100 으로 잘라 보임).
+///   마우스를 올리면 짧은 변이 칸 한 변이 되도록(2:1 → 200×100) 커지며 이웃을 덮고,
+///   (영상은) 확대가 끝나는 시점에 소리 없이 반복 재생을 시작한다. 호버 중엔 나머지 칸을 어둡게 한다.
 struct GridCell: View {
     let item: MediaItem
+    var testImage: NSImage? = nil          // 테스트용: 썸네일 주입
+    var testHover = false                  // 테스트용: 호버 상태 고정
+    private var dimmed: Bool { hovered != nil && hovered != item.url }
     @State private var img: NSImage?
+    @State private var inBase = false
+    @State private var inExp = false
+    @State private var playing = false
+    @State private var useSoft = false      // AVFoundation 으로 재생 불가 → ffmpeg 미리보기
+    @State private var badge: MediaInfo.Badge?
+    @Binding var hovered: URL?
+    @State private var probe = HoverProbe.Box()
+
+    static let zoomDuration = 0.2
+    private var hover: Bool { inBase || inExp || testHover }
+
     var body: some View {
-        ZStack(alignment: .bottomTrailing) {
-            Rectangle().fill(.quaternary)
-            if let img { Image(nsImage: img).resizable().scaledToFill() }
-            if item.isVideo { Image(systemName: "play.fill").padding(4).background(.black.opacity(0.5), in: Circle()).padding(4) }
-        }
-        .aspectRatio(1, contentMode: .fit).clipped()
-        .task(id: item.url) { img = await ThumbCache.shared.gridThumb(item.url) }
-        .help(item.url.lastPathComponent)
+        Color.clear
+            .aspectRatio(1, contentMode: .fit)
+            .overlay { GeometryReader { g in content(side: min(g.size.width, g.size.height), visible: g.bounds(of: .scrollView)).frame(width: g.size.width, height: g.size.height) } }
+            .contentShape(Rectangle())
+            .background(HoverProbe(box: probe))
+            .onHover { inBase = $0 }
+            .onDisappear { inBase = false; inExp = false; if hovered == item.url { hovered = nil } }
+            .task(id: hover) {      // 드래그 중에는 '벗어남' 이벤트가 오지 않을 수 있어, 호버 중엔 실제 커서 위치를 확인한다
+                while hover, !testHover, !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    if !Task.isCancelled, !cursorInside() { inBase = false; inExp = false }
+                }
+            }
+            .overlay { Color.black.opacity(dimmed ? 0.4 : 0).allowsHitTesting(false).animation(.easeOut(duration: Self.zoomDuration), value: dimmed) }
+            .zIndex(hover ? 10 : 0)
+            .onChange(of: hover) { _, h in
+                if h { hovered = item.url } else if hovered == item.url { hovered = nil }
+            }
+            .task(id: item.url) { if let t = testImage { img = t } else { img = await ThumbCache.shared.gridThumb(item.url) } }
+            .task(id: item.url) { if item.isVideo { badge = await MediaInfo.badge(for: item.url) } }
+            .task(id: hover) {                       // 확대가 끝나면, 재생 가능한 영상이면 재생
+                guard hover, item.isVideo else { playing = false; return }       // 재생은 영상만
+                if testHover { playing = false; return }
+                try? await Task.sleep(nanoseconds: UInt64((Self.zoomDuration + 0.03) * 1e9))   // 확대가 끝난 뒤 재생
+                guard !Task.isCancelled else { return }
+                let asset = AVURLAsset(url: item.url)
+                var avOK = false
+                if (try? await asset.load(.isPlayable)) == true,
+                   let tr = try? await asset.loadTracks(withMediaType: .video).first,
+                   (try? await tr.load(.isDecodable)) == true { avOK = true }
+                guard !Task.isCancelled else { return }
+                useSoft = !avOK
+                playing = avOK || Converter.ffmpeg != nil     // 어떤 영상이든: AVFoundation 이 안 되면 ffmpeg
+            }
+            .help(item.url.lastPathComponent)
     }
+
+    /// 커서가 칸 또는 확대된 영역 안에 있는가
+    private func cursorInside() -> Bool {
+        guard let v = probe.view, let w = v.window else { return false }
+        let tex = testImage ?? img
+        let a = tex.map { $0.size.width / max($0.size.height, 1) } ?? 16.0 / 9
+        let s = min(v.bounds.width, v.bounds.height)
+        let area = v.bounds.insetBy(dx: -max(a - 1, 0) * s / 2, dy: -max(1 / a - 1, 0) * s / 2)
+        let p = v.convert(w.mouseLocationOutsideOfEventStream, from: nil)
+        let moved = area.offsetBy(dx: probe.shift.width, dy: v.isFlipped ? probe.shift.height : -probe.shift.height)
+        return v.bounds.contains(p) || moved.contains(p)
+    }
+
+    static func shift(_ r: CGRect, into v: CGRect?) -> CGSize {
+        guard let v else { return .zero }
+        func axis(_ lo: CGFloat, _ hi: CGFloat, _ vlo: CGFloat, _ vhi: CGFloat) -> CGFloat {
+            if hi - lo > vhi - vlo { return (vlo + vhi - lo - hi) / 2 }      // 화면보다 크면 가운데
+            if lo < vlo { return vlo - lo }
+            if hi > vhi { return vhi - hi }
+            return 0
+        }
+        return CGSize(width: axis(r.minX, r.maxX, v.minX, v.maxX), height: axis(r.minY, r.maxY, v.minY, v.maxY))
+    }
+
+    private func chip(_ t: String, side s: CGFloat, alignment: Alignment) -> some View {
+        BadgeChip(text: t).frame(width: s, height: s, alignment: alignment).padding(4).allowsHitTesting(false)
+    }
+
+    @ViewBuilder private func content(side s: CGFloat, visible: CGRect?) -> some View {
+        let tex = testImage ?? img
+        do {
+            let a = tex.map { $0.size.width / max($0.size.height, 1) } ?? 16.0 / 9
+            // 평소: 칸과 같은 면적(s²), 영상 비율 a → 폭 √a·s, 높이 s/√a
+            let w = a.squareRoot() * s, h = s / a.squareRoot()
+            // 호버: 짧은 변 = s (2:1 → 2s × s)
+            let hw = a >= 1 ? a * s : s, hh = a >= 1 ? s : s / a
+            // 확대 영역이 보이는 영역 밖으로 나가면, 반대쪽으로 당겨 모서리에 붙인다
+            let shift = hover ? Self.shift(CGRect(x: (s - hw) / 2, y: (s - hh) / 2, width: hw, height: hh), into: visible) : .zero
+            let _ = probe.shift = shift
+            ZStack {
+                Rectangle().fill(.quaternary).frame(width: s, height: s)
+                ZStack {
+                    Rectangle().fill(.black.opacity(0.08))
+                    if let tex { Image(nsImage: tex).resizable().scaledToFit() }
+                }
+                .frame(width: hover ? hw : w, height: hover ? hh : h)
+                .clipped()
+                .shadow(color: .black.opacity(hover ? 0.5 : 0), radius: hover ? 12 : 0, y: 4)
+                .onHover { inExp = $0 }
+                .offset(shift)
+                if !hover, item.isVideo { Image(systemName: "play.fill").font(.caption).padding(4).background(.black.opacity(0.5), in: Circle()).foregroundStyle(.white)
+                    .frame(width: s, height: s, alignment: .bottomTrailing).padding(4).allowsHitTesting(false) }
+                if !hover, let badge {
+                    chip(badge.spec, side: s, alignment: .topTrailing)      // 해상도 · 비트레이트
+                    chip(badge.type, side: s, alignment: .topLeading)       // 형식 · 코덱
+                }
+            }
+            .frame(width: s, height: s, alignment: .center)
+            .mask { Rectangle().frame(width: hover ? s * 8 : s, height: hover ? s * 8 : s) }   // 평소엔 칸 밖을 숨김, 호버 시 해제
+            .animation(.easeOut(duration: Self.zoomDuration), value: hover)
+            // 플레이어(NSView)는 mask/shadow/clip 같은 오프스크린 효과 밖에 둔다 — 그 안에 있으면 그려지지 않는다.
+            .overlay {
+                if playing && hover {
+                    Group { if useSoft { SoftHoverPlayer(url: item.url) } else { HoverPlayer(url: item.url) } }
+                        .frame(width: hw, height: hh).offset(shift).allowsHitTesting(false)
+                }
+            }
+        }
+    }
+}
+
+/// 칸의 NSView 를 붙잡아 두어 커서 위치를 직접 물어볼 수 있게 한다
+struct HoverProbe: NSViewRepresentable {
+    final class Box { weak var view: NSView?; var shift = CGSize.zero }
+    let box: Box
+    func makeNSView(context: Context) -> NSView { let v = NSView(); box.view = v; return v }
+    func updateNSView(_ v: NSView, context: Context) { box.view = v }
+}
+
+/// 호버 미리보기: 소리 없이 반복 재생
+struct HoverPlayer: NSViewRepresentable {
+    let url: URL
+    final class Host: NSView {
+        let player = AVPlayer()
+        var obs: NSObjectProtocol?
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            wantsLayer = true
+            (layer as? AVPlayerLayer)?.videoGravity = .resizeAspect
+            (layer as? AVPlayerLayer)?.player = player
+        }
+        // 백킹 레이어로 두어야 뷰 크기에 맞게 자동으로 크기가 조정된다 (직접 layer 를 대입하면 크기 0 으로 남아 안 보인다).
+        override func makeBackingLayer() -> CALayer { AVPlayerLayer() }
+        required init?(coder: NSCoder) { fatalError() }
+        func load(_ url: URL) {
+            let item = AVPlayerItem(url: url)
+            player.replaceCurrentItem(with: item)
+            player.isMuted = true
+            obs = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+                self?.player.seek(to: .zero); self?.player.play()
+            }
+            player.play()
+        }
+        func stop() { player.pause(); player.replaceCurrentItem(with: nil); if let o = obs { NotificationCenter.default.removeObserver(o) }; obs = nil }
+    }
+    func makeNSView(context: Context) -> Host { let h = Host(frame: .zero); h.load(url); return h }
+    func updateNSView(_ v: Host, context: Context) {}
+    static func dismantleNSView(_ v: Host, coordinator: ()) { v.stop() }
 }
 
 // MARK: - Detail
@@ -120,6 +288,7 @@ struct DetailView: View {
     let items: [MediaItem]
     let onClose: () -> Void
     let onNav: (MediaItem) -> Void
+    @State private var badge: MediaInfo.Badge?
     @State private var rotation = 0     // 시계 방향 90° 단위 (0...3), 보기 전용 — 파일은 바꾸지 않는다
 
     func rotate(_ d: Int) { rotation = (rotation + d + 4) % 4 }
@@ -139,9 +308,16 @@ struct DetailView: View {
                 Button { rotate(-1) } label: { Image(systemName: "rotate.left") }.help("반시계 방향 90° (⇧R)")
                 Button { rotate(1) } label: { Image(systemName: "rotate.right") }.help("시계 방향 90° (R)")
             }.padding(8)
-            if item.isVideo { VideoDetail(url: item.url, rotation: rotation, onConverted: { onNav(MediaItem(url: $0, isVideo: true)) }).id(item.url) }
+            if item.isVideo { VideoDetail(url: item.url, rotation: rotation, onConverted: { onNav(MediaItem(url: $0, isVideo: true)) }).id(item.url)
+                .overlay(alignment: .top) {      // 그리드와 같은 요소·크기: 좌상단 형식·코덱, 우상단 해상도·비트레이트
+                    if let badge {
+                        HStack { BadgeChip(text: badge.type); Spacer(); BadgeChip(text: badge.spec) }
+                            .padding(8).allowsHitTesting(false)
+                    }
+                } }
             else { ImageDetail(url: item.url, rotation: rotation).id(item.url) }
         }
+        .task(id: item.url) { badge = nil; if item.isVideo { badge = await MediaInfo.badge(for: item.url) } }
         .onChange(of: item) { _, _ in rotation = 0 }
         .onKey { code, mods in
             if code == 15, mods.intersection([.command, .control, .option]).isEmpty {   // R
@@ -222,7 +398,7 @@ struct PlayerLayer: NSViewRepresentable {
     private var lastFrame = -1
     private var seeking = false
     private var pending: CMTime?
-    private var displayedIdx = -1      // 지금 직접 그리고 있는 프레임
+    private(set) var displayedIdx = -1      // 지금 직접 그리고 있는 프레임
     private var wanted = -1            // 가장 최근에 요청한 프레임
     private var dir = 0                // 최근 스와이프/이동 방향
     private var soft: SoftFrameSource?        // AVFoundation 이 못 여는 영상용 ffmpeg 소프트웨어 디코더
@@ -231,6 +407,25 @@ struct PlayerLayer: NSViewRepresentable {
     private var foreign = false            // AVFoundation 이 컨테이너를 못 여는 파일 (webm/mkv…)
     private var audioReady = false
     private var playWhenReady = false
+    private var autoplay = true            // 열면 자동 재생 — 사용자가 먼저 조작하면 취소
+    private var closed = false
+
+    /// 준비가 되면 재생 시작. ffmpeg 경로는 앞부분(약 1초)이 디코딩될 때까지 기다린다.
+    private func autoPlay() async {
+        if let soft {
+            let ahead = min(Int(1 / soft.frameDur), soft.frameCount - 1)
+            for _ in 0..<300 where autoplay && !closed {          // 최대 30초
+                if soft.frame(ahead) != nil && (!foreign || audioReady) { break }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+        }
+        guard autoplay, !closed, player.timeControlStatus == .paused else { return }
+        autoplay = false
+        toggle()
+    }
+
+    /// 화면을 떠날 때: 대기 중인 자동 재생을 취소하고 소리를 멈춘다.
+    func close() { closed = true; playWhenReady = false; player.pause(); stopPlayTimer() }
     private var clockOffset = 0.0          // 플레이어 시각 + offset = 영상 pts
     private var poller: Timer?
     private var pollDeadline = Date.distantPast
@@ -291,9 +486,10 @@ struct PlayerLayer: NSViewRepresentable {
                             player.replaceCurrentItem(with: it)
                             observeEnd(it)
                             audioReady = true
-                            if playWhenReady { playWhenReady = false; toggle() }
+                            if playWhenReady { playWhenReady = false; if !closed { toggle() } }
                         } else { problem = (problem ?? "") + " — 오디오 추출 실패: 재생 불가" }
                     }
+                    await autoPlay()
                     return
                 } catch {
                     problem = "소프트웨어 디코딩도 실패했습니다: \(error.localizedDescription)"
@@ -307,6 +503,7 @@ struct PlayerLayer: NSViewRepresentable {
             else if r == nil { problem = "AVFoundation 이 이 파일을 읽지 못했습니다" }
             else if keyframes.isEmpty { problem = "키프레임을 찾지 못했습니다" }
             else if r!.invalid > 0 { problem = "타임스탬프가 깨진 키프레임 \(r!.invalid)개 제외됨" }
+            if r != nil { await autoPlay() }
         }
     }
 
@@ -416,6 +613,7 @@ struct PlayerLayer: NSViewRepresentable {
     // MARK: 입력
     func seek(toKeyframe i: Int) {
         guard keyframes.indices.contains(i) else { return }
+        autoplay = false
         current = i; shown = i; lastFrame = -1
         if let soft { present(soft.frameIndex(round: keyframes[i].seconds), dir: 0); return }
         present(Int(((keyframes[i].seconds - origin) / frameDur).rounded()), dir: 0)
@@ -436,6 +634,7 @@ struct PlayerLayer: NSViewRepresentable {
         seek(toKeyframe: min(max(target, 0), keyframes.count - 1))
     }
     func step(_ n: Int) {
+        autoplay = false
         let base = ownMode && wanted >= 0 ? wanted : idx(at: player.currentTime().seconds + clockOffset)
         current = -1; lastFrame = -1
         present(base + n, dir: n > 0 ? 1 : -1)
@@ -449,8 +648,9 @@ struct PlayerLayer: NSViewRepresentable {
             displayedIdx = wanted; ownMode = true
             updateShown(seconds: soft.time(of: wanted))
         } else if dir != 0, let (j, pb) = soft.nearest(atOrBefore: wanted), j != displayedIdx,
-                  dir > 0 ? j > displayedIdx : j < displayedIdx {
-            // 목표 프레임은 아직 디코딩 중: 방향이 맞는 가장 가까운 프레임(보통 GOP 의 키프레임)을 먼저 보여 준다.
+                  abs(wanted - j) <= 3, dir > 0 ? j > displayedIdx : j < displayedIdx {
+            // 목표 프레임은 아직 디코딩 중: 바로 근처(3프레임 이내)만 대신 보여 주고, 멀면 이전 프레임을 유지한다
+            // (먼 프레임을 보여 주면 GOP 경계에서 화면이 키프레임 쪽으로 튄다).
             display.show(pb)
             displayedIdx = j; ownMode = true
             updateShown(seconds: soft.time(of: j))
@@ -481,6 +681,7 @@ struct PlayerLayer: NSViewRepresentable {
     }
 
     func toggle() {
+        autoplay = false
         if soft != nil {
             if player.timeControlStatus == .paused {
                 if foreign && !audioReady { playWhenReady = true; return }     // 오디오 추출이 끝나면 재생 시작
@@ -509,6 +710,7 @@ struct PlayerLayer: NSViewRepresentable {
     /// 스와이프 스크럽(QuickTime 규약): 손가락을 오른쪽으로 밀면 앞으로, 왼쪽이면 뒤로. Shift = 1/6 속도.
     static let secondsPerPoint = 0.004
     func scrub(dx: CGFloat, shift: Bool) {
+        autoplay = false
         player.pause()
         if Date().timeIntervalSince(lastScrub) > 0.4 { scrubTime = currentSeconds() }
         lastScrub = Date()
@@ -575,6 +777,7 @@ struct VideoDetail: View {
                 .onChange(of: m.shown) { _, c in if c >= 0 { proxy.scrollTo(c, anchor: .center) } }
             }
         }
+        .onDisappear { m.close() }
         .onKey { code, mods in
             guard mods.intersection([.command, .control, .option]).isEmpty else { return false }
             let shift = mods.contains(.shift)
@@ -696,6 +899,7 @@ struct ScrollModifier: ViewModifier {
     }
 }
 extension View { func onScrollX(_ h: @escaping (CGFloat, Bool) -> Void) -> some View { modifier(ScrollModifier(handler: h)) } }
+
 
 
 
