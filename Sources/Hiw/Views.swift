@@ -167,7 +167,7 @@ struct GridCell: View {
                    (try? await tr.load(.isDecodable)) == true { avOK = true }
                 guard !Task.isCancelled else { return }
                 useSoft = !avOK
-                playing = avOK || Converter.ffmpeg != nil     // 어떤 영상이든: AVFoundation 이 안 되면 ffmpeg
+                playing = true                                 // 어떤 영상이든: AVFoundation 이 안 되면 FFmpeg
             }
             .help(item.url.lastPathComponent)
     }
@@ -405,8 +405,8 @@ struct PlayerLayer: NSViewRepresentable {
     private var playTimer: Timer?
     private var endObserver: NSObjectProtocol?
     private var foreign = false            // AVFoundation 이 컨테이너를 못 여는 파일 (webm/mkv…)
-    private var audioReady = false
-    private var playWhenReady = false
+    private var audio: FFAudioPlayer?      // 소프트 경로의 소리·시계 (AVFoundation 경로는 player)
+    private var isPlaying: Bool { soft != nil ? audio?.isPlaying == true : player.timeControlStatus != .paused }
     private var autoplay = true            // 열면 자동 재생 — 사용자가 먼저 조작하면 취소
     private var closed = false
 
@@ -415,18 +415,18 @@ struct PlayerLayer: NSViewRepresentable {
         if let soft {
             let ahead = min(Int(1 / soft.frameDur), soft.frameCount - 1)
             for _ in 0..<300 where autoplay && !closed {          // 최대 30초
-                if soft.frame(ahead) != nil && (!foreign || audioReady) { break }
+                if soft.frame(ahead) != nil { break }
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
         }
-        guard autoplay, !closed, player.timeControlStatus == .paused else { return }
+        guard autoplay, !closed, !isPlaying else { return }
         autoplay = false
         toggle()
     }
 
     /// 화면을 떠날 때: 대기 중인 자동 재생을 취소하고 소리를 멈춘다.
-    func close() { closed = true; playWhenReady = false; player.pause(); stopPlayTimer() }
-    private var clockOffset = 0.0          // 플레이어 시각 + offset = 영상 pts
+    func close() { closed = true; pausePlayback(); stopPlayTimer() }
+    private func pausePlayback() { player.pause(); audio?.pause() }
     private var poller: Timer?
     private var pollDeadline = Date.distantPast
 
@@ -468,27 +468,16 @@ struct PlayerLayer: NSViewRepresentable {
                 do {
                     let sfs = try await SoftFrameSource.make(url: url)
                     frameDur = sfs.frameDur; duration = sfs.duration
-                    clockOffset = foreign ? sfs.startTime : 0
                     keyframes = sfs.keyframes.map { CMTime(seconds: $0, preferredTimescale: 90000) }
                     natural = CGSize(width: sfs.outW, height: sfs.outH); xf = .identity
                     aspect = max(0.3, min(CGFloat(sfs.outW) / CGFloat(sfs.outH), 4))
                     sfs.onFrames = { [weak self] in DispatchQueue.main.async { self?.softTick() } }
                     soft = sfs
                     loading = false
-                    problem = foreign ? "이 형식은 macOS 가 열지 못해 ffmpeg 로 표시합니다 (최대 1600폭, 처음 지나가는 구간은 느릴 수 있음)"
-                                      : "이 Mac 은 이 코덱을 디코딩하지 못해 ffmpeg 소프트웨어 디코딩으로 표시합니다 (최대 1600폭, 처음 지나가는 구간은 느릴 수 있음)"
+                    problem = foreign ? "이 형식은 macOS 가 열지 못해 FFmpeg 로 표시합니다 (최대 1600폭, 처음 지나가는 구간은 느릴 수 있음)"
+                                      : "이 Mac 은 이 코덱을 디코딩하지 못해 FFmpeg 소프트웨어 디코딩으로 표시합니다 (최대 1600폭, 처음 지나가는 구간은 느릴 수 있음)"
                     present(0, dir: 0)
-                    if foreign {
-                        // 소리·재생 시계: 오디오(없으면 무음)를 뽑아 AVPlayer 에 붙인다. 조작 중엔 재생하지 않으므로 소리도 나지 않는다.
-                        let dur = sfs.duration
-                        if let a = await SoftFrameSource.extractAudio(url: url, duration: dur) {
-                            let it = AVPlayerItem(url: a)
-                            player.replaceCurrentItem(with: it)
-                            observeEnd(it)
-                            audioReady = true
-                            if playWhenReady { playWhenReady = false; if !closed { toggle() } }
-                        } else { problem = (problem ?? "") + " — 오디오 추출 실패: 재생 불가" }
-                    }
+                    audio = FFAudioPlayer(url: url)      // 소리와 재생 시계
                     await autoPlay()
                     return
                 } catch {
@@ -523,7 +512,6 @@ struct PlayerLayer: NSViewRepresentable {
             Task { @MainActor in
                 guard let self, self.loop else { return }
                 self.player.play()
-                if self.soft != nil { self.startPlayTimer() }
             }
         }
     }
@@ -532,12 +520,6 @@ struct PlayerLayer: NSViewRepresentable {
     private func idx(at t: Double) -> Int {
         if let soft { return max(soft.index(at: t), 0) }
         return Int(floor((t - origin) / frameDur + 1e-6))
-    }
-    /// 소프트 경로: 플레이어(오디오) 시각 ↔ 영상 pts
-    private func playerTime(forFrame i: Int) -> CMTime {
-        guard let soft else { return midTime(i) }
-        let t = soft.time(of: i) + (i + 1 < soft.frameCount ? (soft.time(of: i + 1) - soft.time(of: i)) / 2 : soft.frameDur / 2) - clockOffset
-        return CMTime(seconds: max(t, 0), preferredTimescale: 90000)
     }
     private func midTime(_ i: Int) -> CMTime {
         let mid = origin + (Double(i) + 0.5) * frameDur       // CMTime(seconds:) 는 내림 → 프레임 중앙을 정확한 틱으로
@@ -558,7 +540,7 @@ struct PlayerLayer: NSViewRepresentable {
     // MARK: 표시: 요청 → 시크 → 출력 폴링 → 방향 필터 → 직접 그리기
     private func present(_ i0: Int, dir d: Int) {
         let i = min(max(i0, 0), maxIdx)
-        player.pause()
+        pausePlayback()
         wanted = i; dir = d
         if let soft {                    // 소프트 경로: 조작 중에는 재생(소리)을 멈추고 캐시된 프레임만 그린다
             stopPlayTimer()
@@ -635,14 +617,14 @@ struct PlayerLayer: NSViewRepresentable {
     }
     func step(_ n: Int) {
         autoplay = false
-        let base = ownMode && wanted >= 0 ? wanted : idx(at: player.currentTime().seconds + clockOffset)
+        let base = ownMode && wanted >= 0 ? wanted : idx(at: player.currentTime().seconds)
         current = -1; lastFrame = -1
         present(base + n, dir: n > 0 ? 1 : -1)
     }
     // MARK: 소프트웨어 디코딩 경로
     /// 정지/스크럽 중: 요청한 프레임이 캐시에 있으면 그린다. 없으면 이전 프레임 유지(디코딩이 끝나면 다시 호출됨).
     private func softTick() {
-        guard let soft, wanted >= 0, player.timeControlStatus == .paused, wanted != displayedIdx else { return }
+        guard let soft, wanted >= 0, !isPlaying, wanted != displayedIdx else { return }
         if let pb = soft.frame(wanted) {
             display.show(pb)
             displayedIdx = wanted; ownMode = true
@@ -665,9 +647,14 @@ struct PlayerLayer: NSViewRepresentable {
     private func stopPlayTimer() { playTimer?.invalidate(); playTimer = nil }
     /// 재생 중: AVPlayer(오디오) 시계에 맞는 프레임을 그린다. 디코딩이 늦으면 이전 프레임 유지.
     private func playTick() {
-        guard let soft else { return }
-        if player.timeControlStatus == .paused { stopPlayTimer(); return }
-        let i = min(max(idx(at: player.currentTime().seconds + clockOffset), 0), maxIdx)
+        guard let soft, let audio else { return }
+        if !audio.isPlaying { stopPlayTimer(); return }
+        let t = audio.time
+        if t >= soft.duration {                    // 끝: 반복이면 처음부터
+            if loop { audio.play(from: soft.time(of: 0)); displayedIdx = -1 } else { audio.pause(); stopPlayTimer() }
+            return
+        }
+        let i = min(max(idx(at: t), 0), maxIdx)
         wanted = i
         soft.request(i, dir: 1)
         if i != displayedIdx, let pb = soft.frame(i) {
@@ -682,18 +669,17 @@ struct PlayerLayer: NSViewRepresentable {
 
     func toggle() {
         autoplay = false
-        if soft != nil {
-            if player.timeControlStatus == .paused {
-                if foreign && !audioReady { playWhenReady = true; return }     // 오디오 추출이 끝나면 재생 시작
-                // 소리는 조작하지 않는 이 시점에만: 보이는 프레임 위치부터 재생
-                let t = playerTime(forFrame: max(wanted, 0))
+        if let soft, let audio {
+            if !audio.isPlaying {
+                // 소리는 조작하지 않는 이 시점에만: 보이는 프레임 위치부터 재생 (끝이면 처음부터)
+                let i = wanted >= soft.frameCount - 1 ? 0 : max(wanted, 0)
                 current = -1
-                player.seek(to: t, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-                    Task { @MainActor in self?.player.play(); self?.startPlayTimer() }
-                }
+                audio.play(from: soft.time(of: i))
+                startPlayTimer()
             } else {
-                player.pause(); stopPlayTimer()
-                present(idx(at: player.currentTime().seconds + clockOffset), dir: 0)
+                let t = audio.time
+                audio.pause(); stopPlayTimer()
+                present(idx(at: t), dir: 0)
             }
             return
         }
@@ -711,7 +697,7 @@ struct PlayerLayer: NSViewRepresentable {
     static let secondsPerPoint = 0.004
     func scrub(dx: CGFloat, shift: Bool) {
         autoplay = false
-        player.pause()
+        pausePlayback()
         if Date().timeIntervalSince(lastScrub) > 0.4 { scrubTime = currentSeconds() }
         lastScrub = Date()
         scrubTime += Double(dx) * Self.secondsPerPoint / (shift ? 6 : 1)

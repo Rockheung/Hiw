@@ -1,4 +1,5 @@
 import AVFoundation
+import CFFmpeg
 
 /// 그리드 칸에 작게 표시할 영상 정보: 해상도 등급(4K/1080p…)과 비트레이트.
 enum MediaInfo {
@@ -30,16 +31,13 @@ enum MediaInfo {
             let d = size.applying(t); w = abs(d.width); h = abs(d.height)
             bps = Double((try? await tr.load(.estimatedDataRate)) ?? 0)
             if let fd = (try? await tr.load(.formatDescriptions))?.first { codec = codecName(fourcc: CMFormatDescriptionGetMediaSubType(fd)) }
-        } else if let (ffprobe) = Converter.ffprobe,
-                  let (rc, data, _) = try? Converter.run(ffprobe, ["-v", "error", "-select_streams", "v:0",
-                      "-show_entries", "stream=codec_name,width,height,bit_rate:stream_side_data=rotation:format=bit_rate", "-of", "json", url.path]),
-                  rc == 0, let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let st = (j["streams"] as? [[String: Any]])?.first {
-            codec = (st["codec_name"] as? String) ?? ""
-            w = Double(st["width"] as? Int ?? 0); h = Double(st["height"] as? Int ?? 0)
-            let rot = ((st["side_data_list"] as? [[String: Any]])?.compactMap { $0["rotation"] as? Double }.first) ?? 0
-            if Int(abs(rot)) % 180 == 90 { swap(&w, &h) }
-            bps = Double((st["bit_rate"] as? String) ?? "") ?? Double(((j["format"] as? [String: Any])?["bit_rate"] as? String) ?? "") ?? 0
+        } else if let input = try? FFInput(url), let v = input.best(AVMEDIA_TYPE_VIDEO) {
+            // AVFoundation 이 못 여는 컨테이너
+            let st = input.stream(v), par = st.pointee.codecpar!.pointee
+            codec = String(cString: avcodec_get_name(par.codec_id))
+            w = Double(par.width); h = Double(par.height)
+            if FFVideoReader.rotation(st) % 180 != 0 { swap(&w, &h) }
+            bps = Double(par.bit_rate > 0 ? par.bit_rate : input.fmt!.pointee.bit_rate)
         }
         if bps <= 0, let dur = try? await asset.load(.duration).seconds, dur.isFinite, dur > 0,
            let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? Int {
