@@ -3,3 +3,4 @@ build/
 .DS_Store
 *.proxy.mp4
 *.fixed.mov
+dist/
