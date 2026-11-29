@@ -192,7 +192,9 @@ final class SoftFrameSource: @unchecked Sendable {
         onFrames?()
     }
 
-    private func makeBuffer(_ d: Data) -> CVPixelBuffer? {
+    private func makeBuffer(_ d: Data) -> CVPixelBuffer? { Self.makeNV12(d, w: outW, h: outH) }
+
+    static func makeNV12(_ d: Data, w outW: Int, h outH: Int) -> CVPixelBuffer? {
         var pb: CVPixelBuffer?
         let attrs = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary
         guard CVPixelBufferCreate(nil, outW, outH, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, attrs, &pb) == kCVReturnSuccess, let pb else { return nil }

@@ -112,6 +112,7 @@ struct GridCell: View {
     @State private var inBase = false
     @State private var inExp = false
     @State private var playing = false
+    @State private var useSoft = false      // AVFoundation 으로 재생 불가 → ffmpeg 미리보기
     @State private var badge: String?
 
     static let zoomDuration = 0.2
@@ -132,9 +133,13 @@ struct GridCell: View {
                 try? await Task.sleep(nanoseconds: UInt64((Self.zoomDuration + 0.03) * 1e9))   // 확대가 끝난 뒤 재생
                 guard !Task.isCancelled else { return }
                 let asset = AVURLAsset(url: item.url)
+                var avOK = false
                 if (try? await asset.load(.isPlayable)) == true,
                    let tr = try? await asset.loadTracks(withMediaType: .video).first,
-                   (try? await tr.load(.isDecodable)) == true { playing = true }
+                   (try? await tr.load(.isDecodable)) == true { avOK = true }
+                guard !Task.isCancelled else { return }
+                useSoft = !avOK
+                playing = avOK || Converter.ffmpeg != nil     // 어떤 영상이든: AVFoundation 이 안 되면 ffmpeg
             }
             .help(item.url.lastPathComponent)
     }
@@ -168,7 +173,10 @@ struct GridCell: View {
             .animation(.easeOut(duration: Self.zoomDuration), value: hover)
             // 플레이어(NSView)는 mask/shadow/clip 같은 오프스크린 효과 밖에 둔다 — 그 안에 있으면 그려지지 않는다.
             .overlay {
-                if playing && hover { HoverPlayer(url: item.url).frame(width: hw, height: hh).allowsHitTesting(false) }
+                if playing && hover {
+                    Group { if useSoft { SoftHoverPlayer(url: item.url) } else { HoverPlayer(url: item.url) } }
+                        .frame(width: hw, height: hh).allowsHitTesting(false)
+                }
             }
         } else {
             Rectangle().fill(.quaternary).frame(width: s, height: s)
