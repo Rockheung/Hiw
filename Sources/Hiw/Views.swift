@@ -55,7 +55,7 @@ struct ContentView: View {
             ScrollView {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 6)], spacing: 6) {
                     ForEach(items) { it in
-                        GridCell(item: it, hovered: $hovered)
+                        GridCell(item: it, hoverEnabled: opened == nil, hovered: $hovered)
                             .overlay { if opened == it { Rectangle().stroke(Color.accentColor, lineWidth: 3).allowsHitTesting(false) } }
                             .onTapGesture { opened = it }
                             .id(it.id)
@@ -167,6 +167,7 @@ struct GridCell: View {
     let item: MediaItem
     var testImage: NSImage? = nil          // 테스트용: 썸네일 주입
     var testHover = false                  // 테스트용: 호버 상태 고정
+    var hoverEnabled = true                // 재생 영역이 열려 있으면 호버 동작(확대·어둡게·재생) 없음
     private var dimmed: Bool { hovered != nil && hovered != item.url }
     @State private var img: NSImage?
     @State private var inBase = false
@@ -178,7 +179,7 @@ struct GridCell: View {
     @State private var probe = HoverProbe.Box()
 
     static let zoomDuration = 0.2
-    private var hover: Bool { inBase || inExp || testHover }
+    private var hover: Bool { hoverEnabled && (inBase || inExp || testHover) }
 
     var body: some View {
         Color.clear
