@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 VERSION="${1:-$(git describe --tags --abbrev=0 2>/dev/null || echo v0.0.0)}"
 VERSION="${VERSION#v}"
 BUILD="$(git rev-list --count HEAD)"
+[[ -d vendor/ffmpeg/lib ]] || scripts/build-ffmpeg.sh
 swift build -c release --arch arm64
 BIN="$(swift build -c release --arch arm64 --show-bin-path)/Hiw"
 APP=build/Hiw.app
