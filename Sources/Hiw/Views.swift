@@ -916,7 +916,7 @@ extension View { func onKey(_ h: @escaping (UInt16, NSEvent.ModifierFlags) -> Bo
 
 final class HandlerBox<F> { var f: F; init(_ f: F) { self.f = f } }
 
-/// 이미지용: 두 손가락 가로 스와이프 → -1(이전)/+1(다음), 제스처당 1회. (관성 구간 포함, began/공백으로 제스처 경계)
+/// 이미지용: 두 손가락 가로 스와이프(오른쪽 = 다음) → -1(이전)/+1(다음), 제스처당 1회. (관성 구간 포함, began/공백으로 제스처 경계)
 struct SwipeModifier: ViewModifier {
     let enabled: Bool
     let handler: (Int) -> Void
@@ -935,8 +935,8 @@ struct SwipeModifier: ViewModifier {
                     last = now
                     let horizontal = abs(e.scrollingDeltaX) > abs(e.scrollingDeltaY)
                     if horizontal, !fired {
-                        accum += e.scrollingDeltaX
-                        if abs(accum) > 30 { fired = true; box.f(accum < 0 ? 1 : -1) }
+                        accum += e.isDirectionInvertedFromDevice ? e.scrollingDeltaX : -e.scrollingDeltaX   // 실제 손가락 이동량
+                        if abs(accum) > 30 { fired = true; box.f(accum > 0 ? 1 : -1) }     // 영상과 같은 방향: 오른쪽 = 다음
                     }
                     return horizontal ? nil : e
                 }
