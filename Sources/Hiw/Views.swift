@@ -102,11 +102,10 @@ struct ContentView: View {
 }
 
 /// 그리드 칸. 칸은 항상 정사각형.
-/// - 이미지: 칸을 가득 채우고 넘치는 부분은 잘라낸다.
-/// - 영상: 평소엔 칸과 같은 면적을 영상 비율로 변형해 칸 안에 overflow hidden 으로 표시한다
+/// - 이미지·영상 공통: 평소엔 칸과 같은 면적을 영상 비율로 변형해 칸 안에 overflow hidden 으로 표시한다
 ///   (칸 100×100, 영상 2:1 → 141×71 을 가운데 정렬해 100×100 으로 잘라 보임).
 ///   마우스를 올리면 짧은 변이 칸 한 변이 되도록(2:1 → 200×100) 커지며 이웃을 덮고,
-///   확대가 끝나는 시점에 소리 없이 반복 재생을 시작한다.
+///   (영상은) 확대가 끝나는 시점에 소리 없이 반복 재생을 시작한다. 호버 중엔 나머지 칸을 어둡게 한다.
 struct GridCell: View {
     let item: MediaItem
     var testImage: NSImage? = nil          // 테스트용: 썸네일 주입
@@ -121,7 +120,7 @@ struct GridCell: View {
     @Binding var hovered: URL?
 
     static let zoomDuration = 0.2
-    private var hover: Bool { item.isVideo && (inBase || inExp || testHover) }
+    private var hover: Bool { inBase || inExp || testHover }
 
     var body: some View {
         Color.clear
@@ -137,7 +136,7 @@ struct GridCell: View {
             .task(id: item.url) { if let t = testImage { img = t } else { img = await ThumbCache.shared.gridThumb(item.url) } }
             .task(id: item.url) { if item.isVideo { badge = await MediaInfo.badge(for: item.url) } }
             .task(id: hover) {                       // 확대가 끝나면, 재생 가능한 영상이면 재생
-                guard hover else { playing = false; return }
+                guard hover, item.isVideo else { playing = false; return }       // 재생은 영상만
                 if testHover { playing = false; return }
                 try? await Task.sleep(nanoseconds: UInt64((Self.zoomDuration + 0.03) * 1e9))   // 확대가 끝난 뒤 재생
                 guard !Task.isCancelled else { return }
@@ -161,7 +160,7 @@ struct GridCell: View {
 
     @ViewBuilder private func content(side s: CGFloat) -> some View {
         let tex = testImage ?? img
-        if item.isVideo {
+        do {
             let a = tex.map { $0.size.width / max($0.size.height, 1) } ?? 16.0 / 9
             // 평소: 칸과 같은 면적(s²), 영상 비율 a → 폭 √a·s, 높이 s/√a
             let w = a.squareRoot() * s, h = s / a.squareRoot()
@@ -177,7 +176,7 @@ struct GridCell: View {
                 .clipped()
                 .shadow(color: .black.opacity(hover ? 0.5 : 0), radius: hover ? 12 : 0, y: 4)
                 .onHover { inExp = $0 }
-                if !hover { Image(systemName: "play.fill").font(.caption).padding(4).background(.black.opacity(0.5), in: Circle()).foregroundStyle(.white)
+                if !hover, item.isVideo { Image(systemName: "play.fill").font(.caption).padding(4).background(.black.opacity(0.5), in: Circle()).foregroundStyle(.white)
                     .frame(width: s, height: s, alignment: .bottomTrailing).padding(4).allowsHitTesting(false) }
                 if !hover, let badge {
                     chip(badge.spec, side: s, alignment: .topTrailing)      // 해상도 · 비트레이트
@@ -194,10 +193,6 @@ struct GridCell: View {
                         .frame(width: hw, height: hh).allowsHitTesting(false)
                 }
             }
-        } else {
-            Rectangle().fill(.quaternary).frame(width: s, height: s)
-                .overlay { if let tex { Image(nsImage: tex).resizable().scaledToFill() } }
-                .clipped()
         }
     }
 }
