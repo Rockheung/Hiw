@@ -398,7 +398,7 @@ struct PlayerLayer: NSViewRepresentable {
     private var lastFrame = -1
     private var seeking = false
     private var pending: CMTime?
-    private var displayedIdx = -1      // 지금 직접 그리고 있는 프레임
+    private(set) var displayedIdx = -1      // 지금 직접 그리고 있는 프레임
     private var wanted = -1            // 가장 최근에 요청한 프레임
     private var dir = 0                // 최근 스와이프/이동 방향
     private var soft: SoftFrameSource?        // AVFoundation 이 못 여는 영상용 ffmpeg 소프트웨어 디코더
@@ -625,8 +625,9 @@ struct PlayerLayer: NSViewRepresentable {
             displayedIdx = wanted; ownMode = true
             updateShown(seconds: soft.time(of: wanted))
         } else if dir != 0, let (j, pb) = soft.nearest(atOrBefore: wanted), j != displayedIdx,
-                  dir > 0 ? j > displayedIdx : j < displayedIdx {
-            // 목표 프레임은 아직 디코딩 중: 방향이 맞는 가장 가까운 프레임(보통 GOP 의 키프레임)을 먼저 보여 준다.
+                  abs(wanted - j) <= 3, dir > 0 ? j > displayedIdx : j < displayedIdx {
+            // 목표 프레임은 아직 디코딩 중: 바로 근처(3프레임 이내)만 대신 보여 주고, 멀면 이전 프레임을 유지한다
+            // (먼 프레임을 보여 주면 GOP 경계에서 화면이 키프레임 쪽으로 튄다).
             display.show(pb)
             displayedIdx = j; ownMode = true
             updateShown(seconds: soft.time(of: j))
