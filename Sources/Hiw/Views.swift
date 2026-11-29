@@ -137,7 +137,7 @@ struct GridCell: View {
     var body: some View {
         Color.clear
             .aspectRatio(1, contentMode: .fit)
-            .overlay { GeometryReader { g in content(side: min(g.size.width, g.size.height)).frame(width: g.size.width, height: g.size.height) } }
+            .overlay { GeometryReader { g in content(side: min(g.size.width, g.size.height), visible: g.bounds(of: .scrollView)).frame(width: g.size.width, height: g.size.height) } }
             .contentShape(Rectangle())
             .background(HoverProbe(box: probe))
             .onHover { inBase = $0 }
@@ -179,14 +179,27 @@ struct GridCell: View {
         let a = tex.map { $0.size.width / max($0.size.height, 1) } ?? 16.0 / 9
         let s = min(v.bounds.width, v.bounds.height)
         let area = v.bounds.insetBy(dx: -max(a - 1, 0) * s / 2, dy: -max(1 / a - 1, 0) * s / 2)
-        return area.contains(v.convert(w.mouseLocationOutsideOfEventStream, from: nil))
+        let p = v.convert(w.mouseLocationOutsideOfEventStream, from: nil)
+        let moved = area.offsetBy(dx: probe.shift.width, dy: v.isFlipped ? probe.shift.height : -probe.shift.height)
+        return v.bounds.contains(p) || moved.contains(p)
+    }
+
+    static func shift(_ r: CGRect, into v: CGRect?) -> CGSize {
+        guard let v else { return .zero }
+        func axis(_ lo: CGFloat, _ hi: CGFloat, _ vlo: CGFloat, _ vhi: CGFloat) -> CGFloat {
+            if hi - lo > vhi - vlo { return (vlo + vhi - lo - hi) / 2 }      // 화면보다 크면 가운데
+            if lo < vlo { return vlo - lo }
+            if hi > vhi { return vhi - hi }
+            return 0
+        }
+        return CGSize(width: axis(r.minX, r.maxX, v.minX, v.maxX), height: axis(r.minY, r.maxY, v.minY, v.maxY))
     }
 
     private func chip(_ t: String, side s: CGFloat, alignment: Alignment) -> some View {
         BadgeChip(text: t).frame(width: s, height: s, alignment: alignment).padding(4).allowsHitTesting(false)
     }
 
-    @ViewBuilder private func content(side s: CGFloat) -> some View {
+    @ViewBuilder private func content(side s: CGFloat, visible: CGRect?) -> some View {
         let tex = testImage ?? img
         do {
             let a = tex.map { $0.size.width / max($0.size.height, 1) } ?? 16.0 / 9
@@ -194,6 +207,9 @@ struct GridCell: View {
             let w = a.squareRoot() * s, h = s / a.squareRoot()
             // 호버: 짧은 변 = s (2:1 → 2s × s)
             let hw = a >= 1 ? a * s : s, hh = a >= 1 ? s : s / a
+            // 확대 영역이 보이는 영역 밖으로 나가면, 반대쪽으로 당겨 모서리에 붙인다
+            let shift = hover ? Self.shift(CGRect(x: (s - hw) / 2, y: (s - hh) / 2, width: hw, height: hh), into: visible) : .zero
+            let _ = probe.shift = shift
             ZStack {
                 Rectangle().fill(.quaternary).frame(width: s, height: s)
                 ZStack {
@@ -204,6 +220,7 @@ struct GridCell: View {
                 .clipped()
                 .shadow(color: .black.opacity(hover ? 0.5 : 0), radius: hover ? 12 : 0, y: 4)
                 .onHover { inExp = $0 }
+                .offset(shift)
                 if !hover, item.isVideo { Image(systemName: "play.fill").font(.caption).padding(4).background(.black.opacity(0.5), in: Circle()).foregroundStyle(.white)
                     .frame(width: s, height: s, alignment: .bottomTrailing).padding(4).allowsHitTesting(false) }
                 if !hover, let badge {
@@ -218,7 +235,7 @@ struct GridCell: View {
             .overlay {
                 if playing && hover {
                     Group { if useSoft { SoftHoverPlayer(url: item.url) } else { HoverPlayer(url: item.url) } }
-                        .frame(width: hw, height: hh).allowsHitTesting(false)
+                        .frame(width: hw, height: hh).offset(shift).allowsHitTesting(false)
                 }
             }
         }
@@ -227,7 +244,7 @@ struct GridCell: View {
 
 /// 칸의 NSView 를 붙잡아 두어 커서 위치를 직접 물어볼 수 있게 한다
 struct HoverProbe: NSViewRepresentable {
-    final class Box { weak var view: NSView? }
+    final class Box { weak var view: NSView?; var shift = CGSize.zero }
     let box: Box
     func makeNSView(context: Context) -> NSView { let v = NSView(); box.view = v; return v }
     func updateNSView(_ v: NSView, context: Context) { box.view = v }
