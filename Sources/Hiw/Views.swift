@@ -98,26 +98,105 @@ struct ContentView: View {
     }
 }
 
+/// 그리드 칸. 칸은 항상 정사각형.
+/// - 이미지: 칸을 가득 채우고 넘치는 부분은 잘라낸다.
+/// - 영상: 평소엔 칸 넓이의 황금비(1/φ ≈ 61.8%)만큼을 비율 유지로 차지한다 (칸 밖은 숨김).
+///   마우스를 올리면 칸의 √φ(≈1.272)배로 커지며 이웃 칸을 사방으로 덮고, 소리 없이 반복 재생한다.
 struct GridCell: View {
     let item: MediaItem
+    var testImage: NSImage? = nil          // 테스트용: 썸네일 주입
+    var testHover = false                  // 테스트용: 호버 상태 고정
     @State private var img: NSImage?
+    @State private var inBase = false
+    @State private var inExp = false
+    @State private var playing = false
+
+    static let phi = 1.618033988749895
+    private var hover: Bool { item.isVideo && (inBase || inExp || testHover) }
+
     var body: some View {
-        // 칸 크기는 정사각형으로 고정하고, 이미지는 overlay 로 얹어 크기 제안에 영향을 주지 못하게 한다
-        // (scaledToFill 이 ZStack 안에 있으면 이미지 비율대로 칸이 늘어나 이웃 칸을 침범한다).
         Color.clear
             .aspectRatio(1, contentMode: .fit)
-            .background(.quaternary)
-            .overlay {
-                if let img { Image(nsImage: img).resizable().scaledToFill() }
-            }
-            .overlay(alignment: .bottomTrailing) {
-                if item.isVideo { Image(systemName: "play.fill").padding(4).background(.black.opacity(0.5), in: Circle()).padding(4) }
-            }
-            .clipped()
+            .overlay { GeometryReader { g in content(side: min(g.size.width, g.size.height)).frame(width: g.size.width, height: g.size.height) } }
             .contentShape(Rectangle())
-            .task(id: item.url) { img = await ThumbCache.shared.gridThumb(item.url) }
+            .onHover { inBase = $0 }
+            .zIndex(hover ? 10 : 0)
+            .task(id: item.url) { if let t = testImage { img = t } else { img = await ThumbCache.shared.gridThumb(item.url) } }
+            .task(id: hover) {                       // 호버 0.2초 뒤, 재생 가능한 영상이면 재생
+                guard hover else { playing = false; return }
+                if testHover { playing = false; return }
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard !Task.isCancelled else { return }
+                let asset = AVURLAsset(url: item.url)
+                if (try? await asset.load(.isPlayable)) == true,
+                   let tr = try? await asset.loadTracks(withMediaType: .video).first,
+                   (try? await tr.load(.isDecodable)) == true { playing = true }
+            }
             .help(item.url.lastPathComponent)
     }
+
+    @ViewBuilder private func content(side s: CGFloat) -> some View {
+        let tex = testImage ?? img
+        if item.isVideo {
+            let a = tex.map { $0.size.width / max($0.size.height, 1) } ?? 16.0 / 9
+            // 평소: 넓이 = 1/φ · s², 비율 a, 칸 안에 들어가도록 제한
+            let w0 = (1 / Self.phi * a).squareRoot() * s, h0 = (1 / Self.phi / a).squareRoot() * s
+            let k = min(1, s / w0, s / h0)
+            let w = w0 * k, h = h0 * k
+            // 호버: 칸의 √φ 배 상자 안에 비율 유지로 최대한
+            let hs = s * Self.phi.squareRoot()
+            let hw = a >= 1 ? hs : hs * a, hh = a >= 1 ? hs / a : hs
+            ZStack {
+                Rectangle().fill(.quaternary).frame(width: s, height: s)
+                ZStack {
+                    Rectangle().fill(.black.opacity(0.08))
+                    if let tex { Image(nsImage: tex).resizable().scaledToFit() }
+                    if playing { HoverPlayer(url: item.url) }
+                    if !hover { Image(systemName: "play.fill").font(.caption).padding(4).background(.black.opacity(0.5), in: Circle()).foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing).padding(4) }
+                }
+                .frame(width: hover ? hw : w, height: hover ? hh : h)
+                .clipped()
+                .shadow(color: .black.opacity(hover ? 0.5 : 0), radius: hover ? 12 : 0, y: 4)
+                .onHover { inExp = $0 }
+            }
+            .frame(width: s, height: s, alignment: .center)
+            .animation(.easeOut(duration: 0.16), value: hover)
+        } else {
+            Rectangle().fill(.quaternary).frame(width: s, height: s)
+                .overlay { if let tex { Image(nsImage: tex).resizable().scaledToFill() } }
+                .clipped()
+        }
+    }
+}
+
+/// 호버 미리보기: 소리 없이 반복 재생
+struct HoverPlayer: NSViewRepresentable {
+    let url: URL
+    final class Host: NSView {
+        let player = AVPlayer()
+        var obs: NSObjectProtocol?
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            wantsLayer = true
+            let l = AVPlayerLayer(player: player); l.videoGravity = .resizeAspect
+            layer = l
+        }
+        required init?(coder: NSCoder) { fatalError() }
+        func load(_ url: URL) {
+            let item = AVPlayerItem(url: url)
+            player.replaceCurrentItem(with: item)
+            player.isMuted = true
+            obs = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+                self?.player.seek(to: .zero); self?.player.play()
+            }
+            player.play()
+        }
+        func stop() { player.pause(); player.replaceCurrentItem(with: nil); if let o = obs { NotificationCenter.default.removeObserver(o) }; obs = nil }
+    }
+    func makeNSView(context: Context) -> Host { let h = Host(frame: .zero); h.load(url); return h }
+    func updateNSView(_ v: Host, context: Context) {}
+    static func dismantleNSView(_ v: Host, coordinator: ()) { v.stop() }
 }
 
 // MARK: - Detail
