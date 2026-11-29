@@ -184,9 +184,11 @@ struct HoverPlayer: NSViewRepresentable {
         override init(frame: NSRect) {
             super.init(frame: frame)
             wantsLayer = true
-            let l = AVPlayerLayer(player: player); l.videoGravity = .resizeAspect
-            layer = l
+            (layer as? AVPlayerLayer)?.videoGravity = .resizeAspect
+            (layer as? AVPlayerLayer)?.player = player
         }
+        // 백킹 레이어로 두어야 뷰 크기에 맞게 자동으로 크기가 조정된다 (직접 layer 를 대입하면 크기 0 으로 남아 안 보인다).
+        override func makeBackingLayer() -> CALayer { AVPlayerLayer() }
         required init?(coder: NSCoder) { fatalError() }
         func load(_ url: URL) {
             let item = AVPlayerItem(url: url)
