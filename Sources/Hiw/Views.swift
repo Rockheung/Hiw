@@ -167,7 +167,7 @@ struct GridCell: View {
                    (try? await tr.load(.isDecodable)) == true { avOK = true }
                 guard !Task.isCancelled else { return }
                 useSoft = !avOK
-                playing = avOK || Converter.ffmpeg != nil     // 어떤 영상이든: AVFoundation 이 안 되면 ffmpeg
+                playing = true                                 // 어떤 영상이든: AVFoundation 이 안 되면 FFmpeg
             }
             .help(item.url.lastPathComponent)
     }

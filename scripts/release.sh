@@ -23,6 +23,6 @@ gh release create "$TAG" "$ZIP" --verify-tag --title "Hiw $TAG" --generate-notes
 Apple Silicon, macOS 14 이상. zip 을 풀어 Hiw.app 을 /Applications 로 옮기세요.
 ad-hoc 서명이라 처음 실행이 차단됩니다: `xattr -dr com.apple.quarantine /Applications/Hiw.app`
 
-webm / mkv / AV1 지원에는 ffmpeg 가 필요합니다: `brew install ffmpeg`
+FFmpeg 은 앱에 포함되어 있어 따로 설치할 필요가 없습니다 (LGPL, 라이선스는 Hiw.app/Contents/Resources/licenses).
 NOTES
 )"
