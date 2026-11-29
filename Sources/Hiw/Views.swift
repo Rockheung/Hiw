@@ -57,6 +57,8 @@ struct ContentView: View {
             }
         }
         .frame(minWidth: 800, minHeight: 560)
+        .onChange(of: items) { _, _ in hovered = nil }       // 드롭 등으로 목록이 바뀌면 호버 해제
+        .onChange(of: opened) { _, _ in hovered = nil }
         .onAppear {
             let args = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-") }.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
             guard !args.isEmpty else { return }
@@ -127,6 +129,7 @@ struct GridCell: View {
     @State private var useSoft = false      // AVFoundation 으로 재생 불가 → ffmpeg 미리보기
     @State private var badge: MediaInfo.Badge?
     @Binding var hovered: URL?
+    @State private var probe = HoverProbe.Box()
 
     static let zoomDuration = 0.2
     private var hover: Bool { inBase || inExp || testHover }
@@ -136,7 +139,15 @@ struct GridCell: View {
             .aspectRatio(1, contentMode: .fit)
             .overlay { GeometryReader { g in content(side: min(g.size.width, g.size.height)).frame(width: g.size.width, height: g.size.height) } }
             .contentShape(Rectangle())
+            .background(HoverProbe(box: probe))
             .onHover { inBase = $0 }
+            .onDisappear { inBase = false; inExp = false; if hovered == item.url { hovered = nil } }
+            .task(id: hover) {      // 드래그 중에는 '벗어남' 이벤트가 오지 않을 수 있어, 호버 중엔 실제 커서 위치를 확인한다
+                while hover, !testHover, !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    if !Task.isCancelled, !cursorInside() { inBase = false; inExp = false }
+                }
+            }
             .overlay { Color.black.opacity(dimmed ? 0.4 : 0).allowsHitTesting(false).animation(.easeOut(duration: Self.zoomDuration), value: dimmed) }
             .zIndex(hover ? 10 : 0)
             .onChange(of: hover) { _, h in
@@ -159,6 +170,16 @@ struct GridCell: View {
                 playing = avOK || Converter.ffmpeg != nil     // 어떤 영상이든: AVFoundation 이 안 되면 ffmpeg
             }
             .help(item.url.lastPathComponent)
+    }
+
+    /// 커서가 칸 또는 확대된 영역 안에 있는가
+    private func cursorInside() -> Bool {
+        guard let v = probe.view, let w = v.window else { return false }
+        let tex = testImage ?? img
+        let a = tex.map { $0.size.width / max($0.size.height, 1) } ?? 16.0 / 9
+        let s = min(v.bounds.width, v.bounds.height)
+        let area = v.bounds.insetBy(dx: -max(a - 1, 0) * s / 2, dy: -max(1 / a - 1, 0) * s / 2)
+        return area.contains(v.convert(w.mouseLocationOutsideOfEventStream, from: nil))
     }
 
     private func chip(_ t: String, side s: CGFloat, alignment: Alignment) -> some View {
@@ -202,6 +223,14 @@ struct GridCell: View {
             }
         }
     }
+}
+
+/// 칸의 NSView 를 붙잡아 두어 커서 위치를 직접 물어볼 수 있게 한다
+struct HoverProbe: NSViewRepresentable {
+    final class Box { weak var view: NSView? }
+    let box: Box
+    func makeNSView(context: Context) -> NSView { let v = NSView(); box.view = v; return v }
+    func updateNSView(_ v: NSView, context: Context) { box.view = v }
 }
 
 /// 호버 미리보기: 소리 없이 반복 재생
