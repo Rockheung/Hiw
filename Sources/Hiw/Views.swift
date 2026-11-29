@@ -101,6 +101,15 @@ struct ContentView: View {
     }
 }
 
+/// 그리드·상세 공통의 작은 정보 캡슐 (형식·코덱, 해상도·비트레이트)
+struct BadgeChip: View {
+    let text: String
+    var body: some View {
+        Text(text).font(.system(size: 9, weight: .medium, design: .monospaced)).foregroundStyle(.white)
+            .padding(.horizontal, 4).padding(.vertical, 1).background(.black.opacity(0.55), in: Capsule())
+    }
+}
+
 /// 그리드 칸. 칸은 항상 정사각형.
 /// - 이미지·영상 공통: 평소엔 칸과 같은 면적을 영상 비율로 변형해 칸 안에 overflow hidden 으로 표시한다
 ///   (칸 100×100, 영상 2:1 → 141×71 을 가운데 정렬해 100×100 으로 잘라 보임).
@@ -153,9 +162,7 @@ struct GridCell: View {
     }
 
     private func chip(_ t: String, side s: CGFloat, alignment: Alignment) -> some View {
-        Text(t).font(.system(size: 9, weight: .medium, design: .monospaced)).foregroundStyle(.white)
-            .padding(.horizontal, 4).padding(.vertical, 1).background(.black.opacity(0.55), in: Capsule())
-            .frame(width: s, height: s, alignment: alignment).padding(4).allowsHitTesting(false)
+        BadgeChip(text: t).frame(width: s, height: s, alignment: alignment).padding(4).allowsHitTesting(false)
     }
 
     @ViewBuilder private func content(side s: CGFloat) -> some View {
@@ -235,6 +242,7 @@ struct DetailView: View {
     let items: [MediaItem]
     let onClose: () -> Void
     let onNav: (MediaItem) -> Void
+    @State private var badge: MediaInfo.Badge?
     @State private var rotation = 0     // 시계 방향 90° 단위 (0...3), 보기 전용 — 파일은 바꾸지 않는다
 
     func rotate(_ d: Int) { rotation = (rotation + d + 4) % 4 }
@@ -254,9 +262,16 @@ struct DetailView: View {
                 Button { rotate(-1) } label: { Image(systemName: "rotate.left") }.help("반시계 방향 90° (⇧R)")
                 Button { rotate(1) } label: { Image(systemName: "rotate.right") }.help("시계 방향 90° (R)")
             }.padding(8)
-            if item.isVideo { VideoDetail(url: item.url, rotation: rotation, onConverted: { onNav(MediaItem(url: $0, isVideo: true)) }).id(item.url) }
+            if item.isVideo { VideoDetail(url: item.url, rotation: rotation, onConverted: { onNav(MediaItem(url: $0, isVideo: true)) }).id(item.url)
+                .overlay(alignment: .top) {      // 그리드와 같은 요소·크기: 좌상단 형식·코덱, 우상단 해상도·비트레이트
+                    if let badge {
+                        HStack { BadgeChip(text: badge.type); Spacer(); BadgeChip(text: badge.spec) }
+                            .padding(8).allowsHitTesting(false)
+                    }
+                } }
             else { ImageDetail(url: item.url, rotation: rotation).id(item.url) }
         }
+        .task(id: item.url) { badge = nil; if item.isVideo { badge = await MediaInfo.badge(for: item.url) } }
         .onChange(of: item) { _, _ in rotation = 0 }
         .onKey { code, mods in
             if code == 15, mods.intersection([.command, .control, .option]).isEmpty {   // R
