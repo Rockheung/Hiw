@@ -33,6 +33,7 @@ struct ContentView: View {
     @State private var showURI = false
     @State private var uri = ""
     @State private var error: String?
+    @State private var hovered: URL?      // 호버 중인 영상 칸 — 나머지를 어둡게
 
     var body: some View {
         Group {
@@ -47,10 +48,12 @@ struct ContentView: View {
                 ScrollView {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 6)], spacing: 6) {
                         ForEach(items) { it in
-                            GridCell(item: it).onTapGesture(count: 2) { opened = it }
+                            GridCell(item: it, hovered: $hovered).onTapGesture(count: 2) { opened = it }
                         }
                     }.padding(6)
                 }
+                .background(Color.black.opacity(hovered != nil ? 0.3 : 0))      // 칸 사이·바탕도 함께 어둡게
+                .animation(.easeOut(duration: GridCell.zoomDuration), value: hovered)
             }
         }
         .frame(minWidth: 800, minHeight: 560)
@@ -108,12 +111,14 @@ struct GridCell: View {
     let item: MediaItem
     var testImage: NSImage? = nil          // 테스트용: 썸네일 주입
     var testHover = false                  // 테스트용: 호버 상태 고정
+    private var dimmed: Bool { hovered != nil && hovered != item.url }
     @State private var img: NSImage?
     @State private var inBase = false
     @State private var inExp = false
     @State private var playing = false
     @State private var useSoft = false      // AVFoundation 으로 재생 불가 → ffmpeg 미리보기
     @State private var badge: MediaInfo.Badge?
+    @Binding var hovered: URL?
 
     static let zoomDuration = 0.2
     private var hover: Bool { item.isVideo && (inBase || inExp || testHover) }
@@ -124,7 +129,11 @@ struct GridCell: View {
             .overlay { GeometryReader { g in content(side: min(g.size.width, g.size.height)).frame(width: g.size.width, height: g.size.height) } }
             .contentShape(Rectangle())
             .onHover { inBase = $0 }
+            .overlay { Color.black.opacity(dimmed ? 0.4 : 0).allowsHitTesting(false).animation(.easeOut(duration: Self.zoomDuration), value: dimmed) }
             .zIndex(hover ? 10 : 0)
+            .onChange(of: hover) { _, h in
+                if h { hovered = item.url } else if hovered == item.url { hovered = nil }
+            }
             .task(id: item.url) { if let t = testImage { img = t } else { img = await ThumbCache.shared.gridThumb(item.url) } }
             .task(id: item.url) { if item.isVideo { badge = await MediaInfo.badge(for: item.url) } }
             .task(id: hover) {                       // 확대가 끝나면, 재생 가능한 영상이면 재생
