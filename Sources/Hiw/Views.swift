@@ -44,11 +44,6 @@ struct ContentView: View {
             Color.black
             if let m = opened {
                 PlayerPane(item: m, items: items, fill: fill, underTrafficLights: !playerOnRight, onNav: { opened = $0 })
-            } else {
-                VStack(spacing: 12) {
-                    Image(systemName: "photo.on.rectangle.angled").font(.system(size: 48))
-                    Text(items.isEmpty ? "폴더/파일을 드롭하거나 ⌘O" : "목록에서 선택하세요")
-                }.foregroundStyle(.gray)
             }
         }
         .frame(width: side).frame(maxHeight: .infinity)
@@ -65,7 +60,7 @@ struct ContentView: View {
                             .onTapGesture { opened = it }
                             .id(it.id)
                     }
-                }.padding(6).padding(.top, playerOnRight ? 24 : 0)      // 목록이 왼쪽이면 창 버튼 자리를 비운다
+                }.padding(6).padding(.top, opened == nil || playerOnRight ? 24 : 0)      // 목록이 왼쪽 끝이면 창 버튼 자리를 비운다
             }
             .background(Color.black.opacity(hovered != nil ? 0.3 : 0))      // 칸 사이·바탕도 함께 어둡게
             .animation(.easeOut(duration: GridCell.zoomDuration), value: hovered)
@@ -73,6 +68,14 @@ struct ContentView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
+        .overlay {
+            if items.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "photo.on.rectangle.angled").font(.system(size: 48))
+                    Text("폴더/파일을 드롭하거나 ⌘O")
+                }.foregroundStyle(.secondary).allowsHitTesting(false)
+            }
+        }
     }
 
     var body: some View {
@@ -80,7 +83,10 @@ struct ContentView: View {
             // 영상 영역은 창 높이만큼의 정사각형. 창이 좁으면 목록 한 칸 폭을 남기고 줄인다.
             let side = max(0, min(g.size.height, g.size.width - Self.minGrid))
             HStack(spacing: 0) {
-                if playerOnRight { grid; player(side: side) } else { player(side: side); grid }
+                // 처음엔 목록만. 항목을 클릭하면 영상 영역이 나타난다.
+                if opened != nil, !playerOnRight { player(side: side) }
+                grid
+                if opened != nil, playerOnRight { player(side: side) }
             }
         }
         .ignoresSafeArea()
@@ -113,6 +119,7 @@ struct ContentView: View {
         .onKey { code, mods in
             guard mods.intersection([.command, .control, .option, .shift]).isEmpty else { return false }
             switch code {
+            case 53 where opened != nil: opened = nil      // Esc: 영상 영역 닫기 (목록 전체 화면)
             case 1: playerOnRight.toggle()      // S: 영상 영역 좌우 바꾸기
             case 6: fill.toggle()               // Z: 전체 보기 ↔ 가득 채우기
             default: return false
