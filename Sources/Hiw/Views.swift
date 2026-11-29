@@ -113,7 +113,7 @@ struct GridCell: View {
     @State private var inExp = false
     @State private var playing = false
     @State private var useSoft = false      // AVFoundation 으로 재생 불가 → ffmpeg 미리보기
-    @State private var badge: String?
+    @State private var badge: MediaInfo.Badge?
 
     static let zoomDuration = 0.2
     private var hover: Bool { item.isVideo && (inBase || inExp || testHover) }
@@ -144,6 +144,12 @@ struct GridCell: View {
             .help(item.url.lastPathComponent)
     }
 
+    private func chip(_ t: String, side s: CGFloat, alignment: Alignment) -> some View {
+        Text(t).font(.system(size: 9, weight: .medium, design: .monospaced)).foregroundStyle(.white)
+            .padding(.horizontal, 4).padding(.vertical, 1).background(.black.opacity(0.55), in: Capsule())
+            .frame(width: s, height: s, alignment: alignment).padding(4).allowsHitTesting(false)
+    }
+
     @ViewBuilder private func content(side s: CGFloat) -> some View {
         let tex = testImage ?? img
         if item.isVideo {
@@ -164,9 +170,10 @@ struct GridCell: View {
                 .onHover { inExp = $0 }
                 if !hover { Image(systemName: "play.fill").font(.caption).padding(4).background(.black.opacity(0.5), in: Circle()).foregroundStyle(.white)
                     .frame(width: s, height: s, alignment: .bottomTrailing).padding(4).allowsHitTesting(false) }
-                if !hover, let badge { Text(badge).font(.system(size: 9, weight: .medium, design: .monospaced)).foregroundStyle(.white)
-                    .padding(.horizontal, 4).padding(.vertical, 1).background(.black.opacity(0.55), in: Capsule())
-                    .frame(width: s, height: s, alignment: .topTrailing).padding(4).allowsHitTesting(false) }
+                if !hover, let badge {
+                    chip(badge.spec, side: s, alignment: .topTrailing)      // 해상도 · 비트레이트
+                    chip(badge.type, side: s, alignment: .topLeading)       // 형식 · 코덱
+                }
             }
             .frame(width: s, height: s, alignment: .center)
             .mask { Rectangle().frame(width: hover ? s * 8 : s, height: hover ? s * 8 : s) }   // 평소엔 칸 밖을 숨김, 호버 시 해제
