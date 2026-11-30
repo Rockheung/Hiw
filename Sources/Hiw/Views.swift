@@ -566,7 +566,7 @@ struct PlayerLayer: NSViewRepresentable {
             Task { @MainActor in
                 guard let self else { return }
                 self.gestureTimer = nil
-                self.clock.scrubbing = false; self.clock.scrubFactor = 1
+                self.clock.scrubbing = false; self.clock.scrubFactor = 1; self.clock.scrubFloor = 1
                 if self.gestureResume, !self.closed, !self.isPlaying { self.gestureResume = false; self.toggle() }
                 self.gestureResume = false
             }
@@ -593,6 +593,7 @@ struct PlayerLayer: NSViewRepresentable {
     private var lastScrubEvent = 0.0
     private var duration = 0.0
     private var frameDur = 1.0 / 30
+    var debugFrameDur: Double { frameDur }       // 시험용
     private var origin = 0.0
     private var tick: Int32 = 600
     private var lastFrame = -1
@@ -952,8 +953,9 @@ struct PlayerLayer: NSViewRepresentable {
         lastScrubEvent = time
         let inst = Double(abs(dx)) / dt
         scrubSpeed = scrubSpeed == 0 ? inst : scrubSpeed * 0.6 + inst * 0.4
-        let factor = ScrubSettings.gain(speed: scrubSpeed) / (shift ? ScrubSettings.shiftDivisor : 1)
-        clock.scrubbing = true; clock.scrubFactor = factor            // 탐색 바 손잡이 크기로 강도를 보여 준다
+        let floor = ScrubSettings.slowFactor(frameDur: frameDur)             // 이 영상에서 가장 느린 배율 (1pt = 1프레임)
+        let factor = ScrubSettings.gain(speed: scrubSpeed, floor: floor) / (shift ? ScrubSettings.shiftDivisor : 1)
+        clock.scrubbing = true; clock.scrubFactor = factor; clock.scrubFloor = floor            // 탐색 바 손잡이 크기로 강도를 보여 준다
         scrubTime += Double(dx) * ScrubSettings.secondsPerPoint * factor
         scrubTime = min(max(scrubTime, 0), max(duration - 0.001, 0))
         current = -1
@@ -1190,15 +1192,20 @@ enum ScrubSettings {
     static var secondsPerPoint: Double { value("scrub.secondsPerPoint", defaultSecondsPerPoint) }
     /// Shift 를 누르면 이 값으로 나눈다 (정밀 탐색)
     static var shiftDivisor: Double { value("scrub.shiftDivisor", defaultShiftDivisor) }
-    /// 느린 스와이프의 배율 (0.1 = 10배 느리게)
-    static var slowFactor: Double { value("scrub.slowFactor", 0.1) }
+    /// 가장 느린 스와이프의 배율. 프레임레이트에 따라 정해진다: 가장 느린 입력(1pt)이 정확히 한 프레임이 되도록
+    /// (pt당 초 = 프레임 간격). 30fps → 약 0.67, 60fps → 약 0.33. 설정에서 이 프레임 수(slowFrames)를 바꿀 수 있다.
+    static func slowFactor(frameDur: Double) -> Double {
+        min(1, max(frameDur * slowFrames / secondsPerPoint, 0.02))
+    }
+    /// 가장 느린 입력 1pt 가 움직이는 프레임 수
+    static var slowFrames: Double { value("scrub.slowFrames", 1) }
     /// 곡선의 기준 속도(pt/초)와 가파름. 평탄한 구간 없이 속도에 따라 이득이 끊김 없이 올라간다.
     static var curveSpeed: Double { value("scrub.curveSpeed", 500) }
     static var curveExponent: Double { value("scrub.curveExponent", 2) }
-    /// 이득 = slow + (1 - slow) · (1 − e^(−(v/v0)^p)). 모든 속도에서 매끄럽고 단조 증가, 느릴수록 slow(0.1), 빠를수록 1 에 수렴.
-    static func gain(speed v: Double) -> Double {
+    /// 이득 = slow + (1 - slow) · (1 − e^(−(v/v0)^p)). 모든 속도에서 매끄럽고 단조 증가, 느릴수록 slow(영상 프레임레이트에 따른 하한), 빠를수록 1 에 수렴.
+    static func gain(speed v: Double, floor slow: Double) -> Double {
         let x = pow(max(v, 0) / curveSpeed, curveExponent)
-        return slowFactor + (1 - slowFactor) * (1 - exp(-x))
+        return slow + (1 - slow) * (1 - exp(-x))
     }
     private static func value(_ key: String, _ fallback: Double) -> Double {
         let v = UserDefaults.standard.double(forKey: key)

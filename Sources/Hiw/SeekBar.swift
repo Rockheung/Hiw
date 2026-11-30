@@ -8,12 +8,15 @@ import SwiftUI
     @Published var playing = false
     @Published var scrubbing = false        // 스와이프 스크럽 중
     @Published var scrubFactor = 1.0        // 지금 적용 중인 총 이득(속도 곡선 × Shift). 작을수록 촘촘한 탐색
+    @Published var scrubFloor = 1.0         // 이 영상에서 가장 느린 배율 (프레임레이트에 따라)
 
-    /// 손잡이 지름: 탐색이 촘촘해질수록 커진다 (이득 1/10 → 약 +6.5pt, 1/100 → 약 +13pt)
+    /// 손잡이 지름: 탐색이 촘촘해질수록 커진다. 이 영상의 가장 느린 배율(1pt = 1프레임)에서 +7pt, Shift 는 그 너머로 약간 더.
     static let knobBase: CGFloat = 13
     var knobDiameter: CGFloat {
         guard scrubbing else { return Self.knobBase }
-        return Self.knobBase + 6.5 * CGFloat(min(max(-log10(max(scrubFactor, 0.001)), 0), 2))
+        guard scrubFloor < 0.999 else { return Self.knobBase + 3 * CGFloat(min(max(-log10(max(scrubFactor, 0.001)), 0), 1)) }
+        let t = log(1 / max(scrubFactor, 0.001)) / log(1 / scrubFloor)           // 0(기준 속도) … 1(가장 느림) … 1 초과(Shift)
+        return Self.knobBase + 7 * CGFloat(min(max(t, 0), 1.4))
     }
 }
 
