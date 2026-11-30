@@ -566,6 +566,7 @@ struct PlayerLayer: NSViewRepresentable {
             Task { @MainActor in
                 guard let self else { return }
                 self.gestureTimer = nil
+                self.clock.scrubbing = false; self.clock.scrubFactor = 1
                 if self.gestureResume, !self.closed, !self.isPlaying { self.gestureResume = false; self.toggle() }
                 self.gestureResume = false
             }
@@ -951,7 +952,9 @@ struct PlayerLayer: NSViewRepresentable {
         lastScrubEvent = time
         let inst = Double(abs(dx)) / dt
         scrubSpeed = scrubSpeed == 0 ? inst : scrubSpeed * 0.6 + inst * 0.4
-        scrubTime += Double(dx) * ScrubSettings.secondsPerPoint * ScrubSettings.gain(speed: scrubSpeed) / (shift ? ScrubSettings.shiftDivisor : 1)
+        let factor = ScrubSettings.gain(speed: scrubSpeed) / (shift ? ScrubSettings.shiftDivisor : 1)
+        clock.scrubbing = true; clock.scrubFactor = factor            // 탐색 바 손잡이 크기로 강도를 보여 준다
+        scrubTime += Double(dx) * ScrubSettings.secondsPerPoint * factor
         scrubTime = min(max(scrubTime, 0), max(duration - 0.001, 0))
         current = -1
         let i = idx(at: scrubTime)

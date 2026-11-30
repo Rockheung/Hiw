@@ -6,6 +6,15 @@ import SwiftUI
     @Published var position = 0.0
     @Published var duration = 0.0
     @Published var playing = false
+    @Published var scrubbing = false        // 스와이프 스크럽 중
+    @Published var scrubFactor = 1.0        // 지금 적용 중인 총 이득(속도 곡선 × Shift). 작을수록 촘촘한 탐색
+
+    /// 손잡이 지름: 탐색이 촘촘해질수록 커진다 (이득 1/10 → 약 +6.5pt, 1/100 → 약 +13pt)
+    static let knobBase: CGFloat = 13
+    var knobDiameter: CGFloat {
+        guard scrubbing else { return Self.knobBase }
+        return Self.knobBase + 6.5 * CGFloat(min(max(-log10(max(scrubFactor, 0.001)), 0), 2))
+    }
 }
 
 func timeText(_ s: Double) -> String {
@@ -38,6 +47,8 @@ struct SeekBar: View {
     @ObservedObject var m: VideoModel
     @ObservedObject var clock: PlaybackClock
     @State private var hoverX: CGFloat?
+    @State private var overKnob = false
+    @State private var cursorPushed = false
     @State private var dragging = false
     @State private var preview: NSImage?
     @State private var previewIndex = -1
@@ -47,7 +58,7 @@ struct SeekBar: View {
             let w = max(g.size.width, 1)
             let d = max(clock.duration, 0.001)
             let played = CGFloat(min(max(clock.position / d, 0), 1)) * w
-            let active = hoverX != nil || dragging
+            let active = hoverX != nil || dragging || clock.scrubbing
             let h: CGFloat = active ? 7 : 4
             ZStack(alignment: .leading) {
                 Capsule().fill(.white.opacity(0.28)).frame(height: h)
@@ -62,25 +73,43 @@ struct SeekBar: View {
                         }
                     }.allowsHitTesting(false)
                 }
-                if active { Circle().fill(Color.accentColor).frame(width: 13, height: 13).offset(x: played - 6.5) }
+                // 항상 보이는 잡을 수 있는 손잡이. 호버하면 약간 커지고, 스와이프 탐색이 촘촘해질수록 더 커진다.
+                let d = clock.knobDiameter + (overKnob && !dragging ? 3 : 0)
+                Circle().fill(Color.accentColor)
+                    .overlay(Circle().stroke(.white.opacity(0.9), lineWidth: 1.5))
+                    .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
+                    .frame(width: d, height: d).offset(x: played - d / 2)
+                    .animation(.easeOut(duration: 0.12), value: d)
+                    .allowsHitTesting(false)
             }
             .frame(width: w, height: g.size.height)
             .contentShape(Rectangle())
             .onContinuousHover { phase in
-                if case .active(let p) = phase { hoverX = p.x } else { hoverX = nil }
+                if case .active(let p) = phase {
+                    hoverX = p.x
+                    let near = abs(p.x - played) <= clock.knobDiameter / 2 + 6          // 손잡이 위: 잡는 커서
+                    overKnob = near
+                    setCursor(near || dragging)
+                } else { hoverX = nil; overKnob = false; setCursor(false) }
             }
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { v in
                     let first = !dragging
-                    dragging = true; hoverX = v.location.x
+                    dragging = true; hoverX = v.location.x; setCursor(true, closed: true)
                     m.drag(to: Double(min(max(v.location.x / w, 0), 1)) * d, first: first)
                 }
-                .onEnded { _ in dragging = false; hoverX = nil; m.endDrag() })
+                .onEnded { _ in dragging = false; hoverX = nil; setCursor(false); m.endDrag() })
             .overlay(alignment: .topLeading) {
                 if let x = hoverX { tooltip(time: Double(min(max(x / w, 0), 1)) * d, x: x, width: w) }
             }
         }
         .frame(height: 20)
+    }
+
+    private func setCursor(_ grab: Bool, closed: Bool = false) {
+        if grab, !cursorPushed { (closed ? NSCursor.closedHand : NSCursor.openHand).push(); cursorPushed = true }
+        else if grab, closed { NSCursor.closedHand.set() }
+        else if !grab, cursorPushed { NSCursor.pop(); cursorPushed = false }
     }
 
     /// 커서 위치의 미리보기(직전 키프레임)와 시각
