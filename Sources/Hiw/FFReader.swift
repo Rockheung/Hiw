@@ -14,19 +14,48 @@ struct FFError: LocalizedError {
     }
 }
 
+/// 분석 시간 제한. 인덱스가 없는 영상(스트리밍 청크를 이어붙인 파일 등)은 스트림 정보를 알아내려고 파일 전체를 훑어
+/// 멈춘 것처럼 오래 걸린다 → 분석량과 벽시계 시간을 묶고, 넘으면 분석을 건너뛴다.
+final class FFDeadline {
+    static let probeBytes = "8M", probeMicros = "8000000"
+    static var seconds: Double { Double(ProcessInfo.processInfo.environment["HIW_PROBE_TIMEOUT"] ?? "") ?? 8 }
+    var limit = Date().addingTimeInterval(FFDeadline.seconds)      // 열기+스트림 분석 제한
+    /// 지금부터 sec 초 (기본 8초) 안에 끝나야 한다
+    func arm(_ sec: Double = FFDeadline.seconds) { limit = Date().addingTimeInterval(sec) }
+    /// 제한 해제 — 분석이 끝난 뒤의 탐색·디코딩은 오래 걸려도 된다
+    func disarm() { limit = .distantFuture }
+    var expired: Bool { Date() > limit }
+}
+
+struct FFSkip: LocalizedError {
+    let errorDescription: String? = "인덱스가 없거나 분석이 오래 걸리는 영상이라 분석을 건너뜁니다"
+}
+
 /// 열린 컨테이너 (demuxer). 스레드 하나에서만 사용한다.
 class FFInput {
     var fmt: UnsafeMutablePointer<AVFormatContext>?
+    let deadline = FFDeadline()
 
     init(_ url: URL) throws {
-        var f: UnsafeMutablePointer<AVFormatContext>?
-        var rc = avformat_open_input(&f, url.path, nil, nil)
-        guard rc >= 0, f != nil else { throw FFError("파일을 열지 못했습니다", rc) }
+        var f = avformat_alloc_context()
+        // 시간이 지나면 읽기를 중단시키는 콜백 (open / find_stream_info / read_frame 모두에 적용)
+        f!.pointee.interrupt_callback = AVIOInterruptCB(callback: { ctx in
+            Unmanaged<FFDeadline>.fromOpaque(ctx!).takeUnretainedValue().expired ? 1 : 0
+        }, opaque: Unmanaged.passUnretained(deadline).toOpaque())
+        var opts: OpaquePointer?
+        av_dict_set(&opts, "probesize", FFDeadline.probeBytes, 0)
+        av_dict_set(&opts, "analyzeduration", FFDeadline.probeMicros, 0)
+        var rc = avformat_open_input(&f, url.path, nil, &opts)
+        av_dict_free(&opts)
+        guard rc >= 0, f != nil else { throw deadline.expired ? FFSkip() : FFError("파일을 열지 못했습니다", rc) }
         fmt = f
         rc = avformat_find_stream_info(f, nil)
-        guard rc >= 0 else { avformat_close_input(&fmt); throw FFError("스트림 정보를 읽지 못했습니다", rc) }
+        guard rc >= 0 else { avformat_close_input(&fmt); throw deadline.expired ? FFSkip() : FFError("스트림 정보를 읽지 못했습니다", rc) }
+        deadline.disarm()          // 분석 이후(탐색·디코딩)에는 제한하지 않는다
     }
     deinit { avformat_close_input(&fmt) }
+    /// 인덱스(총 길이)가 없는 컨테이너인가 — 패킷을 끝까지 훑지 않고는 길이·키프레임을 알 수 없다
+    var hasNoIndex: Bool { fmt!.pointee.duration == hiw_NOPTS || fmt!.pointee.duration <= 0 }
 
     var streamCount: Int { Int(fmt!.pointee.nb_streams) }
     func stream(_ i: Int) -> UnsafeMutablePointer<AVStream> { fmt!.pointee.streams[i]! }

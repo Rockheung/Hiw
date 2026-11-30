@@ -39,10 +39,16 @@ final class SoftFrameSource: @unchecked Sendable {
         try await Task.detached { () -> SoftFrameSource in
             let reader = try FFVideoReader(url: url, maxWidth: maxWidth)
             let input = reader.input, v = reader.decoder.index, tb = input.timeBase(v)
+            // 인덱스가 없는 영상(스트리밍 청크를 이어붙인 파일 등)은 길이·키프레임을 알려면 파일 전체를 읽어야 한다.
+            // 작은 파일은 금방 끝나니 짧은 시간(3초)만 주고, 넘으면 분석을 건너뛴다. 인덱스가 있어도 8초가 상한.
+            input.deadline.arm(input.hasNoIndex ? min(3, FFDeadline.seconds) : FFDeadline.seconds)
+            defer { input.deadline.disarm() }
             var packet: UnsafeMutablePointer<AVPacket>? = av_packet_alloc()
             defer { av_packet_free(&packet) }
             var kfs: [Double] = [], all: [Double] = []
-            while av_read_frame(input.fmt, packet) >= 0 {
+            while true {
+                let rc = av_read_frame(input.fmt, packet)
+                if rc < 0 { if input.deadline.expired { throw FFSkip() }; break }
                 if packet!.pointee.stream_index == Int32(v), packet!.pointee.pts != hiw_NOPTS {
                     let t = Double(packet!.pointee.pts) * tb
                     all.append(t)
