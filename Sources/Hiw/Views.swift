@@ -422,6 +422,9 @@ struct PlayerLayer: NSViewRepresentable {
     let player: AVPlayer
     let output: AVPlayerItemVideoOutput
     let display = FrameDisplay()
+    let clock = PlaybackClock()
+    private var timeObserver: Any?
+    private var resumeAfterDrag = false
     @Published var keyframes: [CMTime] = []
     @Published var current = -1
     @Published var shown = -1          // 필름스트립 강조/스크롤 대상 (현재 시각 이하의 가장 가까운 키프레임)
@@ -474,7 +477,7 @@ struct PlayerLayer: NSViewRepresentable {
 
     /// 화면을 떠날 때: 대기 중인 자동 재생을 취소하고 소리를 멈춘다.
     func close() { closed = true; pausePlayback(); stopPlayTimer() }
-    private func pausePlayback() { player.pause(); audio?.pause() }
+    private func pausePlayback() { player.pause(); audio?.pause(); clock.playing = false }
     private var poller: Timer?
     private var pollDeadline = Date.distantPast
 
@@ -486,6 +489,14 @@ struct PlayerLayer: NSViewRepresentable {
         item.add(output)
         player = AVPlayer(playerItem: item)
         observeEnd(item)
+        // AVFoundation 재생 중의 위치 갱신 (소프트 경로는 playTick 에서)
+        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 20), queue: .main) { [weak self] t in
+            MainActor.assumeIsolated {
+                guard let self, self.soft == nil else { return }
+                self.clock.playing = self.player.timeControlStatus != .paused
+                if self.clock.playing, !self.ownMode { self.updateShown(seconds: t.seconds) }
+            }
+        }
         Task {
             var useSoft = false
             if let tr = try? await asset.loadTracks(withMediaType: .video).first {
@@ -511,11 +522,12 @@ struct PlayerLayer: NSViewRepresentable {
                 useSoft = true; foreign = true; undecodable = true
             }
             if let d = try? await asset.load(.duration).seconds, d.isFinite { duration = d }
+            clock.duration = duration
             if useSoft {
                 // AVFoundation 으론 불가 → ffmpeg 소프트웨어 디코딩 (소리·시계는 AVPlayer 가 담당)
                 do {
                     let sfs = try await SoftFrameSource.make(url: url)
-                    frameDur = sfs.frameDur; duration = sfs.duration
+                    frameDur = sfs.frameDur; duration = sfs.duration; clock.duration = sfs.duration
                     keyframes = sfs.keyframes.map { CMTime(seconds: $0, preferredTimescale: 90000) }
                     natural = CGSize(width: sfs.outW, height: sfs.outH); xf = .identity
                     aspect = max(0.3, min(CGFloat(sfs.outW) / CGFloat(sfs.outH), 4))
@@ -551,7 +563,10 @@ struct PlayerLayer: NSViewRepresentable {
         }
     }
 
-    deinit { if let o = endObserver { NotificationCenter.default.removeObserver(o) } }
+    deinit {
+        if let o = endObserver { NotificationCenter.default.removeObserver(o) }
+        if let t = timeObserver { player.removeTimeObserver(t) }
+    }
 
     /// 재생이 끝에 닿았을 때: 반복이 켜져 있으면 처음부터 다시 재생, 아니면 끝에서 정지.
     private func didPlayToEnd() {
@@ -626,6 +641,7 @@ struct PlayerLayer: NSViewRepresentable {
     }
 
     private func updateShown(seconds t: Double) {
+        if t.isFinite, t != clock.position { clock.position = max(t, 0) }
         var lo = 0, hi = keyframes.count
         while lo < hi { let m = (lo + hi) / 2; if keyframes[m].seconds <= t + 0.001 { lo = m + 1 } else { hi = m } }
         if lo - 1 >= 0, lo - 1 != shown { shown = lo - 1 }
@@ -701,7 +717,7 @@ struct PlayerLayer: NSViewRepresentable {
         if !audio.isPlaying { stopPlayTimer(); return }
         let t = audio.time
         if t >= soft.duration {                    // 끝: 반복이면 처음부터
-            if loop { audio.play(from: soft.time(of: 0)); displayedIdx = -1 } else { audio.pause(); stopPlayTimer() }
+            if loop { audio.play(from: soft.time(of: 0)); displayedIdx = -1 } else { audio.pause(); stopPlayTimer(); clock.playing = false }
             return
         }
         let i = min(max(idx(at: t), 0), maxIdx)
@@ -726,21 +742,49 @@ struct PlayerLayer: NSViewRepresentable {
                 current = -1
                 audio.play(from: soft.time(of: i))
                 startPlayTimer()
+                clock.playing = true
             } else {
                 let t = audio.time
-                audio.pause(); stopPlayTimer()
+                audio.pause(); stopPlayTimer(); clock.playing = false
                 present(idx(at: t), dir: 0)
             }
             return
         }
         if player.timeControlStatus == .paused {
+            poller?.invalidate(); poller = nil     // 남은 탐색 폴링이 재생 화면을 덮지 않게
             ownMode = false            // 재생 중에는 AVPlayerView
-            player.play()
+            player.play(); clock.playing = true
         } else {
-            player.pause()
+            player.pause(); clock.playing = false
             displayedIdx = -1
             present(idx(at: player.currentTime().seconds), dir: 0)
         }
+    }
+
+    // MARK: 탐색 바
+    func keyframeIndex(atOrBefore t: Double) -> Int {
+        var lo = 0, hi = keyframes.count
+        while lo < hi { let m = (lo + hi) / 2; if keyframes[m].seconds <= t + 0.001 { lo = m + 1 } else { hi = m } }
+        return lo - 1
+    }
+    /// 클릭(첫 호출) 또는 끌기로 t 초 위치를 보여 준다. 끌기 시작 전에 재생 중이었으면 놓을 때 이어서 재생.
+    func drag(to t: Double, first: Bool) {
+        if first { resumeAfterDrag = isPlaying; lastFrame = -1 }
+        autoplay = false
+        activity += 1
+        pausePlayback(); stopPlayTimer()
+        current = -1
+        let i = min(max(idx(at: min(t, max(duration - 0.001, 0))), 0), maxIdx)
+        clock.position = t
+        if i == lastFrame { return }
+        let d = first || lastFrame < 0 ? 0 : (i > lastFrame ? 1 : -1)
+        lastFrame = i
+        present(i, dir: d)
+    }
+    func endDrag() {
+        activity += 1
+        lastFrame = -1
+        if resumeAfterDrag { resumeAfterDrag = false; toggle() }
     }
 
     /// 스와이프 스크럽(QuickTime 규약): 손가락을 오른쪽으로 밀면 앞으로, 왼쪽이면 뒤로. Shift = 1/6 속도.
@@ -774,7 +818,7 @@ struct VideoDetail: View {
         self.onConverted = onConverted
     }
     private var controls: Bool { navigating || nearBottom }
-    private static let sheetHeight: CGFloat = 190
+    private static let sheetHeight: CGFloat = 210
 
     /// 영상 아래에 뜨는 어두운 판: 안내/변환, 키프레임 줄
     private var sheet: some View {
@@ -801,9 +845,6 @@ struct VideoDetail: View {
                 Text(m.url.lastPathComponent).lineLimit(1)
                 Spacer()
                 Text(m.loading ? "키프레임 스캔 중…" : "키프레임 \(m.keyframes.count)개").foregroundStyle(.secondary)
-                Button { m.loop.toggle() } label: { Image(systemName: "repeat") }
-                    .buttonStyle(.plain).foregroundStyle(m.loop ? Color.accentColor : Color.secondary)
-                    .help("반복 재생 (L)  ·  ←/→ 키프레임  F/⇧F 프레임  R 회전  Z 채우기  S 좌우  space 재생")
             }.font(.caption).padding(.horizontal, 8)
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -811,12 +852,13 @@ struct VideoDetail: View {
                         ForEach(Array(m.keyframes.enumerated()), id: \.offset) { i, t in
                             KeyframeCell(m: m, index: i, time: t).id(i)
                         }
-                    }.padding(.horizontal, 8).padding(.bottom, 6)
+                    }.padding(.horizontal, 8)
                 }
-                .frame(height: 122)
+                .frame(height: 118)
                 .onChange(of: m.shown) { _, c in if c >= 0 { proxy.scrollTo(c, anchor: .center) } }
                 .onChange(of: controls) { _, v in if v, m.shown >= 0 { proxy.scrollTo(m.shown, anchor: .center) } }
             }
+            ControlBar(m: m, clock: m.clock).padding(.horizontal, 10).padding(.bottom, 6)      // 관례대로 맨 아래
         }
         .padding(.top, 24)
         .background(LinearGradient(colors: [.clear, .black.opacity(0.7), .black.opacity(0.85)], startPoint: .top, endPoint: .bottom))
