@@ -90,7 +90,7 @@ struct ContentView: View {
             }
         }
         .ignoresSafeArea()
-        .frame(minWidth: 800, minHeight: 560)
+        .frame(minWidth: 800, minHeight: 400)
         .background(StartSize())
         .onChange(of: items) { _, _ in hovered = nil }       // 드롭 등으로 목록이 바뀌면 호버 해제
         .onChange(of: opened) { _, _ in hovered = nil }
