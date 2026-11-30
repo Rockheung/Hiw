@@ -652,6 +652,7 @@ struct PlayerLayer: NSViewRepresentable {
         }
         Task {
             var useSoft = false
+            var skipped = false          // 인덱스가 없어 분석을 건너뜀
             if let tr = try? await asset.loadTracks(withMediaType: .video).first {
                 if let size = try? await tr.load(.naturalSize), let t = try? await tr.load(.preferredTransform) {
                     natural = size; xf = t
@@ -694,14 +695,21 @@ struct PlayerLayer: NSViewRepresentable {
                     await autoPlay()
                     return
                 } catch {
-                    problem = "소프트웨어 디코딩도 실패했습니다: \(error.localizedDescription)"
+                    skipped = error is FFSkip
+                    problem = error is FFSkip ? "인덱스가 없는 영상이라 키프레임 분석을 건너뛰었습니다 (탐색 바·키프레임 줄 없음)"
+                                              : "소프트웨어 디코딩도 실패했습니다: \(error.localizedDescription)"
                 }
             }
-            let r = try? await Keyframes.times(of: asset)
+            var r: (times: [CMTime], invalid: Int)?
+            if !skipped {
+                do { r = try await Keyframes.times(of: asset) }
+                catch is FFSkip { skipped = true; problem = "인덱스가 없는 영상이라 키프레임 분석을 건너뛰었습니다 (탐색 바·키프레임 줄 없음)" }
+                catch { r = nil }
+            }
             keyframes = r?.times ?? []
             origin = (keyframes.first?.seconds ?? 0).truncatingRemainder(dividingBy: frameDur)
             loading = false
-            if undecodable { /* 위에서 설정한 메시지 유지 */ }
+            if undecodable || skipped { /* 위에서 설정한 메시지 유지 */ }
             else if r == nil { problem = "AVFoundation 이 이 파일을 읽지 못했습니다" }
             else if keyframes.isEmpty { problem = "키프레임을 찾지 못했습니다" }
             else if r!.invalid > 0 { problem = "타임스탬프가 깨진 키프레임 \(r!.invalid)개 제외됨" }

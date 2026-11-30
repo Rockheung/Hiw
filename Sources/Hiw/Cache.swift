@@ -71,7 +71,9 @@ enum Keyframes {
         reader.add(out)
         guard reader.startReading() else { throw reader.error ?? CocoaError(.fileReadUnknown) }
         var result: [CMTime] = []; var invalid = 0
+        let started = Date()      // 인덱스가 없는 큰 파일은 전부 훑으면 오래 걸린다 → 시간 제한 (넘으면 건너뜀)
         while let sb = out.copyNextSampleBuffer() {
+            if Date().timeIntervalSince(started) > FFDeadline.seconds { reader.cancelReading(); throw FFSkip() }
             let a = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]]
             let att = a?.first
             // 속성이 없는 샘플(스트림 마지막 등)이나 다른 프레임에 의존하는 샘플은 키프레임이 아니다.
