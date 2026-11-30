@@ -373,6 +373,7 @@ struct PlayerPane: View {
             go(code == 124 ? 1 : -1); return true
         }
         .onSwipe(enabled: !item.isVideo && over) { d in go(d) }
+        .onMagnify(enabled: over)      // 핀치: 창 크기 조절
     }
 }
 

@@ -21,3 +21,40 @@ struct StartSize: NSViewRepresentable {
     }
     func updateNSView(_ v: NSView, context: Context) {}
 }
+
+/// 터치패드 핀치(확대/축소)로 창 크기를 조절한다 (IINA 방식). 창 중심을 유지하고, 화면 안·최소 크기 안으로 제한한다.
+enum WindowZoom {
+    static func apply(_ w: NSWindow, magnification m: CGFloat, screen: NSRect? = nil, minimum: NSSize = NSSize(width: 800, height: 400)) {
+        let f = w.frame
+        let area = screen ?? w.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? f
+        var k = 1 + m
+        k = min(k, area.width / f.width, area.height / f.height)       // 화면보다 커지지 않게
+        k = max(k, minimum.width / f.width, minimum.height / f.height)  // 최소 크기 아래로 줄지 않게
+        guard abs(k - 1) > 0.0005 else { return }
+        var n = NSRect(x: 0, y: 0, width: (f.width * k).rounded(), height: (f.height * k).rounded())
+        n.origin = NSPoint(x: f.midX - n.width / 2, y: f.midY - n.height / 2)
+        n.origin.x = min(max(n.origin.x, area.minX), area.maxX - n.width)
+        n.origin.y = min(max(n.origin.y, area.minY), area.maxY - n.height)
+        w.setFrame(n, display: true)
+    }
+}
+
+/// 영상 영역 위에서의 핀치를 창 크기 조절로 전달하고 소비한다.
+struct MagnifyModifier: ViewModifier {
+    let enabled: Bool
+    @State private var monitor: Any?
+    @State private var on = HandlerBox<Bool>(true)
+    func body(content: Content) -> some View {
+        on.f = enabled
+        return content
+            .onAppear {
+                monitor = NSEvent.addLocalMonitorForEvents(matching: .magnify) { e in
+                    guard on.f, let w = e.window else { return e }
+                    WindowZoom.apply(w, magnification: e.magnification)
+                    return nil
+                }
+            }
+            .onDisappear { if let m = monitor { NSEvent.removeMonitor(m); monitor = nil } }
+    }
+}
+extension View { func onMagnify(enabled: Bool = true) -> some View { modifier(MagnifyModifier(enabled: enabled)) } }
