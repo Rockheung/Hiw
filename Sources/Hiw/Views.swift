@@ -392,6 +392,7 @@ struct PlayerPane: View {
     /// 축소는 반대 순서: 영상 확대를 먼저 되돌리고, 그다음 창을 줄인다.
     private func pinch(_ m: CGFloat, at loc: NSPoint, window w: NSWindow) {
         guard let v = probe.view else { return }
+        NotificationCenter.default.post(name: .hiwGesture, object: nil)      // 재생 중이면 멈췄다가 끝나면 이어서
         let side = max(min(v.bounds.width, v.bounds.height), 1)
         let p = v.convert(loc, from: nil)
         let c = CGPoint(x: p.x - v.bounds.midX, y: v.bounds.midY - p.y)       // 영역 중심 기준, 아래쪽이 +
@@ -502,7 +503,27 @@ struct PlayerLayer: NSViewRepresentable {
     let display = FrameDisplay()
     let clock = PlaybackClock()
     private var timeObserver: Any?
+    private var gestureObserver: NSObjectProtocol?
     private var resumeAfterDrag = false
+    private var gestureResume = false
+    private var gestureTimer: Timer?
+    static let gestureQuiet = 0.25          // 마지막 입력 후 이 시간 동안 입력이 없으면 제스처가 끝난 것으로 본다 (관성 스크롤 포함)
+
+    /// 스와이프·핀치 같은 제스처 입력: 재생 중이었으면 멈추고, 입력이 잠시(디바운스) 끊기면 다시 재생한다.
+    func gestureActivity() {
+        autoplay = false
+        if gestureTimer == nil { gestureResume = isPlaying }       // 제스처 시작 시점의 재생 여부
+        if isPlaying { pausePlayback(); stopPlayTimer() }
+        gestureTimer?.invalidate()
+        gestureTimer = Timer.scheduledTimer(withTimeInterval: Self.gestureQuiet, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.gestureTimer = nil
+                if self.gestureResume, !self.closed, !self.isPlaying { self.gestureResume = false; self.toggle() }
+                self.gestureResume = false
+            }
+        }
+    }
     @Published var keyframes: [CMTime] = []
     @Published var current = -1
     @Published var shown = -1          // 필름스트립 강조/스크롤 대상 (현재 시각 이하의 가장 가까운 키프레임)
@@ -554,7 +575,7 @@ struct PlayerLayer: NSViewRepresentable {
     }
 
     /// 화면을 떠날 때: 대기 중인 자동 재생을 취소하고 소리를 멈춘다.
-    func close() { closed = true; pausePlayback(); stopPlayTimer() }
+    func close() { closed = true; gestureTimer?.invalidate(); gestureTimer = nil; gestureResume = false; pausePlayback(); stopPlayTimer() }
     private func pausePlayback() { player.pause(); audio?.pause(); clock.playing = false }
     private var poller: Timer?
     private var pollDeadline = Date.distantPast
@@ -567,6 +588,9 @@ struct PlayerLayer: NSViewRepresentable {
         item.add(output)
         player = AVPlayer(playerItem: item)
         observeEnd(item)
+        gestureObserver = NotificationCenter.default.addObserver(forName: .hiwGesture, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.gestureActivity() }
+        }
         // AVFoundation 재생 중의 위치 갱신 (소프트 경로는 playTick 에서)
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 20), queue: .main) { [weak self] t in
             MainActor.assumeIsolated {
@@ -644,6 +668,7 @@ struct PlayerLayer: NSViewRepresentable {
     deinit {
         if let o = endObserver { NotificationCenter.default.removeObserver(o) }
         if let t = timeObserver { player.removeTimeObserver(t) }
+        if let g = gestureObserver { NotificationCenter.default.removeObserver(g) }
     }
 
     /// 재생이 끝에 닿았을 때: 반복이 켜져 있으면 처음부터 다시 재생, 아니면 끝에서 정지.
@@ -868,7 +893,7 @@ struct PlayerLayer: NSViewRepresentable {
     /// 스와이프 스크럽(QuickTime 규약): 손가락을 오른쪽으로 밀면 앞으로, 왼쪽이면 뒤로. Shift = 1/6 속도.
     static let secondsPerPoint = 0.004
     func scrub(dx: CGFloat, shift: Bool) {
-        autoplay = false
+        gestureActivity()
         activity += 1
         pausePlayback()
         if Date().timeIntervalSince(lastScrub) > 0.4 { scrubTime = currentSeconds() }
@@ -1097,3 +1122,5 @@ extension View { func onScrollX(enabled: Bool = true, _ h: @escaping (CGFloat, B
 
 
 
+
+extension Notification.Name { static let hiwGesture = Notification.Name("hiw.gesture") }
