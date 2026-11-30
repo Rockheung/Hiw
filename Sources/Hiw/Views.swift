@@ -90,7 +90,8 @@ struct ContentView: View {
             }
         }
         .ignoresSafeArea()
-        .frame(minWidth: 800, minHeight: 560)
+        .frame(minWidth: 800, minHeight: 400)
+        .background(StartSize())
         .onChange(of: items) { _, _ in hovered = nil }       // 드롭 등으로 목록이 바뀌면 호버 해제
         .onChange(of: opened) { _, _ in hovered = nil }
         .onAppear {
@@ -330,6 +331,76 @@ struct HoverPlayer: NSViewRepresentable {
 
 // MARK: - Detail
 
+/// 영상 영역 안의 확대 상태. offset 은 영역 중심 기준 이동량.
+/// 창이 화면에 꽉 찬 지점의 '자석': 이 지점을 넘어가려면 핀치를 조금 더 해야 하고, 한 제스처 안에서는 한 번만 걸린다.
+/// 입력이 잠시(0.3초) 끊기면 다시 걸린다.
+struct PinchDetent {
+    static let threshold: CGFloat = 0.14       // 약 15% — ln(1.15)
+    static let quiet = 0.3
+    private(set) var held: CGFloat = 0
+    private(set) var released = false
+    private var last = Date.distantPast
+
+    /// 경계를 넘으려는 로그 배율을 넣으면, 실제로 넘어가도록 허용된 로그 배율을 돌려준다.
+    mutating func pass(_ d: CGFloat, now: Date = Date()) -> (value: CGFloat, justReleased: Bool) {
+        if now.timeIntervalSince(last) > Self.quiet { held = 0; released = false }
+        last = now
+        if released { return (d, false) }
+        held += d
+        if abs(held) < Self.threshold { return (0, false) }
+        released = true
+        let over = held > 0 ? held - Self.threshold : held + Self.threshold
+        return (over, true)
+    }
+    /// 경계에 머무는 중인가 (햅틱을 한 번만 주기 위한 용도)
+    mutating func touch(now: Date = Date()) {
+        if now.timeIntervalSince(last) > Self.quiet { held = 0; released = false }
+        last = now
+    }
+}
+
+struct ZoomState: Equatable {
+    var scale: CGFloat = 1
+    var offset: CGSize = .zero
+
+    /// 점 c(영역 중심 기준)가 가리키는 영상 위치를 고정한 채 k 배 확대
+    mutating func zoom(by k: CGFloat, around c: CGPoint, side: CGFloat) {
+        scale *= k
+        offset = CGSize(width: c.x - (c.x - offset.width) * k, height: c.y - (c.y - offset.height) * k)
+        clamp(side: side)
+    }
+    /// 확대한 영상이 영역을 벗어나 빈 곳이 보이지 않게
+    mutating func clamp(side: CGFloat) {
+        let limit = max(0, (scale - 1) * side / 2)
+        offset.width = min(max(offset.width, -limit), limit)
+        offset.height = min(max(offset.height, -limit), limit)
+        if scale <= 1.0001 { scale = 1; offset = .zero }
+    }
+}
+
+struct ZoomModifier: ViewModifier {
+    @Binding var zoom: ZoomState
+    func body(content: Content) -> some View {
+        GeometryReader { g in
+            content
+                .frame(width: g.size.width, height: g.size.height)
+                .scaleEffect(zoom.scale)
+                .offset(zoom.offset)
+                .frame(width: g.size.width, height: g.size.height)
+                .clipped()
+                .gesture(DragGesture().onChanged { v in      // 확대 중에는 끌어서 이동
+                    guard zoom.scale > 1 else { return }
+                    zoom.offset = CGSize(width: zoom.offset.width + v.location.x - v.startLocation.x - zoomDragBase.width,
+                                         height: zoom.offset.height + v.location.y - v.startLocation.y - zoomDragBase.height)
+                    zoomDragBase = CGSize(width: v.location.x - v.startLocation.x, height: v.location.y - v.startLocation.y)
+                    zoom.clamp(side: min(g.size.width, g.size.height))
+                }.onEnded { _ in zoomDragBase = .zero }, including: zoom.scale > 1 ? .all : .subviews)
+        }
+    }
+    @State private var zoomDragBase = CGSize.zero
+}
+extension View { func zoomable(_ z: Binding<ZoomState>) -> some View { modifier(ZoomModifier(zoom: z)) } }
+
 struct PlayerPane: View {
     let item: MediaItem
     let items: [MediaItem]
@@ -338,9 +409,56 @@ struct PlayerPane: View {
     let onNav: (MediaItem) -> Void
     @State private var badge: MediaInfo.Badge?
     @State private var over = false
+    @State private var zoom = ZoomState()      // 영상 확대 (창이 화면 크기에 닿은 뒤)
+    @State private var probe = HoverProbe.Box()
+    @State private var detent = PinchDetent()
     @State private var rotation = 0     // 시계 방향 90° 단위 (0...3), 보기 전용 — 파일은 바꾸지 않는다
 
     func rotate(_ d: Int) { rotation = (rotation + d + 4) % 4 }
+
+    /// 핀치: 확대는 창을 화면 크기까지 키운 뒤 남는 만큼 영상을 커서 위치 중심으로 확대(영역 밖은 잘림, 최대 16384px).
+    /// 축소는 반대 순서: 영상 확대를 먼저 되돌리고, 그다음 창을 줄인다.
+    private func pinch(_ m: CGFloat, at loc: NSPoint, window w: NSWindow) {
+        guard let v = probe.view else { return }
+        NotificationCenter.default.post(name: .hiwGesture, object: nil)      // 재생 중이면 멈췄다가 끝나면 이어서
+        let side = max(min(v.bounds.width, v.bounds.height), 1)
+        let p = v.convert(loc, from: nil)
+        let c = CGPoint(x: p.x - v.bounds.midX, y: v.bounds.midY - p.y)       // 영역 중심 기준, 아래쪽이 +
+        func contentZoom(_ k: CGFloat) -> CGFloat {                            // 실제 적용된 배율을 돌려준다
+            let before = zoom.scale
+            let after = min(max(before * k, 1), 16384 / side)
+            if after != before { zoom.zoom(by: after / before, around: c, side: side) }
+            return after / before
+        }
+        func click() { NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
+        let k = 1 + m
+        if k >= 1 {
+            let grown = WindowZoom.apply(w, magnification: k - 1)
+            var leftover = k / max(grown, 1)                                         // 창이 못 키운 만큼
+            if zoom.scale <= 1.0001, leftover > 1.0001 {                              // 꽉 찬 지점: 자석
+                if detent.held == 0, !detent.released { click() }                // 꽉 찬 지점에 도달: 걸림
+                let r = detent.pass(log(leftover))
+                if r.justReleased { click() }
+                leftover = exp(r.value)
+            }
+            if leftover > 1.0001 { _ = contentZoom(leftover) }
+        } else {
+            let used = zoom.scale > 1 ? contentZoom(k) : 1                           // 영상 확대부터 되돌림
+            if zoom.scale <= 1.0001, used < 1 { detent.touch(); click() }            // 꽉 찬 지점에 도달: 걸림
+            var leftover = k / used
+            if leftover < 0.9999, windowAtMax(w) {
+                let r = detent.pass(log(leftover))
+                if r.justReleased { click() }
+                leftover = exp(r.value)
+            }
+            if leftover < 0.9999 { WindowZoom.apply(w, magnification: leftover - 1) }
+        }
+    }
+
+    private func windowAtMax(_ w: NSWindow) -> Bool {
+        guard let a = w.screen?.visibleFrame else { return false }
+        return w.frame.width >= a.width - 1 || w.frame.height >= a.height - 1
+    }
 
     func go(_ d: Int) {
         let i = items.firstIndex(of: item)
@@ -351,9 +469,9 @@ struct PlayerPane: View {
     var body: some View {
         ZStack {
             if item.isVideo {
-                VideoDetail(url: item.url, rotation: rotation, fill: fill, over: over,
+                VideoDetail(url: item.url, rotation: rotation, fill: fill, zoom: $zoom, over: over,
                             onConverted: { onNav(MediaItem(url: $0, isVideo: true)) }).id(item.url)
-            } else { ImageDetail(url: item.url, rotation: rotation, fill: fill).id(item.url) }
+            } else { ImageDetail(url: item.url, rotation: rotation, fill: fill, zoom: $zoom).id(item.url) }
         }
         .overlay(alignment: .top) {      // 그리드와 같은 요소·크기: 좌상단 형식·코덱, 우상단 해상도·비트레이트
             if item.isVideo, let badge {
@@ -361,9 +479,10 @@ struct PlayerPane: View {
                     .padding(8).padding(.top, underTrafficLights ? 22 : 0).allowsHitTesting(false)
             }
         }
+        .background(HoverProbe(box: probe))
         .onHover { over = $0 }
         .task(id: item.url) { badge = nil; if item.isVideo { badge = await MediaInfo.badge(for: item.url) } }
-        .onChange(of: item) { _, _ in rotation = 0 }
+        .onChange(of: item) { _, _ in rotation = 0; zoom = ZoomState() }
         .onKey { code, mods in
             if code == 15, mods.intersection([.command, .control, .option]).isEmpty {   // R
                 rotate(mods.contains(.shift) ? -1 : 1); return true
@@ -372,6 +491,11 @@ struct PlayerPane: View {
             go(code == 124 ? 1 : -1); return true
         }
         .onSwipe(enabled: !item.isVideo && over) { d in go(d) }
+        .onMagnify(enabled: over) { m, loc, w in pinch(m, at: loc, window: w) }
+        .onKey { code, mods in
+            guard mods.isEmpty, code == 29 else { return false }        // 0: 확대 초기화
+            zoom = ZoomState(); return true
+        }
     }
 }
 
@@ -394,6 +518,7 @@ struct ImageDetail: View {
     let url: URL
     let rotation: Int
     let fill: Bool
+    @Binding var zoom: ZoomState
     @State private var img: NSImage?
     var body: some View {
         RotatedBox(rotation: rotation) {
@@ -403,6 +528,7 @@ struct ImageDetail: View {
             .clipped()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .zoomable($zoom)
         .task { img = await Task.detached { NSImage(contentsOf: url) }.value }
     }
 }
@@ -422,6 +548,30 @@ struct PlayerLayer: NSViewRepresentable {
     let player: AVPlayer
     let output: AVPlayerItemVideoOutput
     let display = FrameDisplay()
+    let clock = PlaybackClock()
+    private var timeObserver: Any?
+    private var gestureObserver: NSObjectProtocol?
+    private var resumeAfterDrag = false
+    private var gestureResume = false
+    private var gestureTimer: Timer?
+    static let gestureQuiet = 0.25          // 마지막 입력 후 이 시간 동안 입력이 없으면 제스처가 끝난 것으로 본다 (관성 스크롤 포함)
+
+    /// 스와이프·핀치 같은 제스처 입력: 재생 중이었으면 멈추고, 입력이 잠시(디바운스) 끊기면 다시 재생한다.
+    func gestureActivity() {
+        autoplay = false
+        if gestureTimer == nil { gestureResume = isPlaying }       // 제스처 시작 시점의 재생 여부
+        if isPlaying { pausePlayback(); stopPlayTimer() }
+        gestureTimer?.invalidate()
+        gestureTimer = Timer.scheduledTimer(withTimeInterval: Self.gestureQuiet, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.gestureTimer = nil
+                self.clock.scrubbing = false; self.clock.scrubFactor = 1; self.clock.scrubFloor = 1
+                if self.gestureResume, !self.closed, !self.isPlaying { self.gestureResume = false; self.toggle() }
+                self.gestureResume = false
+            }
+        }
+    }
     @Published var keyframes: [CMTime] = []
     @Published var current = -1
     @Published var shown = -1          // 필름스트립 강조/스크롤 대상 (현재 시각 이하의 가장 가까운 키프레임)
@@ -439,8 +589,11 @@ struct PlayerLayer: NSViewRepresentable {
 
     private var scrubTime = 0.0
     private var lastScrub = Date.distantPast
+    private var scrubSpeed = 0.0            // 최근 스와이프 속도 (pt/초, 평활)
+    private var lastScrubEvent = 0.0
     private var duration = 0.0
     private var frameDur = 1.0 / 30
+    var debugFrameDur: Double { frameDur }       // 시험용
     private var origin = 0.0
     private var tick: Int32 = 600
     private var lastFrame = -1
@@ -473,8 +626,8 @@ struct PlayerLayer: NSViewRepresentable {
     }
 
     /// 화면을 떠날 때: 대기 중인 자동 재생을 취소하고 소리를 멈춘다.
-    func close() { closed = true; pausePlayback(); stopPlayTimer() }
-    private func pausePlayback() { player.pause(); audio?.pause() }
+    func close() { closed = true; gestureTimer?.invalidate(); gestureTimer = nil; gestureResume = false; pausePlayback(); stopPlayTimer() }
+    private func pausePlayback() { player.pause(); audio?.pause(); clock.playing = false }
     private var poller: Timer?
     private var pollDeadline = Date.distantPast
 
@@ -486,6 +639,17 @@ struct PlayerLayer: NSViewRepresentable {
         item.add(output)
         player = AVPlayer(playerItem: item)
         observeEnd(item)
+        gestureObserver = NotificationCenter.default.addObserver(forName: .hiwGesture, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.gestureActivity() }
+        }
+        // AVFoundation 재생 중의 위치 갱신 (소프트 경로는 playTick 에서)
+        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 20), queue: .main) { [weak self] t in
+            MainActor.assumeIsolated {
+                guard let self, self.soft == nil else { return }
+                self.clock.playing = self.player.timeControlStatus != .paused
+                if self.clock.playing, !self.ownMode { self.updateShown(seconds: t.seconds) }
+            }
+        }
         Task {
             var useSoft = false
             if let tr = try? await asset.loadTracks(withMediaType: .video).first {
@@ -511,11 +675,12 @@ struct PlayerLayer: NSViewRepresentable {
                 useSoft = true; foreign = true; undecodable = true
             }
             if let d = try? await asset.load(.duration).seconds, d.isFinite { duration = d }
+            clock.duration = duration
             if useSoft {
                 // AVFoundation 으론 불가 → ffmpeg 소프트웨어 디코딩 (소리·시계는 AVPlayer 가 담당)
                 do {
                     let sfs = try await SoftFrameSource.make(url: url)
-                    frameDur = sfs.frameDur; duration = sfs.duration
+                    frameDur = sfs.frameDur; duration = sfs.duration; clock.duration = sfs.duration
                     keyframes = sfs.keyframes.map { CMTime(seconds: $0, preferredTimescale: 90000) }
                     natural = CGSize(width: sfs.outW, height: sfs.outH); xf = .identity
                     aspect = max(0.3, min(CGFloat(sfs.outW) / CGFloat(sfs.outH), 4))
@@ -551,7 +716,11 @@ struct PlayerLayer: NSViewRepresentable {
         }
     }
 
-    deinit { if let o = endObserver { NotificationCenter.default.removeObserver(o) } }
+    deinit {
+        if let o = endObserver { NotificationCenter.default.removeObserver(o) }
+        if let t = timeObserver { player.removeTimeObserver(t) }
+        if let g = gestureObserver { NotificationCenter.default.removeObserver(g) }
+    }
 
     /// 재생이 끝에 닿았을 때: 반복이 켜져 있으면 처음부터 다시 재생, 아니면 끝에서 정지.
     private func didPlayToEnd() {
@@ -626,6 +795,7 @@ struct PlayerLayer: NSViewRepresentable {
     }
 
     private func updateShown(seconds t: Double) {
+        if t.isFinite, t != clock.position { clock.position = max(t, 0) }
         var lo = 0, hi = keyframes.count
         while lo < hi { let m = (lo + hi) / 2; if keyframes[m].seconds <= t + 0.001 { lo = m + 1 } else { hi = m } }
         if lo - 1 >= 0, lo - 1 != shown { shown = lo - 1 }
@@ -701,7 +871,7 @@ struct PlayerLayer: NSViewRepresentable {
         if !audio.isPlaying { stopPlayTimer(); return }
         let t = audio.time
         if t >= soft.duration {                    // 끝: 반복이면 처음부터
-            if loop { audio.play(from: soft.time(of: 0)); displayedIdx = -1 } else { audio.pause(); stopPlayTimer() }
+            if loop { audio.play(from: soft.time(of: 0)); displayedIdx = -1 } else { audio.pause(); stopPlayTimer(); clock.playing = false }
             return
         }
         let i = min(max(idx(at: t), 0), maxIdx)
@@ -726,32 +896,67 @@ struct PlayerLayer: NSViewRepresentable {
                 current = -1
                 audio.play(from: soft.time(of: i))
                 startPlayTimer()
+                clock.playing = true
             } else {
                 let t = audio.time
-                audio.pause(); stopPlayTimer()
+                audio.pause(); stopPlayTimer(); clock.playing = false
                 present(idx(at: t), dir: 0)
             }
             return
         }
         if player.timeControlStatus == .paused {
+            poller?.invalidate(); poller = nil     // 남은 탐색 폴링이 재생 화면을 덮지 않게
             ownMode = false            // 재생 중에는 AVPlayerView
-            player.play()
+            player.play(); clock.playing = true
         } else {
-            player.pause()
+            player.pause(); clock.playing = false
             displayedIdx = -1
             present(idx(at: player.currentTime().seconds), dir: 0)
         }
     }
 
-    /// 스와이프 스크럽(QuickTime 규약): 손가락을 오른쪽으로 밀면 앞으로, 왼쪽이면 뒤로. Shift = 1/6 속도.
-    static let secondsPerPoint = 0.004
-    func scrub(dx: CGFloat, shift: Bool) {
+    // MARK: 탐색 바
+    func keyframeIndex(atOrBefore t: Double) -> Int {
+        var lo = 0, hi = keyframes.count
+        while lo < hi { let m = (lo + hi) / 2; if keyframes[m].seconds <= t + 0.001 { lo = m + 1 } else { hi = m } }
+        return lo - 1
+    }
+    /// 클릭(첫 호출) 또는 끌기로 t 초 위치를 보여 준다. 끌기 시작 전에 재생 중이었으면 놓을 때 이어서 재생.
+    func drag(to t: Double, first: Bool) {
+        if first { resumeAfterDrag = isPlaying; lastFrame = -1 }
         autoplay = false
         activity += 1
+        pausePlayback(); stopPlayTimer()
+        current = -1
+        let i = min(max(idx(at: min(t, max(duration - 0.001, 0))), 0), maxIdx)
+        clock.position = t
+        if i == lastFrame { return }
+        let d = first || lastFrame < 0 ? 0 : (i > lastFrame ? 1 : -1)
+        lastFrame = i
+        present(i, dir: d)
+    }
+    func endDrag() {
+        activity += 1
+        lastFrame = -1
+        if resumeAfterDrag { resumeAfterDrag = false; toggle() }
+    }
+
+    /// 스와이프 스크럽(QuickTime 규약): 손가락을 오른쪽으로 밀면 앞으로, 왼쪽이면 뒤로. Shift = 1/6 속도.
+    func scrub(dx: CGFloat, shift: Bool, time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        gestureActivity()
+        activity += 1
         pausePlayback()
-        if Date().timeIntervalSince(lastScrub) > 0.4 { scrubTime = currentSeconds() }
+        if Date().timeIntervalSince(lastScrub) > 0.4 { scrubTime = currentSeconds(); scrubSpeed = 0; lastScrubEvent = 0 }
         lastScrub = Date()
-        scrubTime += Double(dx) * Self.secondsPerPoint / (shift ? 6 : 1)
+        // 입력 속도(pt/초): 이벤트 시각 간격으로 구하고 지수 평활. 느리게 움직일수록 이득을 낮춘다 (정밀 탐색).
+        let dt = lastScrubEvent > 0 ? min(max(time - lastScrubEvent, 1.0 / 240), 0.1) : 1.0 / 60
+        lastScrubEvent = time
+        let inst = Double(abs(dx)) / dt
+        scrubSpeed = scrubSpeed == 0 ? inst : scrubSpeed * 0.6 + inst * 0.4
+        let floor = ScrubSettings.slowFactor(frameDur: frameDur)             // 이 영상에서 가장 느린 배율 (1pt = 1프레임)
+        let factor = ScrubSettings.gain(speed: scrubSpeed, floor: floor) / (shift ? ScrubSettings.shiftDivisor : 1)
+        clock.scrubbing = true; clock.scrubFactor = factor; clock.scrubFloor = floor            // 탐색 바 손잡이 크기로 강도를 보여 준다
+        scrubTime += Double(dx) * ScrubSettings.secondsPerPoint * factor
         scrubTime = min(max(scrubTime, 0), max(duration - 0.001, 0))
         current = -1
         let i = idx(at: scrubTime)
@@ -765,16 +970,17 @@ struct VideoDetail: View {
     @StateObject private var m: VideoModel
     let rotation: Int
     let fill: Bool
+    @Binding var zoom: ZoomState
     let over: Bool          // 커서가 영상 영역 위에 있는가
     let onConverted: (URL) -> Void
     @State private var navigating = false       // 방금 탐색함
     @State private var nearBottom = false       // 커서가 아래쪽에 있음
-    init(url: URL, rotation: Int, fill: Bool, over: Bool, onConverted: @escaping (URL) -> Void) {
-        _m = StateObject(wrappedValue: VideoModel(url: url)); self.rotation = rotation; self.fill = fill; self.over = over
+    init(url: URL, rotation: Int, fill: Bool, zoom: Binding<ZoomState>, over: Bool, onConverted: @escaping (URL) -> Void) {
+        _m = StateObject(wrappedValue: VideoModel(url: url)); self.rotation = rotation; self.fill = fill; _zoom = zoom; self.over = over
         self.onConverted = onConverted
     }
     private var controls: Bool { navigating || nearBottom }
-    private static let sheetHeight: CGFloat = 190
+    private static let sheetHeight: CGFloat = 210
 
     /// 영상 아래에 뜨는 어두운 판: 안내/변환, 키프레임 줄
     private var sheet: some View {
@@ -801,9 +1007,6 @@ struct VideoDetail: View {
                 Text(m.url.lastPathComponent).lineLimit(1)
                 Spacer()
                 Text(m.loading ? "키프레임 스캔 중…" : "키프레임 \(m.keyframes.count)개").foregroundStyle(.secondary)
-                Button { m.loop.toggle() } label: { Image(systemName: "repeat") }
-                    .buttonStyle(.plain).foregroundStyle(m.loop ? Color.accentColor : Color.secondary)
-                    .help("반복 재생 (L)  ·  ←/→ 키프레임  F/⇧F 프레임  R 회전  Z 채우기  S 좌우  space 재생")
             }.font(.caption).padding(.horizontal, 8)
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -811,12 +1014,13 @@ struct VideoDetail: View {
                         ForEach(Array(m.keyframes.enumerated()), id: \.offset) { i, t in
                             KeyframeCell(m: m, index: i, time: t).id(i)
                         }
-                    }.padding(.horizontal, 8).padding(.bottom, 6)
+                    }.padding(.horizontal, 8)
                 }
-                .frame(height: 122)
+                .frame(height: 118)
                 .onChange(of: m.shown) { _, c in if c >= 0 { proxy.scrollTo(c, anchor: .center) } }
                 .onChange(of: controls) { _, v in if v, m.shown >= 0 { proxy.scrollTo(m.shown, anchor: .center) } }
             }
+            ControlBar(m: m, clock: m.clock).padding(.horizontal, 10).padding(.bottom, 6)      // 관례대로 맨 아래
         }
         .padding(.top, 24)
         .background(LinearGradient(colors: [.clear, .black.opacity(0.7), .black.opacity(0.85)], startPoint: .top, endPoint: .bottom))
@@ -832,6 +1036,7 @@ struct VideoDetail: View {
                 }
             }
             .frame(width: g.size.width, height: g.size.height)
+            .zoomable($zoom)
             .overlay(alignment: .bottom) { sheet.opacity(controls ? 1 : 0).allowsHitTesting(controls) }
             .animation(.easeOut(duration: 0.18), value: controls)
             .contentShape(Rectangle())
@@ -863,7 +1068,7 @@ struct VideoDetail: View {
             }
             return true
         }
-        .onScrollX(enabled: over) { dx, shift in m.scrub(dx: dx, shift: shift) }
+        .onScrollX(enabled: over) { dx, shift, t in m.scrub(dx: dx, shift: shift, time: t) }
         .onDisappear { m.player.pause() }
     }
 }
@@ -949,9 +1154,9 @@ extension View { func onSwipe(enabled: Bool = true, _ h: @escaping (Int) -> Void
 /// 영상용: 가로 스크롤을 손가락 이동량(오른쪽 +)과 shift 여부로 전달. 관성 포함. 가로 이벤트는 소비해 필름스트립이 따로 스크롤되지 않게 한다.
 struct ScrollModifier: ViewModifier {
     let enabled: Bool
-    let handler: (CGFloat, Bool) -> Void
+    let handler: (CGFloat, Bool, TimeInterval) -> Void
     @State private var monitor: Any?
-    @State private var box = HandlerBox<(CGFloat, Bool) -> Void>({ _, _ in })
+    @State private var box = HandlerBox<(CGFloat, Bool, TimeInterval) -> Void>({ _, _, _ in })
     @State private var on = HandlerBox<Bool>(true)
     func body(content: Content) -> some View {
         box.f = handler; on.f = enabled
@@ -962,16 +1167,48 @@ struct ScrollModifier: ViewModifier {
                     guard abs(e.scrollingDeltaX) > abs(e.scrollingDeltaY) else { return e }
                     // 실제 손가락 이동량으로 정규화: 자연스러운 스크롤(inverted)이면 부호 그대로, 아니면 반전
                     let finger = e.isDirectionInvertedFromDevice ? e.scrollingDeltaX : -e.scrollingDeltaX
-                    box.f(finger, e.modifierFlags.contains(.shift))
+                    box.f(finger, e.modifierFlags.contains(.shift), e.timestamp)
                     return nil
                 }
             }
             .onDisappear { if let m = monitor { NSEvent.removeMonitor(m); monitor = nil } }
     }
 }
-extension View { func onScrollX(enabled: Bool = true, _ h: @escaping (CGFloat, Bool) -> Void) -> some View { modifier(ScrollModifier(enabled: enabled, handler: h)) } }
+extension View { func onScrollX(enabled: Bool = true, _ h: @escaping (CGFloat, Bool, TimeInterval) -> Void) -> some View { modifier(ScrollModifier(enabled: enabled, handler: h)) } }
 
 
 
 
 
+
+extension Notification.Name { static let hiwGesture = Notification.Name("hiw.gesture") }
+
+/// 스와이프 스크럽 강도. 나중에 설정 화면에서 조절할 값 — 지금은 UserDefaults 키만 읽고 기본값을 쓴다.
+/// 기준: QuickTime Player 에서 스와이프 한 번(관성 포함 약 4500pt)이 약 3분(180초)을 움직인다는 관찰에서 0.04 로 잡았다가 0.05 초/pt 로 조정. 영상 길이와 무관.
+enum ScrubSettings {
+    static let defaultSecondsPerPoint = 0.05
+    static let defaultShiftDivisor = 6.0
+    /// 스크롤 1pt 당 이동하는 영상 시간(초)
+    static var secondsPerPoint: Double { value("scrub.secondsPerPoint", defaultSecondsPerPoint) }
+    /// Shift 를 누르면 이 값으로 나눈다 (정밀 탐색)
+    static var shiftDivisor: Double { value("scrub.shiftDivisor", defaultShiftDivisor) }
+    /// 가장 느린 스와이프의 배율. 프레임레이트에 따라 정해진다: 가장 느린 입력(1pt)이 정확히 한 프레임이 되도록
+    /// (pt당 초 = 프레임 간격). 30fps → 약 0.67, 60fps → 약 0.33. 설정에서 이 프레임 수(slowFrames)를 바꿀 수 있다.
+    static func slowFactor(frameDur: Double) -> Double {
+        min(1, max(frameDur * slowFrames / secondsPerPoint, 0.02))
+    }
+    /// 가장 느린 입력 1pt 가 움직이는 프레임 수
+    static var slowFrames: Double { value("scrub.slowFrames", 1) }
+    /// 곡선의 기준 속도(pt/초)와 가파름. 평탄한 구간 없이 속도에 따라 이득이 끊김 없이 올라간다.
+    static var curveSpeed: Double { value("scrub.curveSpeed", 500) }
+    static var curveExponent: Double { value("scrub.curveExponent", 2) }
+    /// 이득 = slow + (1 - slow) · (1 − e^(−(v/v0)^p)). 모든 속도에서 매끄럽고 단조 증가, 느릴수록 slow(영상 프레임레이트에 따른 하한), 빠를수록 1 에 수렴.
+    static func gain(speed v: Double, floor slow: Double) -> Double {
+        let x = pow(max(v, 0) / curveSpeed, curveExponent)
+        return slow + (1 - slow) * (1 - exp(-x))
+    }
+    private static func value(_ key: String, _ fallback: Double) -> Double {
+        let v = UserDefaults.standard.double(forKey: key)
+        return v > 0 ? v : fallback
+    }
+}
