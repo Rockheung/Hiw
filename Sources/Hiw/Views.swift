@@ -331,6 +331,49 @@ struct HoverPlayer: NSViewRepresentable {
 
 // MARK: - Detail
 
+/// 영상 영역 안의 확대 상태. offset 은 영역 중심 기준 이동량.
+struct ZoomState: Equatable {
+    var scale: CGFloat = 1
+    var offset: CGSize = .zero
+
+    /// 점 c(영역 중심 기준)가 가리키는 영상 위치를 고정한 채 k 배 확대
+    mutating func zoom(by k: CGFloat, around c: CGPoint, side: CGFloat) {
+        scale *= k
+        offset = CGSize(width: c.x - (c.x - offset.width) * k, height: c.y - (c.y - offset.height) * k)
+        clamp(side: side)
+    }
+    /// 확대한 영상이 영역을 벗어나 빈 곳이 보이지 않게
+    mutating func clamp(side: CGFloat) {
+        let limit = max(0, (scale - 1) * side / 2)
+        offset.width = min(max(offset.width, -limit), limit)
+        offset.height = min(max(offset.height, -limit), limit)
+        if scale <= 1.0001 { scale = 1; offset = .zero }
+    }
+}
+
+struct ZoomModifier: ViewModifier {
+    @Binding var zoom: ZoomState
+    func body(content: Content) -> some View {
+        GeometryReader { g in
+            content
+                .frame(width: g.size.width, height: g.size.height)
+                .scaleEffect(zoom.scale)
+                .offset(zoom.offset)
+                .frame(width: g.size.width, height: g.size.height)
+                .clipped()
+                .gesture(DragGesture().onChanged { v in      // 확대 중에는 끌어서 이동
+                    guard zoom.scale > 1 else { return }
+                    zoom.offset = CGSize(width: zoom.offset.width + v.location.x - v.startLocation.x - zoomDragBase.width,
+                                         height: zoom.offset.height + v.location.y - v.startLocation.y - zoomDragBase.height)
+                    zoomDragBase = CGSize(width: v.location.x - v.startLocation.x, height: v.location.y - v.startLocation.y)
+                    zoom.clamp(side: min(g.size.width, g.size.height))
+                }.onEnded { _ in zoomDragBase = .zero }, including: zoom.scale > 1 ? .all : .subviews)
+        }
+    }
+    @State private var zoomDragBase = CGSize.zero
+}
+extension View { func zoomable(_ z: Binding<ZoomState>) -> some View { modifier(ZoomModifier(zoom: z)) } }
+
 struct PlayerPane: View {
     let item: MediaItem
     let items: [MediaItem]
@@ -339,9 +382,35 @@ struct PlayerPane: View {
     let onNav: (MediaItem) -> Void
     @State private var badge: MediaInfo.Badge?
     @State private var over = false
+    @State private var zoom = ZoomState()      // 영상 확대 (창이 화면 크기에 닿은 뒤)
+    @State private var probe = HoverProbe.Box()
     @State private var rotation = 0     // 시계 방향 90° 단위 (0...3), 보기 전용 — 파일은 바꾸지 않는다
 
     func rotate(_ d: Int) { rotation = (rotation + d + 4) % 4 }
+
+    /// 핀치: 확대는 창을 화면 크기까지 키운 뒤 남는 만큼 영상을 커서 위치 중심으로 확대(영역 밖은 잘림, 최대 16384px).
+    /// 축소는 반대 순서: 영상 확대를 먼저 되돌리고, 그다음 창을 줄인다.
+    private func pinch(_ m: CGFloat, at loc: NSPoint, window w: NSWindow) {
+        guard let v = probe.view else { return }
+        let side = max(min(v.bounds.width, v.bounds.height), 1)
+        let p = v.convert(loc, from: nil)
+        let c = CGPoint(x: p.x - v.bounds.midX, y: v.bounds.midY - p.y)       // 영역 중심 기준, 아래쪽이 +
+        func contentZoom(_ k: CGFloat) -> CGFloat {                            // 실제 적용된 배율을 돌려준다
+            let before = zoom.scale
+            let after = min(max(before * k, 1), 16384 / side)
+            if after != before { zoom.zoom(by: after / before, around: c, side: side) }
+            return after / before
+        }
+        let k = 1 + m
+        if k >= 1 {
+            let leftover = k / max(WindowZoom.apply(w, magnification: k - 1), 1)    // 창이 못 키운 만큼
+            if leftover > 1.0001 { _ = contentZoom(leftover) }
+        } else {
+            let used = zoom.scale > 1 ? contentZoom(k) : 1                           // 영상 확대부터 되돌림
+            let leftover = k / used
+            if leftover < 0.9999 { WindowZoom.apply(w, magnification: leftover - 1) }
+        }
+    }
 
     func go(_ d: Int) {
         let i = items.firstIndex(of: item)
@@ -352,9 +421,9 @@ struct PlayerPane: View {
     var body: some View {
         ZStack {
             if item.isVideo {
-                VideoDetail(url: item.url, rotation: rotation, fill: fill, over: over,
+                VideoDetail(url: item.url, rotation: rotation, fill: fill, zoom: $zoom, over: over,
                             onConverted: { onNav(MediaItem(url: $0, isVideo: true)) }).id(item.url)
-            } else { ImageDetail(url: item.url, rotation: rotation, fill: fill).id(item.url) }
+            } else { ImageDetail(url: item.url, rotation: rotation, fill: fill, zoom: $zoom).id(item.url) }
         }
         .overlay(alignment: .top) {      // 그리드와 같은 요소·크기: 좌상단 형식·코덱, 우상단 해상도·비트레이트
             if item.isVideo, let badge {
@@ -362,9 +431,10 @@ struct PlayerPane: View {
                     .padding(8).padding(.top, underTrafficLights ? 22 : 0).allowsHitTesting(false)
             }
         }
+        .background(HoverProbe(box: probe))
         .onHover { over = $0 }
         .task(id: item.url) { badge = nil; if item.isVideo { badge = await MediaInfo.badge(for: item.url) } }
-        .onChange(of: item) { _, _ in rotation = 0 }
+        .onChange(of: item) { _, _ in rotation = 0; zoom = ZoomState() }
         .onKey { code, mods in
             if code == 15, mods.intersection([.command, .control, .option]).isEmpty {   // R
                 rotate(mods.contains(.shift) ? -1 : 1); return true
@@ -373,7 +443,11 @@ struct PlayerPane: View {
             go(code == 124 ? 1 : -1); return true
         }
         .onSwipe(enabled: !item.isVideo && over) { d in go(d) }
-        .onMagnify(enabled: over)      // 핀치: 창 크기 조절
+        .onMagnify(enabled: over) { m, loc, w in pinch(m, at: loc, window: w) }
+        .onKey { code, mods in
+            guard mods.isEmpty, code == 29 else { return false }        // 0: 확대 초기화
+            zoom = ZoomState(); return true
+        }
     }
 }
 
@@ -396,6 +470,7 @@ struct ImageDetail: View {
     let url: URL
     let rotation: Int
     let fill: Bool
+    @Binding var zoom: ZoomState
     @State private var img: NSImage?
     var body: some View {
         RotatedBox(rotation: rotation) {
@@ -405,6 +480,7 @@ struct ImageDetail: View {
             .clipped()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .zoomable($zoom)
         .task { img = await Task.detached { NSImage(contentsOf: url) }.value }
     }
 }
@@ -811,12 +887,13 @@ struct VideoDetail: View {
     @StateObject private var m: VideoModel
     let rotation: Int
     let fill: Bool
+    @Binding var zoom: ZoomState
     let over: Bool          // 커서가 영상 영역 위에 있는가
     let onConverted: (URL) -> Void
     @State private var navigating = false       // 방금 탐색함
     @State private var nearBottom = false       // 커서가 아래쪽에 있음
-    init(url: URL, rotation: Int, fill: Bool, over: Bool, onConverted: @escaping (URL) -> Void) {
-        _m = StateObject(wrappedValue: VideoModel(url: url)); self.rotation = rotation; self.fill = fill; self.over = over
+    init(url: URL, rotation: Int, fill: Bool, zoom: Binding<ZoomState>, over: Bool, onConverted: @escaping (URL) -> Void) {
+        _m = StateObject(wrappedValue: VideoModel(url: url)); self.rotation = rotation; self.fill = fill; _zoom = zoom; self.over = over
         self.onConverted = onConverted
     }
     private var controls: Bool { navigating || nearBottom }
@@ -876,6 +953,7 @@ struct VideoDetail: View {
                 }
             }
             .frame(width: g.size.width, height: g.size.height)
+            .zoomable($zoom)
             .overlay(alignment: .bottom) { sheet.opacity(controls ? 1 : 0).allowsHitTesting(controls) }
             .animation(.easeOut(duration: 0.18), value: controls)
             .contentShape(Rectangle())
