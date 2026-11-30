@@ -1172,9 +1172,9 @@ extension View { func onScrollX(enabled: Bool = true, _ h: @escaping (CGFloat, B
 extension Notification.Name { static let hiwGesture = Notification.Name("hiw.gesture") }
 
 /// 스와이프 스크럽 강도. 나중에 설정 화면에서 조절할 값 — 지금은 UserDefaults 키만 읽고 기본값을 쓴다.
-/// 기준: QuickTime Player 에서 스와이프 한 번(관성 포함 약 4500pt)이 약 3분(180초)을 움직인다 → 0.04 초/pt. 영상 길이와 무관.
+/// 기준: QuickTime Player 에서 스와이프 한 번(관성 포함 약 4500pt)이 약 3분(180초)을 움직인다는 관찰에서 0.04 로 잡았다가 0.05 초/pt 로 조정. 영상 길이와 무관.
 enum ScrubSettings {
-    static let defaultSecondsPerPoint = 0.04
+    static let defaultSecondsPerPoint = 0.05
     static let defaultShiftDivisor = 6.0
     /// 스크롤 1pt 당 이동하는 영상 시간(초)
     static var secondsPerPoint: Double { value("scrub.secondsPerPoint", defaultSecondsPerPoint) }
