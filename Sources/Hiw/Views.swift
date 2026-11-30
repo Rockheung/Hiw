@@ -332,6 +332,33 @@ struct HoverPlayer: NSViewRepresentable {
 // MARK: - Detail
 
 /// 영상 영역 안의 확대 상태. offset 은 영역 중심 기준 이동량.
+/// 창이 화면에 꽉 찬 지점의 '자석': 이 지점을 넘어가려면 핀치를 조금 더 해야 하고, 한 제스처 안에서는 한 번만 걸린다.
+/// 입력이 잠시(0.3초) 끊기면 다시 걸린다.
+struct PinchDetent {
+    static let threshold: CGFloat = 0.14       // 약 15% — ln(1.15)
+    static let quiet = 0.3
+    private(set) var held: CGFloat = 0
+    private(set) var released = false
+    private var last = Date.distantPast
+
+    /// 경계를 넘으려는 로그 배율을 넣으면, 실제로 넘어가도록 허용된 로그 배율을 돌려준다.
+    mutating func pass(_ d: CGFloat, now: Date = Date()) -> (value: CGFloat, justReleased: Bool) {
+        if now.timeIntervalSince(last) > Self.quiet { held = 0; released = false }
+        last = now
+        if released { return (d, false) }
+        held += d
+        if abs(held) < Self.threshold { return (0, false) }
+        released = true
+        let over = held > 0 ? held - Self.threshold : held + Self.threshold
+        return (over, true)
+    }
+    /// 경계에 머무는 중인가 (햅틱을 한 번만 주기 위한 용도)
+    mutating func touch(now: Date = Date()) {
+        if now.timeIntervalSince(last) > Self.quiet { held = 0; released = false }
+        last = now
+    }
+}
+
 struct ZoomState: Equatable {
     var scale: CGFloat = 1
     var offset: CGSize = .zero
@@ -384,6 +411,7 @@ struct PlayerPane: View {
     @State private var over = false
     @State private var zoom = ZoomState()      // 영상 확대 (창이 화면 크기에 닿은 뒤)
     @State private var probe = HoverProbe.Box()
+    @State private var detent = PinchDetent()
     @State private var rotation = 0     // 시계 방향 90° 단위 (0...3), 보기 전용 — 파일은 바꾸지 않는다
 
     func rotate(_ d: Int) { rotation = (rotation + d + 4) % 4 }
@@ -402,15 +430,34 @@ struct PlayerPane: View {
             if after != before { zoom.zoom(by: after / before, around: c, side: side) }
             return after / before
         }
+        func click() { NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
         let k = 1 + m
         if k >= 1 {
-            let leftover = k / max(WindowZoom.apply(w, magnification: k - 1), 1)    // 창이 못 키운 만큼
+            let grown = WindowZoom.apply(w, magnification: k - 1)
+            var leftover = k / max(grown, 1)                                         // 창이 못 키운 만큼
+            if zoom.scale <= 1.0001, leftover > 1.0001 {                              // 꽉 찬 지점: 자석
+                if detent.held == 0, !detent.released { click() }                // 꽉 찬 지점에 도달: 걸림
+                let r = detent.pass(log(leftover))
+                if r.justReleased { click() }
+                leftover = exp(r.value)
+            }
             if leftover > 1.0001 { _ = contentZoom(leftover) }
         } else {
             let used = zoom.scale > 1 ? contentZoom(k) : 1                           // 영상 확대부터 되돌림
-            let leftover = k / used
+            if zoom.scale <= 1.0001, used < 1 { detent.touch(); click() }            // 꽉 찬 지점에 도달: 걸림
+            var leftover = k / used
+            if leftover < 0.9999, windowAtMax(w) {
+                let r = detent.pass(log(leftover))
+                if r.justReleased { click() }
+                leftover = exp(r.value)
+            }
             if leftover < 0.9999 { WindowZoom.apply(w, magnification: leftover - 1) }
         }
+    }
+
+    private func windowAtMax(_ w: NSWindow) -> Bool {
+        guard let a = w.screen?.visibleFrame else { return false }
+        return w.frame.width >= a.width - 1 || w.frame.height >= a.height - 1
     }
 
     func go(_ d: Int) {
