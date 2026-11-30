@@ -588,6 +588,8 @@ struct PlayerLayer: NSViewRepresentable {
 
     private var scrubTime = 0.0
     private var lastScrub = Date.distantPast
+    private var scrubSpeed = 0.0            // 최근 스와이프 속도 (pt/초, 평활)
+    private var lastScrubEvent = 0.0
     private var duration = 0.0
     private var frameDur = 1.0 / 30
     private var origin = 0.0
@@ -938,13 +940,18 @@ struct PlayerLayer: NSViewRepresentable {
     }
 
     /// 스와이프 스크럽(QuickTime 규약): 손가락을 오른쪽으로 밀면 앞으로, 왼쪽이면 뒤로. Shift = 1/6 속도.
-    func scrub(dx: CGFloat, shift: Bool) {
+    func scrub(dx: CGFloat, shift: Bool, time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         gestureActivity()
         activity += 1
         pausePlayback()
-        if Date().timeIntervalSince(lastScrub) > 0.4 { scrubTime = currentSeconds() }
+        if Date().timeIntervalSince(lastScrub) > 0.4 { scrubTime = currentSeconds(); scrubSpeed = 0; lastScrubEvent = 0 }
         lastScrub = Date()
-        scrubTime += Double(dx) * ScrubSettings.secondsPerPoint / (shift ? ScrubSettings.shiftDivisor : 1)
+        // 입력 속도(pt/초): 이벤트 시각 간격으로 구하고 지수 평활. 느리게 움직일수록 이득을 낮춘다 (정밀 탐색).
+        let dt = lastScrubEvent > 0 ? min(max(time - lastScrubEvent, 1.0 / 240), 0.1) : 1.0 / 60
+        lastScrubEvent = time
+        let inst = Double(abs(dx)) / dt
+        scrubSpeed = scrubSpeed == 0 ? inst : scrubSpeed * 0.6 + inst * 0.4
+        scrubTime += Double(dx) * ScrubSettings.secondsPerPoint * ScrubSettings.gain(speed: scrubSpeed) / (shift ? ScrubSettings.shiftDivisor : 1)
         scrubTime = min(max(scrubTime, 0), max(duration - 0.001, 0))
         current = -1
         let i = idx(at: scrubTime)
@@ -1056,7 +1063,7 @@ struct VideoDetail: View {
             }
             return true
         }
-        .onScrollX(enabled: over) { dx, shift in m.scrub(dx: dx, shift: shift) }
+        .onScrollX(enabled: over) { dx, shift, t in m.scrub(dx: dx, shift: shift, time: t) }
         .onDisappear { m.player.pause() }
     }
 }
@@ -1142,9 +1149,9 @@ extension View { func onSwipe(enabled: Bool = true, _ h: @escaping (Int) -> Void
 /// 영상용: 가로 스크롤을 손가락 이동량(오른쪽 +)과 shift 여부로 전달. 관성 포함. 가로 이벤트는 소비해 필름스트립이 따로 스크롤되지 않게 한다.
 struct ScrollModifier: ViewModifier {
     let enabled: Bool
-    let handler: (CGFloat, Bool) -> Void
+    let handler: (CGFloat, Bool, TimeInterval) -> Void
     @State private var monitor: Any?
-    @State private var box = HandlerBox<(CGFloat, Bool) -> Void>({ _, _ in })
+    @State private var box = HandlerBox<(CGFloat, Bool, TimeInterval) -> Void>({ _, _, _ in })
     @State private var on = HandlerBox<Bool>(true)
     func body(content: Content) -> some View {
         box.f = handler; on.f = enabled
@@ -1155,14 +1162,14 @@ struct ScrollModifier: ViewModifier {
                     guard abs(e.scrollingDeltaX) > abs(e.scrollingDeltaY) else { return e }
                     // 실제 손가락 이동량으로 정규화: 자연스러운 스크롤(inverted)이면 부호 그대로, 아니면 반전
                     let finger = e.isDirectionInvertedFromDevice ? e.scrollingDeltaX : -e.scrollingDeltaX
-                    box.f(finger, e.modifierFlags.contains(.shift))
+                    box.f(finger, e.modifierFlags.contains(.shift), e.timestamp)
                     return nil
                 }
             }
             .onDisappear { if let m = monitor { NSEvent.removeMonitor(m); monitor = nil } }
     }
 }
-extension View { func onScrollX(enabled: Bool = true, _ h: @escaping (CGFloat, Bool) -> Void) -> some View { modifier(ScrollModifier(enabled: enabled, handler: h)) } }
+extension View { func onScrollX(enabled: Bool = true, _ h: @escaping (CGFloat, Bool, TimeInterval) -> Void) -> some View { modifier(ScrollModifier(enabled: enabled, handler: h)) } }
 
 
 
@@ -1180,6 +1187,17 @@ enum ScrubSettings {
     static var secondsPerPoint: Double { value("scrub.secondsPerPoint", defaultSecondsPerPoint) }
     /// Shift 를 누르면 이 값으로 나눈다 (정밀 탐색)
     static var shiftDivisor: Double { value("scrub.shiftDivisor", defaultShiftDivisor) }
+    /// 느린 스와이프의 배율 (0.1 = 10배 느리게)
+    static var slowFactor: Double { value("scrub.slowFactor", 0.1) }
+    /// 이 속도(pt/초) 이하면 slowFactor, 이 속도 이상이면 1배. 사이는 로그 눈금으로 부드럽게 이어 붙인다 (포인터 가속처럼).
+    static var slowBelow: Double { value("scrub.slowBelow", 150) }
+    static var fastAbove: Double { value("scrub.fastAbove", 800) }
+    static func gain(speed v: Double) -> Double {
+        let lo = slowBelow, hi = max(fastAbove, slowBelow + 1)
+        let t = min(max((log(max(v, 1)) - log(lo)) / (log(hi) - log(lo)), 0), 1)
+        let s = t * t * (3 - 2 * t)                       // smoothstep: 경계에서 기울기 0 → 튀지 않음
+        return slowFactor + (1 - slowFactor) * s
+    }
     private static func value(_ key: String, _ fallback: Double) -> Double {
         let v = UserDefaults.standard.double(forKey: key)
         return v > 0 ? v : fallback
