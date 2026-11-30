@@ -1189,14 +1189,13 @@ enum ScrubSettings {
     static var shiftDivisor: Double { value("scrub.shiftDivisor", defaultShiftDivisor) }
     /// 느린 스와이프의 배율 (0.1 = 10배 느리게)
     static var slowFactor: Double { value("scrub.slowFactor", 0.1) }
-    /// 이 속도(pt/초) 이하면 slowFactor, 이 속도 이상이면 1배. 사이는 로그 눈금으로 부드럽게 이어 붙인다 (포인터 가속처럼).
-    static var slowBelow: Double { value("scrub.slowBelow", 150) }
-    static var fastAbove: Double { value("scrub.fastAbove", 800) }
+    /// 곡선의 기준 속도(pt/초)와 가파름. 평탄한 구간 없이 속도에 따라 이득이 끊김 없이 올라간다.
+    static var curveSpeed: Double { value("scrub.curveSpeed", 500) }
+    static var curveExponent: Double { value("scrub.curveExponent", 2) }
+    /// 이득 = slow + (1 - slow) · (1 − e^(−(v/v0)^p)). 모든 속도에서 매끄럽고 단조 증가, 느릴수록 slow(0.1), 빠를수록 1 에 수렴.
     static func gain(speed v: Double) -> Double {
-        let lo = slowBelow, hi = max(fastAbove, slowBelow + 1)
-        let t = min(max((log(max(v, 1)) - log(lo)) / (log(hi) - log(lo)), 0), 1)
-        let s = t * t * (3 - 2 * t)                       // smoothstep: 경계에서 기울기 0 → 튀지 않음
-        return slowFactor + (1 - slowFactor) * s
+        let x = pow(max(v, 0) / curveSpeed, curveExponent)
+        return slowFactor + (1 - slowFactor) * (1 - exp(-x))
     }
     private static func value(_ key: String, _ fallback: Double) -> Double {
         let v = UserDefaults.standard.double(forKey: key)
