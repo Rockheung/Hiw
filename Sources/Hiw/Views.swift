@@ -938,14 +938,13 @@ struct PlayerLayer: NSViewRepresentable {
     }
 
     /// 스와이프 스크럽(QuickTime 규약): 손가락을 오른쪽으로 밀면 앞으로, 왼쪽이면 뒤로. Shift = 1/6 속도.
-    static let secondsPerPoint = 0.004
     func scrub(dx: CGFloat, shift: Bool) {
         gestureActivity()
         activity += 1
         pausePlayback()
         if Date().timeIntervalSince(lastScrub) > 0.4 { scrubTime = currentSeconds() }
         lastScrub = Date()
-        scrubTime += Double(dx) * Self.secondsPerPoint / (shift ? 6 : 1)
+        scrubTime += Double(dx) * ScrubSettings.secondsPerPoint / (shift ? ScrubSettings.shiftDivisor : 1)
         scrubTime = min(max(scrubTime, 0), max(duration - 0.001, 0))
         current = -1
         let i = idx(at: scrubTime)
@@ -1171,3 +1170,18 @@ extension View { func onScrollX(enabled: Bool = true, _ h: @escaping (CGFloat, B
 
 
 extension Notification.Name { static let hiwGesture = Notification.Name("hiw.gesture") }
+
+/// 스와이프 스크럽 강도. 나중에 설정 화면에서 조절할 값 — 지금은 UserDefaults 키만 읽고 기본값을 쓴다.
+/// 기준: QuickTime Player 에서 스와이프 한 번(관성 포함 약 4500pt)이 약 3분(180초)을 움직인다 → 0.04 초/pt. 영상 길이와 무관.
+enum ScrubSettings {
+    static let defaultSecondsPerPoint = 0.04
+    static let defaultShiftDivisor = 6.0
+    /// 스크롤 1pt 당 이동하는 영상 시간(초)
+    static var secondsPerPoint: Double { value("scrub.secondsPerPoint", defaultSecondsPerPoint) }
+    /// Shift 를 누르면 이 값으로 나눈다 (정밀 탐색)
+    static var shiftDivisor: Double { value("scrub.shiftDivisor", defaultShiftDivisor) }
+    private static func value(_ key: String, _ fallback: Double) -> Double {
+        let v = UserDefaults.standard.double(forKey: key)
+        return v > 0 ? v : fallback
+    }
+}
