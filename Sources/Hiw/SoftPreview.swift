@@ -26,7 +26,7 @@ final class SoftPreviewHost: NSView {
 
     func start(_ url: URL) {
         let t = Thread { [weak self] in
-            guard let reader = try? FFVideoReader(url: url, maxWidth: 480) else { return }
+            guard let reader = try? FFVideoReader(url: url, maxWidth: 480, preferHardware: true) else { return }      // 실시간 미리보기: CPU 를 덜 쓰는 하드웨어
             while self?.isStopped == false {
                 var base: Double?; var began = Date(); var got = 0; var late = 0
                 reader.decoder.seek(to: reader.input.startTime)

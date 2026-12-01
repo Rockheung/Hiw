@@ -10,6 +10,7 @@ struct SettingsView: View {
     @AppStorage("play.loop") private var loop = true
     @AppStorage("open.restoreLast") private var restoreLast = true
     @AppStorage("probe.timeout") private var probeTimeout = 8.0
+    @AppStorage("decode.hardware") private var hardware = true
 
     var body: some View {
         TabView {
@@ -45,6 +46,7 @@ struct SettingsView: View {
                 Toggle("열면 자동 재생", isOn: $autoplay)
                 Toggle("반복 재생 (기본값)", isOn: $loop)
                 Toggle("시작할 때 마지막으로 연 위치 열기", isOn: $restoreLast)
+                Toggle("목록 미리보기에 하드웨어 디코딩 사용 (VP9·H.264·HEVC)", isOn: $hardware)
                 LabeledContent("분석 제한 시간") {
                     Slider(value: $probeTimeout, in: 2...30, step: 1) { EmptyView() }
                     Text("\(Int(probeTimeout)) 초").monospacedDigit().frame(width: 60, alignment: .trailing)

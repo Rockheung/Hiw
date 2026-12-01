@@ -89,8 +89,23 @@ final class FFDecoder {
     private var draining = false
     let input: FFInput
     let index: Int
+    private(set) var hardware = false       // VideoToolbox 디코딩을 요청했는가
 
-    init(_ input: FFInput, stream index: Int) throws {
+    /// 하드웨어 디코딩 대상 (이 맥 칩이 지원하는 것). AV1 은 M1/M2 에 하드웨어가 없어 dav1d 로.
+    static let hwCodecs: Set<UInt32> = [AV_CODEC_ID_H264.rawValue, AV_CODEC_ID_HEVC.rawValue, AV_CODEC_ID_VP9.rawValue, AV_CODEC_ID_PRORES.rawValue]
+    /// 설정·환경변수로 끌 수 있다 (비교 시험용 HIW_HW=0)
+    static var hardwareEnabled: Bool {
+        if let e = ProcessInfo.processInfo.environment["HIW_HW"] { return e != "0" }
+        return UserDefaults.standard.object(forKey: "decode.hardware") as? Bool ?? true
+    }
+    nonisolated(unsafe) private static let hwDevice: UnsafeMutablePointer<AVBufferRef>? = {
+        var dev: UnsafeMutablePointer<AVBufferRef>?
+        return av_hwdevice_ctx_create(&dev, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, nil, nil, 0) >= 0 ? dev : nil
+    }()
+
+    /// preferHardware: 실시간 재생처럼 '빠르기'보다 'CPU 를 덜 쓰는 것'이 중요한 곳에서만 켠다.
+    /// (측정: 4K 에서 하드웨어는 CPU 를 약 1/10 만 쓰지만, 한 번에 한 프레임씩 처리해 처리량이 소프트웨어의 1/4~1/8)
+    init(_ input: FFInput, stream index: Int, preferHardware: Bool = false) throws {
         self.input = input; self.index = index
         let par = input.stream(index).pointee.codecpar!
         // AV1 은 libdav1d 를 명시 (FFmpeg 내장 av1 디코더는 하드웨어 전용)
@@ -99,8 +114,15 @@ final class FFDecoder {
         guard let codec else { throw FFError("디코더가 없는 코덱입니다") }
         ctx = avcodec_alloc_context3(codec)
         avcodec_parameters_to_context(ctx, par)
-        ctx!.pointee.thread_count = 0
         ctx!.pointee.pkt_timebase = input.stream(index).pointee.time_base
+        // 하드웨어(VideoToolbox, 칩의 미디어 엔진)로 디코딩할 수 있는 코덱은 그쪽으로. 실패하면 FFmpeg 가 소프트웨어로 되돌아간다.
+        if preferHardware, par.pointee.codec_type == AVMEDIA_TYPE_VIDEO, Self.hardwareEnabled, Self.hwCodecs.contains(par.pointee.codec_id.rawValue),
+           let dev = Self.hwDevice {
+            hiw_use_hw(ctx, dev)
+            hardware = true
+        } else {
+            ctx!.pointee.thread_count = 0
+        }
         let rc = avcodec_open2(ctx, codec, nil)
         guard rc >= 0 else { throw FFError("디코더를 열지 못했습니다", rc) }
     }
@@ -140,6 +162,7 @@ final class FFScaler {
     let width: Int, height: Int        // 회전 전 출력 크기
     let rotation: Int                  // 시계 방향 0/90/180/270
     private var rotator: VTPixelRotationSession?
+    private var transfer: VTPixelTransferSession?     // 하드웨어 프레임 축소·형식 변환 (GPU)
 
     /// maxWidth: 표시(회전 반영) 폭의 상한
     init(sourceWidth w: Int, sourceHeight h: Int, rotation: Int, maxWidth: Int) {
@@ -162,6 +185,7 @@ final class FFScaler {
     var displayHeight: Int { rotation % 180 == 0 ? height : width }
 
     func convert(_ f: UnsafeMutablePointer<AVFrame>) -> CVPixelBuffer? {
+        if let raw = hiw_hw_buffer(f) { return convertHardware(Unmanaged<CVPixelBuffer>.fromOpaque(raw).takeUnretainedValue()) }
         let k = (f.pointee.width, f.pointee.height, f.pointee.format)
         if sws == nil || k != key {
             sws_freeContext(sws)
@@ -198,6 +222,20 @@ final class FFScaler {
         return turned
     }
 
+    /// VideoToolbox 가 디코딩한 이미지 → 축소·8비트 NV12·회전. CPU 복사 없이 GPU 에서 처리한다.
+    private func convertHardware(_ src: CVPixelBuffer) -> CVPixelBuffer? {
+        if transfer == nil {
+            VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &transfer)
+            if let transfer { VTSessionSetProperty(transfer, key: kVTPixelTransferPropertyKey_ScalingMode, value: kVTScalingMode_Normal) }
+        }
+        guard let transfer, let pb = Self.buffer(width, height) else { return nil }
+        guard VTPixelTransferSessionTransferImage(transfer, from: src, to: pb) == noErr else { return nil }
+        guard let rotator, rotation != 0, let turned = Self.buffer(displayWidth, displayHeight) else { return pb }
+        guard VTPixelRotationSessionRotateImage(rotator, pb, turned) == noErr else { return pb }
+        CVBufferPropagateAttachments(pb, turned)
+        return turned
+    }
+
     private static func buffer(_ w: Int, _ h: Int) -> CVPixelBuffer? {
         var pb: CVPixelBuffer?
         let attrs = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary
@@ -212,11 +250,11 @@ final class FFVideoReader {
     let decoder: FFDecoder
     let scaler: FFScaler
 
-    init(url: URL, maxWidth: Int) throws {
+    init(url: URL, maxWidth: Int, preferHardware: Bool = false) throws {
         input = try FFInput(url)
         guard let v = input.best(AVMEDIA_TYPE_VIDEO) else { throw FFError("영상 스트림이 없습니다") }
         input.only(v)
-        decoder = try FFDecoder(input, stream: v)
+        decoder = try FFDecoder(input, stream: v, preferHardware: preferHardware)
         let par = input.stream(v).pointee.codecpar!.pointee
         scaler = FFScaler(sourceWidth: Int(par.width), sourceHeight: Int(par.height),
                           rotation: Self.rotation(input.stream(v)), maxWidth: maxWidth)
