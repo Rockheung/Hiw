@@ -1,10 +1,37 @@
 import SwiftUI
 
+/// Finder 의 '다음으로 열기'·더블클릭으로 들어온 파일. 앱이 막 켜지는 중이면 화면이 준비될 때까지 보관한다.
+@MainActor final class OpenRequests: ObservableObject {
+    static let shared = OpenRequests()
+    @Published var pending: [URL] = []
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func application(_ app: NSApplication, open urls: [URL]) {
+        MainActor.assumeIsolated { OpenRequests.shared.pending = urls }
+        NSApp.activate(ignoringOtherApps: true)
+        // SwiftUI 가 파일 열기 때 창을 하나 더 만들면 닫는다 (창은 하나만 쓴다)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            // 원래 있던(먼저 만든) 창이 요청을 처리하므로 그것을 남기고, 나중에 생긴 창을 닫는다
+            let wins = NSApp.windows.filter { $0.isVisible && $0.contentView != nil && $0.frame.height > 200 }
+                .sorted { $0.windowNumber < $1.windowNumber }
+            for w in wins.dropFirst() { w.close() }
+            wins.first?.makeKeyAndOrderFront(nil)
+        }
+    }
+}
+
 @main struct HiwApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     init() { NSApplication.shared.setActivationPolicy(.regular); NSApplication.shared.activate(ignoringOtherApps: true) }
-    var body: some Scene { WindowGroup("Hiw") { ContentView() }
+    var body: some Scene { WindowGroup("Hiw") {
+            ContentView()
+        }
             .windowStyle(.hiddenTitleBar)
-            .defaultSize(width: 1020, height: 574) }
+            .commands { HiwCommands() }
+            .defaultSize(width: 1020, height: 574)
+        Settings { SettingsView() }
+    }
 }
 
 /// 시작할 때마다 창 크기를 고정 (574p, 16:9 = 1020×574). 이전에 저장된 크기는 무시한다.

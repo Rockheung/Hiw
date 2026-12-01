@@ -15,6 +15,8 @@ mkdir -p "$APP/Contents/MacOS"
 cp "$BIN" "$APP/Contents/MacOS/Hiw"
 # FFmpeg 라이브러리와 라이선스를 번들에 넣는다
 mkdir -p "$APP/Contents/Frameworks" "$APP/Contents/Resources/licenses"
+cp packaging/AppIcon.icns "$APP/Contents/Resources/"
+cp -R packaging/ko.lproj "$APP/Contents/Resources/"     # 시스템 메뉴(파일·편집·보기…)를 한국어로
 for lib in avformat avcodec avutil swscale swresample; do
   src=$(ls vendor/ffmpeg/lib/lib$lib.[0-9]*.dylib | grep -E "lib$lib\.[0-9]+\.dylib$")
   cp -L "$src" "$APP/Contents/Frameworks/"
