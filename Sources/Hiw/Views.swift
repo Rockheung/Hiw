@@ -8,7 +8,7 @@ struct MediaItem: Identifiable, Hashable {
     var id: URL { url }
 }
 
-func scan(_ urls: [URL]) -> [MediaItem] {
+func scan(_ urls: [URL], deep: Bool = true) -> [MediaItem] {
     var out: [MediaItem] = []
     func add(_ u: URL) {
         if videoExts.contains(u.pathExtension.lowercased()) { out.append(.init(url: u, isVideo: true)); return }
@@ -20,7 +20,7 @@ func scan(_ urls: [URL]) -> [MediaItem] {
         var isDir: ObjCBool = false
         FileManager.default.fileExists(atPath: u.path, isDirectory: &isDir)
         if isDir.boolValue {
-            let e = FileManager.default.enumerator(at: u, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+            let e = FileManager.default.enumerator(at: u, includingPropertiesForKeys: nil, options: deep ? [.skipsHiddenFiles] : [.skipsHiddenFiles, .skipsSubdirectoryDescendants])
             while let f = e?.nextObject() as? URL { add(f) }
         } else { add(u) }
     }
@@ -33,6 +33,7 @@ struct ContentView: View {
     @State private var showURI = false
     @State private var uri = ""
     @State private var error: String?
+    @ObservedObject private var requests = OpenRequests.shared
     @State private var hovered: URL?      // 호버 중인 영상 칸 — 나머지를 어둡게
 
     @AppStorage("playerOnRight") private var playerOnRight = false
@@ -96,9 +97,12 @@ struct ContentView: View {
         .onChange(of: opened) { _, _ in hovered = nil }
         .onAppear {
             let args = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-") }.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
-            guard !args.isEmpty else { return }
-            items = scan(args)
-            if args.count == 1, items.count == 1 { opened = items.first }
+            if !args.isEmpty { openFiles(args) }
+            if !requests.pending.isEmpty { openFiles(requests.pending); requests.pending = [] }
+        }
+        .onChange(of: requests.pending) { _, urls in
+            guard !urls.isEmpty else { return }
+            openFiles(urls); requests.pending = []
         }
         .onDrop(of: [.fileURL], isTargeted: nil) { providers in
             Task {
@@ -133,6 +137,19 @@ struct ContentView: View {
             Button("취소", role: .cancel) {}
         } message: { Text("Finder 가 해석하는 경로/URI") }
         .alert("실패", isPresented: .constant(error != nil)) { Button("확인") { error = nil } } message: { Text(error ?? "") }
+    }
+
+    /// 파일 하나: 그 폴더를 목록으로 보여 주고 그 파일을 연다 (이전/다음으로 이웃 파일 탐색). 여러 개·폴더: 그것들을 목록으로.
+    func openFiles(_ urls: [URL]) {
+        var dir: ObjCBool = false
+        if urls.count == 1, FileManager.default.fileExists(atPath: urls[0].path, isDirectory: &dir), !dir.boolValue {
+            let file = urls[0].standardizedFileURL
+            let all = scan([file.deletingLastPathComponent()], deep: false)      // 같은 폴더만 (하위 폴더는 훑지 않음)
+            items = all.contains { $0.url.standardizedFileURL == file } ? all : scan([file])
+            opened = items.first { $0.url.standardizedFileURL == file }
+        } else {
+            items = scan(urls); opened = nil
+        }
     }
 
     func openURI() {
