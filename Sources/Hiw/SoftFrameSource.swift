@@ -27,7 +27,7 @@ final class SoftFrameSource: @unchecked Sendable {
     private let lock = NSLock()
     private var gops: [Int: GOP] = [:]
     private var lru: [Int] = []
-    private var idle: [FFVideoReader] = []      // 열어 둔 파일/디코더 재사용
+    private var idle: [SoftwareVideoReader] = []      // 열어 둔 파일/디코더 재사용
     private var hwIdle: [HWVideoReader] = []
     private var hwBroken = false                // 하드웨어 경로가 이 파일에서 실패하면 이후로는 소프트웨어만 (강건함)
     private(set) var usedHardware = false
@@ -52,25 +52,19 @@ final class SoftFrameSource: @unchecked Sendable {
     // MARK: 준비 (패킷만 훑어 프레임 시각·키프레임 수집 — 디코딩 없음)
     static func make(url: URL) async throws -> SoftFrameSource {
         try await Task.detached { () -> SoftFrameSource in
-            let reader = try FFVideoReader(url: url, maxWidth: maxWidth)
-            let input = reader.input, v = reader.decoder.index, tb = input.timeBase(v)
+            let reader = try SoftwareVideoReader(url: url, maxWidth: maxWidth)
+            let source = reader.source
             // 인덱스가 없는 영상(스트리밍 청크를 이어붙인 파일 등)은 길이·키프레임을 알려면 파일 전체를 읽어야 한다.
             // 작은 파일은 금방 끝나니 짧은 시간(3초)만 주고, 넘으면 분석을 건너뛴다. 인덱스가 있어도 8초가 상한.
-            input.deadline.arm(input.hasNoIndex ? min(3, FFDeadline.seconds) : FFDeadline.seconds)
-            defer { input.deadline.disarm() }
-            var packet: UnsafeMutablePointer<AVPacket>? = av_packet_alloc()
-            defer { av_packet_free(&packet) }
+            source.limitReads(seconds: source.duration == nil ? min(3, FFDeadline.seconds) : FFDeadline.seconds)
+            defer { source.unlimitReads() }
             var kfs: [Double] = [], all: [Double] = []
-            while true {
-                let rc = av_read_frame(input.fmt, packet)
-                if rc < 0 { if input.deadline.expired { throw FFSkip() }; break }
-                if packet!.pointee.stream_index == Int32(v), packet!.pointee.pts != hiw_NOPTS {
-                    let t = Double(packet!.pointee.pts) * tb
-                    all.append(t)
-                    if packet!.pointee.flags & AV_PKT_FLAG_KEY != 0 { kfs.append(t) }
-                }
-                av_packet_unref(packet)
+            while let p = source.read() {
+                guard let t = p.pts else { continue }
+                all.append(t)
+                if p.key { kfs.append(t) }
             }
+            if source.timedOut { throw FFSkip() }
             all.sort(); kfs.sort()
             guard !kfs.isEmpty, !all.isEmpty else { throw Failure(errorDescription: "키프레임이 없습니다") }
             var pts: [Double] = []
@@ -79,9 +73,9 @@ final class SoftFrameSource: @unchecked Sendable {
             for i in 1..<max(pts.count, 1) where i < pts.count { gaps.append(pts[i] - pts[i - 1]) }
             let fd = gaps.isEmpty ? 1.0 / 30 : gaps.sorted()[gaps.count / 2]
             // 길이 정보가 없는 파일(녹화 직후 webm 등)은 마지막 프레임 시각으로 대신한다.
-            let duration = max(input.duration, pts[pts.count - 1] + fd)
+            let duration = max(source.duration ?? 0, pts[pts.count - 1] + fd)
             let s = SoftFrameSource(url: url, outW: reader.scaler.displayWidth, outH: reader.scaler.displayHeight, frameDur: fd,
-                                    duration: duration, keyframes: kfs, pts: pts, startTime: input.startTime)
+                                    duration: duration, keyframes: kfs, pts: pts, startTime: source.startTime)
             s.idle = [reader]
             return s
         }.value
@@ -254,7 +248,7 @@ final class SoftFrameSource: @unchecked Sendable {
         lock.lock(); let pooled = idle.popLast(); let cancelled = gop.cancelled; lock.unlock()
         defer { if let pooled { recycle(pooled) } }
         if cancelled { return }
-        let fresh = pooled == nil ? try? FFVideoReader(url: url, maxWidth: Self.maxWidth) : nil
+        let fresh = pooled == nil ? try? SoftwareVideoReader(url: url, maxWidth: Self.maxWidth) : nil
         guard let reader = pooled ?? fresh else { return }
         defer { if let fresh { recycle(fresh) } }
         var n = 0
@@ -273,7 +267,7 @@ final class SoftFrameSource: @unchecked Sendable {
         onFrames?()
     }
 
-    private func recycle(_ r: FFVideoReader) {
+    private func recycle(_ r: SoftwareVideoReader) {
         lock.lock(); defer { lock.unlock() }
         if idle.count < 3 { idle.append(r) }
     }
@@ -290,7 +284,7 @@ final class SoftFrameSource: @unchecked Sendable {
 
     private static func still(url: URL, at t: Double, width: Int) async -> CGImage? {
         await Task.detached { () -> CGImage? in
-            guard let r = try? FFVideoReader(url: url, maxWidth: width), let pb = r.frame(at: t) else { return nil }
+            guard let r = try? SoftwareVideoReader(url: url, maxWidth: width), let pb = r.frame(at: t) else { return nil }
             var cg: CGImage?
             VTCreateCGImageFromCVPixelBuffer(pb, options: nil, imageOut: &cg)
             return cg

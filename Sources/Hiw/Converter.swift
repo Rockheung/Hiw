@@ -46,8 +46,8 @@ enum Converter {
     }
 
     private static func writeProxy(_ src: URL, to dst: URL) throws {
-        let video = try FFVideoReader(url: src, maxWidth: 1920)
-        let origin = video.input.startTime
+        let video = try SoftwareVideoReader(url: src, maxWidth: 1920)
+        let origin = video.source.startTime
         let writer = try AVAssetWriter(outputURL: dst, fileType: .mp4)
         writer.shouldOptimizeForNetworkUse = true
         let vin = AVAssetWriterInput(mediaType: .video, outputSettings: [
@@ -68,19 +68,20 @@ enum Converter {
         writer.startSession(atSourceTime: .zero)
 
         let group = DispatchGroup()
-        group.enter()
-        var last = -1.0, vdone = false
-        video.decoder.seek(to: origin)
-        vin.requestMediaDataWhenReady(on: DispatchQueue(label: "hiw.proxy.v")) {
-            while !vdone, vin.isReadyForMoreMediaData {
-                guard let (pts, f) = video.decoder.next() else { vdone = true; break }
+        var last = -1.0
+        // 영상: 이 스레드에서 차례로 디코딩해 넣는다 (입력이 받을 준비가 될 때까지 잠깐씩 기다림)
+        let videoDone = DispatchSemaphore(value: 0)
+        Thread {
+            video.play { pts, f in
                 let t = max(pts - origin, 0)
-                guard t > last, let pb = video.scaler.convert(f) else { continue }
+                guard t > last, let pb = video.scaler.convert(f) else { return true }
+                while !vin.isReadyForMoreMediaData { if writer.status != .writing { return false }; usleep(2000) }
                 last = t
-                if !adaptor.append(pb, withPresentationTime: CMTime(seconds: t, preferredTimescale: 90000)) { vdone = true }
+                return adaptor.append(pb, withPresentationTime: CMTime(seconds: t, preferredTimescale: 90000))
             }
-            if vdone { vdone = false; vin.markAsFinished(); group.leave() }
-        }
+            vin.markAsFinished()
+            videoDone.signal()
+        }.start()
         if let (_, decoder, ain) = audio {
             group.enter()
             let pcm = FFPCM(); var adone = false
@@ -92,6 +93,7 @@ enum Converter {
                 if adone { adone = false; ain.markAsFinished(); group.leave() }
             }
         }
+        videoDone.wait()
         group.wait()
         let done = DispatchSemaphore(value: 0)
         writer.finishWriting { done.signal() }
