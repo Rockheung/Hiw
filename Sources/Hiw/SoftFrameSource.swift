@@ -21,11 +21,26 @@ final class SoftFrameSource: @unchecked Sendable {
         var frames: [Int: CVPixelBuffer] = [:]
         var cancelled = false
         var done = false          // 끝까지 디코딩 완료
+        var urgent = false        // 지금 보려는 프레임이 있는 구간
+        var engines: Set<Bool> = [] // 지금 이 구간을 디코딩 중인 엔진 (true = 하드웨어)
     }
     private let lock = NSLock()
     private var gops: [Int: GOP] = [:]
     private var lru: [Int] = []
     private var idle: [FFVideoReader] = []      // 열어 둔 파일/디코더 재사용
+    private var hwIdle: [HWVideoReader] = []
+    private var hwBroken = false                // 하드웨어 경로가 이 파일에서 실패하면 이후로는 소프트웨어만 (강건함)
+    private(set) var usedHardware = false
+    var allowHardware = true                    // false: 소프트웨어만 (비교 시험용)
+    private var hwBusy = 0, swBusy = 0
+    private var hwFPS = 0.0, swFPS = 0.0         // 이 파일에서 엔진별로 잰 디코딩 속도 (프레임/초, 평활)
+
+    private func record(_ fps: inout Double, _ gop: GOP, since t: Date, frames n: Int) {
+        lock.lock(); defer { lock.unlock() }
+        guard n >= 10 else { return }                                   // 중간에 취소된 구간도 10프레임 이상이면 측정
+        let v = Double(n) / max(Date().timeIntervalSince(t), 0.001)
+        fps = fps == 0 ? v : fps * 0.5 + v * 0.5
+    }
     private let maxFrames = 200
     static let maxWidth = 1600
 
@@ -125,14 +140,26 @@ final class SoftFrameSource: @unchecked Sendable {
         for (gk, g) in gops where !want.contains(gk) && !g.done && !g.cancelled {
             g.cancelled = true
         }
-        for g in want { touch(g) }
+        for g in want { touch(g, urgent: g == k) }
         evict(keep: Set(want))
     }
 
-    private func touch(_ k: Int) {
+    private func touch(_ k: Int, urgent: Bool = false) {
         lru.removeAll { $0 == k }; lru.append(k)
-        if let old = gops[k], !old.cancelled || old.done { return }
+        if let old = gops[k], !old.cancelled || old.done {
+            if urgent, !old.urgent {
+                old.urgent = true
+                // 미리 받던 구간이 '지금 볼 구간'이 됐는데 느린 엔진이 처리 중이면, 빠른 엔진도 붙여 경쟁시킨다 (먼저 채운 쪽이 이김)
+                let hwFaster = swFPS == 0 || hwFPS >= swFPS
+                let fastBusy = hwFaster ? (hwBusy > 0 || hwBroken || !allowHardware) : swBusy > 0
+                if !old.done, !old.engines.isEmpty, !old.engines.contains(hwFaster), !fastBusy {
+                    Task.detached(priority: .userInitiated) { [weak self] in self?.decode(k, old, force: hwFaster) }
+                }
+            }
+            return
+        }
         let g = GOP()
+        g.urgent = urgent
         if let old = gops[k] { g.frames = old.frames }      // 취소됐던 GOP: 받아둔 프레임은 이어서 사용
         gops[k] = g
         Task.detached(priority: .userInitiated) { [weak self] in self?.decode(k, g) }
@@ -148,7 +175,79 @@ final class SoftFrameSource: @unchecked Sendable {
     }
 
     // MARK: GOP 디코딩 (프로세스 없이 라이브러리로)
-    private func decode(_ k: Int, _ gop: GOP) {
+    private func decode(_ k: Int, _ gop: GOP, force: Bool? = nil) {
+        // 하드웨어 디코더가 이미 다른 구간을 처리 중이면 이 구간은 소프트웨어로 — 두 엔진을 동시에 써서
+        // 뒤로 빠르게 탐색할 때도 따라잡는다 (하드웨어 하나만으로는 4K VP9 에서 뒤처짐을 측정함).
+        // 지금 보려는 구간(urgent)은 이 파일에서 더 빠른 엔진으로, 미리 받는 이웃 구간은 다른 엔진으로.
+        // 엔진별 속도는 실제로 디코딩하며 잰다 (4K VP9 은 소프트웨어가, H.264 는 하드웨어가 빨랐음).
+        lock.lock()
+        let hwFaster = swFPS == 0 || hwFPS >= swFPS
+        let canHW = !hwBroken && allowHardware && hwBusy == 0
+        // 빠른 엔진을 우선 쓰고, 그 엔진이 가득 찼을 때만 느린 엔진을 보탠다 (하드웨어 1개, 소프트웨어 2개까지 동시).
+        // 매끄러운 탐색이 CPU 절약보다 우선 (강건함 우선 원칙).
+        let hwFree = canHW, swFree = swBusy < 2
+        let tryHW = force ?? (hwFaster ? (hwFree || !swFree) && canHW : (!swFree && hwFree))
+        if tryHW { hwBusy += 1 } else { swBusy += 1 }
+        gop.engines.insert(tryHW)
+        lock.unlock()
+        defer { lock.lock(); gop.engines.remove(tryHW); lock.unlock() }
+        let t0 = Date()
+        lock.lock(); let before = gop.frames.count; lock.unlock()
+        func made() -> Int { lock.lock(); defer { lock.unlock() }; return gop.frames.count - before }
+        if tryHW {
+            let ok = decodeHardware(k, gop)
+            lock.lock(); hwBusy -= 1; lock.unlock()
+            if ok { record(&hwFPS, gop, since: t0, frames: made()); return }
+            lock.lock(); swBusy += 1; lock.unlock()
+        }
+        let t1 = Date()
+        lock.lock(); let before2 = gop.frames.count; lock.unlock()
+        decodeSoftware(k, gop)
+        lock.lock(); swBusy -= 1; lock.unlock()
+        lock.lock(); let made2 = gop.frames.count - before2; lock.unlock()
+        record(&swFPS, gop, since: t1, frames: made2)
+    }
+
+    /// 하드웨어(VideoToolbox 비동기 + Metal 축소). 실패하면 false → 소프트웨어로 다시.
+    private func decodeHardware(_ k: Int, _ gop: GOP) -> Bool {
+        lock.lock(); let pooled = hwIdle.popLast(); lock.unlock()
+        guard let reader = pooled ?? (try? HWVideoReader(url: url, maxWidth: Self.maxWidth)) else {
+            lock.lock(); hwBroken = true; lock.unlock(); return false
+        }
+        let start = keyframes[k]
+        let lo = frameIndex(round: start)
+        let hi = k + 1 < keyframes.count ? frameIndex(round: keyframes[k + 1]) : pts.count      // [lo, hi)
+        let next = k + 1 < keyframes.count ? keyframes[k + 1] : .infinity
+        var beyond = 0
+        nonisolated(unsafe) var got = 0
+        let ok = reader.run(from: start, keepGoing: { t, _ in
+            lock.lock(); let c = gop.cancelled || gop.done; lock.unlock()
+            if c { return false }
+            // 다음 키프레임 뒤로 몇 패킷 더: 열린 GOP 에서 앞 구간에 보이는 프레임이 뒤늦게 디코딩되는 경우 대비
+            if t >= next - 0.0005 { beyond += 1; if beyond > 8 { return false } }
+            return true
+        }) { [weak self] t, pb in
+            guard let self else { return }
+            let idx = self.frameIndex(round: t)
+            guard idx >= lo, idx < hi else { return }
+            self.lock.lock()
+            if !gop.cancelled, gop.frames[idx] == nil { gop.frames[idx] = pb; got += 1 }
+            let n = got
+            self.lock.unlock()
+            if n % 6 == 0 { self.onFrames?() }
+        }
+        lock.lock()
+        let cancelled = gop.cancelled
+        if !ok || (got == 0 && !cancelled) { hwBroken = true }      // 넣기 실패·프레임 없음 → 이 파일은 소프트웨어로
+        else { usedHardware = true; if !cancelled { gop.done = true } }
+        if hwIdle.count < 3, !hwBroken { hwIdle.append(reader) }
+        let fine = !hwBroken
+        lock.unlock()
+        if fine { onFrames?() }
+        return fine
+    }
+
+    private func decodeSoftware(_ k: Int, _ gop: GOP) {
         let start = keyframes[k]
         let lo = frameIndex(round: start)
         let hi = k + 1 < keyframes.count ? frameIndex(round: keyframes[k + 1]) : pts.count      // [lo, hi)
@@ -162,7 +261,7 @@ final class SoftFrameSource: @unchecked Sendable {
         reader.decode(from: start) { t, f in
             let idx = frameIndex(round: t)
             if idx >= hi { return false }
-            lock.lock(); let c = gop.cancelled; let have = gop.frames[idx] != nil; lock.unlock()
+            lock.lock(); let c = gop.cancelled || gop.done; let have = gop.frames[idx] != nil; lock.unlock()
             if c { return false }
             if idx >= lo, !have, let pb = reader.scaler.convert(f) {
                 lock.lock(); gop.frames[idx] = pb; lock.unlock()
