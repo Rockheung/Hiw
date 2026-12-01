@@ -198,6 +198,14 @@ final class FFScaler {
         return turned
     }
 
+    /// 이미 축소된 이미지에 회전만 적용 (하드웨어 경로용)
+    func rotate(_ pb: CVPixelBuffer) -> CVPixelBuffer {
+        guard let rotator, rotation != 0, let turned = Self.buffer(displayWidth, displayHeight) else { return pb }
+        guard VTPixelRotationSessionRotateImage(rotator, pb, turned) == noErr else { return pb }
+        CVBufferPropagateAttachments(pb, turned)
+        return turned
+    }
+
     private static func buffer(_ w: Int, _ h: Int) -> CVPixelBuffer? {
         var pb: CVPixelBuffer?
         let attrs = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary
