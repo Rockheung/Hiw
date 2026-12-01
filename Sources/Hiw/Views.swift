@@ -35,6 +35,10 @@ struct ContentView: View {
     @State private var error: String?
     @ObservedObject private var requests = OpenRequests.shared
     @State private var hovered: URL?      // 호버 중인 영상 칸 — 나머지를 어둡게
+    @State private var selected: URL?     // 키보드로 고른 칸
+    @State private var gridWidth: CGFloat = 800
+    @AppStorage("open.restoreLast") private var restoreLast = true
+    @AppStorage("open.last") private var lastLocation = ""
 
     @AppStorage("playerOnRight") private var playerOnRight = false
     @State private var fill = false
@@ -57,8 +61,11 @@ struct ContentView: View {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 6)], spacing: 6) {
                     ForEach(items) { it in
                         GridCell(item: it, hoverEnabled: opened == nil, hovered: $hovered)
-                            .overlay { if opened == it { Rectangle().stroke(Color.accentColor, lineWidth: 3).allowsHitTesting(false) } }
-                            .onTapGesture { opened = it }
+                            .overlay {
+                                if opened == it { Rectangle().stroke(Color.accentColor, lineWidth: 3).allowsHitTesting(false) }
+                                else if selected == it.url { Rectangle().stroke(Color.accentColor.opacity(0.6), style: StrokeStyle(lineWidth: 2, dash: [5, 3])).allowsHitTesting(false) }
+                            }
+                            .onTapGesture { selected = it.url; opened = it }
                             .id(it.id)
                     }
                 }.padding(6).padding(.top, opened == nil || playerOnRight ? 24 : 0)      // 목록이 왼쪽 끝이면 창 버튼 자리를 비운다
@@ -66,6 +73,7 @@ struct ContentView: View {
             .background(Color.black.opacity(hovered != nil ? 0.3 : 0))      // 칸 사이·바탕도 함께 어둡게
             .animation(.easeOut(duration: GridCell.zoomDuration), value: hovered)
             .onChange(of: opened) { _, o in if let o { proxy.scrollTo(o.id) } }
+            .onChange(of: selected) { _, s in if let s { withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(s) } } }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
@@ -83,6 +91,7 @@ struct ContentView: View {
         GeometryReader { g in
             // 영상 영역은 창 높이만큼의 정사각형. 창이 좁으면 목록 한 칸 폭을 남기고 줄인다.
             let side = max(0, min(g.size.height, g.size.width - Self.minGrid))
+            let _ = updateGridWidth(g.size.width - (opened != nil ? side : 0))
             HStack(spacing: 0) {
                 // 처음엔 목록만. 항목을 클릭하면 영상 영역이 나타난다.
                 if opened != nil, !playerOnRight { player(side: side) }
@@ -99,6 +108,13 @@ struct ContentView: View {
             let args = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-") }.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
             if !args.isEmpty { openFiles(args) }
             if !requests.pending.isEmpty { openFiles(requests.pending); requests.pending = [] }
+            // 열 것이 없으면 마지막으로 연 위치 (설정에서 끌 수 있음)
+            if items.isEmpty, restoreLast, !lastLocation.isEmpty, FileManager.default.fileExists(atPath: lastLocation) {
+                let u = URL(fileURLWithPath: lastLocation)
+                var dir: ObjCBool = false
+                FileManager.default.fileExists(atPath: u.path, isDirectory: &dir)
+                items = scan([u]); opened = nil
+            }
         }
         .onChange(of: requests.pending) { _, urls in
             guard !urls.isEmpty else { return }
@@ -115,11 +131,15 @@ struct ContentView: View {
             }
             return true
         }
-        .background {      // 헤더 없이 단축키만
-            Group {
-                Button("열기") { open() }.keyboardShortcut("o")
-                Button("URI…") { showURI = true }.keyboardShortcut("l")
-            }.opacity(0).allowsHitTesting(false)
+        .onCommand { c in
+            switch c {
+            case .open: open()
+            case .openURI: showURI = true
+            case .closePlayer: opened = nil
+            case .toggleFill: fill.toggle()
+            case .swapSide: playerOnRight.toggle()
+            default: break
+            }
         }
         .onKey { code, mods in
             guard mods.intersection([.command, .control, .option, .shift]).isEmpty else { return false }
@@ -127,6 +147,9 @@ struct ContentView: View {
             case 53 where opened != nil: opened = nil      // Esc: 영상 영역 닫기 (목록 전체 화면)
             case 1: playerOnRight.toggle()      // S: 영상 영역 좌우 바꾸기
             case 6: fill.toggle()               // Z: 전체 보기 ↔ 가득 채우기
+            // 목록만 보일 때: 방향키로 선택, Return·space 로 열기
+            case 123, 124, 125, 126 where opened == nil && !items.isEmpty: moveSelection(code)
+            case 36, 49 where opened == nil: if let s = selected, let it = items.first(where: { $0.url == s }) { opened = it } else { return false }
             default: return false
             }
             return true
@@ -141,6 +164,7 @@ struct ContentView: View {
 
     /// 파일 하나: 그 폴더를 목록으로 보여 주고 그 파일을 연다 (이전/다음으로 이웃 파일 탐색). 여러 개·폴더: 그것들을 목록으로.
     func openFiles(_ urls: [URL]) {
+        remember(urls)
         var dir: ObjCBool = false
         if urls.count == 1, FileManager.default.fileExists(atPath: urls[0].path, isDirectory: &dir), !dir.boolValue {
             let file = urls[0].standardizedFileURL
@@ -152,10 +176,32 @@ struct ContentView: View {
         }
     }
 
+    /// 최근 항목에 남기고, 다음 시작 때 열 위치(폴더)를 기억한다
+    private func remember(_ urls: [URL]) {
+        for u in urls { RecentItems.shared.note(u) }
+        guard let u = urls.first else { return }
+        var dir: ObjCBool = false
+        FileManager.default.fileExists(atPath: u.path, isDirectory: &dir)
+        lastLocation = (urls.count == 1 && !dir.boolValue ? u.deletingLastPathComponent() : u).path
+    }
+
+    private func updateGridWidth(_ w: CGFloat) {
+        if abs(w - gridWidth) > 0.5 { DispatchQueue.main.async { gridWidth = w } }
+    }
+
+    /// 방향키로 선택 이동. 위·아래는 한 줄(열 수)만큼.
+    private func moveSelection(_ key: UInt16) {
+        let cols = max(1, Int((gridWidth - 12 + 6) / (160 + 6)))
+        let i = selected.flatMap { s in items.firstIndex { $0.url == s } } ?? -1
+        let step = key == 123 ? -1 : key == 124 ? 1 : key == 126 ? -cols : cols
+        let n = i < 0 ? 0 : min(max(i + step, 0), items.count - 1)
+        selected = items[n].url
+    }
+
     func openURI() {
         let input = uri
         Task {
-            do { items = scan([try await URIResolver.resolve(input)]); opened = nil }
+            do { let u = try await URIResolver.resolve(input); remember([u]); items = scan([u]); opened = nil }
             catch { self.error = error.localizedDescription }
         }
     }
@@ -163,7 +209,7 @@ struct ContentView: View {
     func open() {
         let p = NSOpenPanel()
         p.canChooseDirectories = true; p.canChooseFiles = true; p.allowsMultipleSelection = true
-        if p.runModal() == .OK { items = scan(p.urls); opened = nil }
+        if p.runModal() == .OK { remember(p.urls); items = scan(p.urls); opened = nil }
     }
 }
 
@@ -183,6 +229,7 @@ struct BadgeChip: View {
 ///   (영상은) 확대가 끝나는 시점에 소리 없이 반복 재생을 시작한다. 호버 중엔 나머지 칸을 어둡게 한다.
 struct GridCell: View {
     let item: MediaItem
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion      // '동작 줄이기' 설정이면 확대 애니메이션 없음
     var testImage: NSImage? = nil          // 테스트용: 썸네일 주입
     var testHover = false                  // 테스트용: 호버 상태 고정
     var hoverEnabled = true                // 재생 영역이 열려 있으면 호버 동작(확대·어둡게·재생) 없음
@@ -213,7 +260,7 @@ struct GridCell: View {
                     if !Task.isCancelled, !cursorInside() { inBase = false; inExp = false }
                 }
             }
-            .overlay { Color.black.opacity(dimmed ? 0.4 : 0).allowsHitTesting(false).animation(.easeOut(duration: Self.zoomDuration), value: dimmed) }
+            .overlay { Color.black.opacity(dimmed ? 0.4 : 0).allowsHitTesting(false).animation(reduceMotion ? nil : .easeOut(duration: Self.zoomDuration), value: dimmed) }
             .zIndex(hover ? 10 : 0)
             .onChange(of: hover) { _, h in
                 if h { hovered = item.url } else if hovered == item.url { hovered = nil }
@@ -235,6 +282,10 @@ struct GridCell: View {
                 playing = true                                 // 어떤 영상이든: AVFoundation 이 안 되면 FFmpeg
             }
             .help(item.url.lastPathComponent)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(item.url.lastPathComponent)
+            .accessibilityValue(badge.map { "\($0.type), \($0.spec)" } ?? (item.isVideo ? "영상" : "이미지"))
+            .accessibilityAddTraits(.isButton)
     }
 
     /// 커서가 칸 또는 확대된 영역 안에 있는가
@@ -295,7 +346,7 @@ struct GridCell: View {
             }
             .frame(width: s, height: s, alignment: .center)
             .mask { Rectangle().frame(width: hover ? s * 8 : s, height: hover ? s * 8 : s) }   // 평소엔 칸 밖을 숨김, 호버 시 해제
-            .animation(.easeOut(duration: Self.zoomDuration), value: hover)
+            .animation(reduceMotion ? nil : .easeOut(duration: Self.zoomDuration), value: hover)
             // 플레이어(NSView)는 mask/shadow/clip 같은 오프스크린 효과 밖에 둔다 — 그 안에 있으면 그려지지 않는다.
             .overlay {
                 if playing && hover {
@@ -513,6 +564,16 @@ struct PlayerPane: View {
             guard mods.isEmpty, code == 29 else { return false }        // 0: 확대 초기화
             zoom = ZoomState(); return true
         }
+        .onCommand { c in
+            switch c {
+            case .rotateCW: rotate(1)
+            case .rotateCCW: rotate(-1)
+            case .resetZoom: zoom = ZoomState()
+            case .nextKeyframe where !item.isVideo: go(1)          // 이미지: 다음/이전 파일
+            case .prevKeyframe where !item.isVideo: go(-1)
+            default: break
+            }
+        }
     }
 }
 
@@ -598,7 +659,7 @@ struct PlayerLayer: NSViewRepresentable {
     @Published var converting = false
     @Published var undecodable = false   // 이 Mac 이 디코딩하지 못하는 코덱 → 프록시 필요
     @Published var convertError: String?
-    @Published var loop = true         // 반복 재생 (끝에 닿으면 처음부터)
+    @Published var loop = UserDefaults.standard.object(forKey: "play.loop") as? Bool ?? true      // 반복 재생 (끝에 닿으면 처음부터)
     @Published var ownMode = false     // true: 직접 그린 프레임 표시, false: AVPlayerView (재생 중)
     @Published var activity = 0        // 탐색 조작 횟수 — 키프레임 줄을 잠깐 띄운다
     @Published var natural = CGSize(width: 16, height: 9)
@@ -625,7 +686,7 @@ struct PlayerLayer: NSViewRepresentable {
     private var foreign = false            // AVFoundation 이 컨테이너를 못 여는 파일 (webm/mkv…)
     private var audio: FFAudioPlayer?      // 소프트 경로의 소리·시계 (AVFoundation 경로는 player)
     private var isPlaying: Bool { soft != nil ? audio?.isPlaying == true : player.timeControlStatus != .paused }
-    private var autoplay = true            // 열면 자동 재생 — 사용자가 먼저 조작하면 취소
+    private var autoplay = UserDefaults.standard.object(forKey: "play.autoplay") as? Bool ?? true      // 열면 자동 재생 — 사용자가 먼저 조작하면 취소
     private var closed = false
 
     /// 준비가 되면 재생 시작. ffmpeg 경로는 앞부분(약 1초)이 디코딩될 때까지 기다린다.
@@ -1092,6 +1153,17 @@ struct VideoDetail: View {
             default: return false
             }
             return true
+        }
+        .onCommand { c in
+            switch c {
+            case .togglePlay: m.toggle()
+            case .nextKeyframe: m.jump(1)
+            case .prevKeyframe: m.jump(-1)
+            case .nextFrame: m.step(1)
+            case .prevFrame: m.step(-1)
+            case .toggleLoop: m.loop.toggle()
+            default: break
+            }
         }
         .onScrollX(enabled: over) { dx, shift, t in m.scrub(dx: dx, shift: shift, time: t) }
         .onDisappear { m.player.pause() }

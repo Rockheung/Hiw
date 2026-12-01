@@ -18,7 +18,11 @@ struct FFError: LocalizedError {
 /// 멈춘 것처럼 오래 걸린다 → 분석량과 벽시계 시간을 묶고, 넘으면 분석을 건너뛴다.
 final class FFDeadline {
     static let probeBytes = "8M", probeMicros = "8000000"
-    static var seconds: Double { Double(ProcessInfo.processInfo.environment["HIW_PROBE_TIMEOUT"] ?? "") ?? 8 }
+    static var seconds: Double {
+        if let e = Double(ProcessInfo.processInfo.environment["HIW_PROBE_TIMEOUT"] ?? "") { return e }
+        let v = UserDefaults.standard.double(forKey: "probe.timeout")
+        return v > 0 ? v : 8
+    }
     var limit = Date().addingTimeInterval(FFDeadline.seconds)      // 열기+스트림 분석 제한
     /// 지금부터 sec 초 (기본 8초) 안에 끝나야 한다
     func arm(_ sec: Double = FFDeadline.seconds) { limit = Date().addingTimeInterval(sec) }

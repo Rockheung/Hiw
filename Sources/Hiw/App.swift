@@ -28,7 +28,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ContentView()
         }
             .windowStyle(.hiddenTitleBar)
-            .defaultSize(width: 1020, height: 574) }
+            .commands { HiwCommands() }
+            .defaultSize(width: 1020, height: 574)
+        Settings { SettingsView() }
+    }
 }
 
 /// 시작할 때마다 창 크기를 고정 (574p, 16:9 = 1020×574). 이전에 저장된 크기는 무시한다.

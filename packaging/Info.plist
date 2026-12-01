@@ -9,6 +9,10 @@
 <key>CFBundleVersion</key><string>__BUILD__</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>CFBundleDevelopmentRegion</key><string>ko</string>
+<key>CFBundleLocalizations</key><array><string>ko</string></array>
+<key>CFBundleIconFile</key><string>AppIcon</string>
+<key>NSHumanReadableCopyright</key><string>Hiw — FFmpeg(LGPL)·dav1d(BSD) 포함. 라이선스: Contents/Resources/licenses</string>
 <!-- Finder 의 '다음으로 열기' 에 뜨도록: 보기(Viewer) 역할, 기본 앱은 바꾸지 않는 순위(Alternate) -->
 <key>CFBundleDocumentTypes</key>
 <array>
