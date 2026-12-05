@@ -1,16 +1,19 @@
-# Zig + VideoToolbox 비동기 디코딩 시험 (2026-12-02)
+# Zig + async VideoToolbox decoding spike (2026-12-02)
 
-앱에는 들어가지 않는 시험 코드. 측정 결과는 [README 설계 문서](../../README.md#측정-기록)에 정리.
+Test code that is not part of the app. The measurements are summarized in the
+[design section of the main README](../../README.md#measurements).
 
-- `spike.zig`: FFmpeg 로 패킷만 읽고 VideoToolbox 에 비동기로 넣어 처리량·CPU 측정. 모드 `d`(디코더가 축소) `n`(원본) `t`/`p`(VTPixelTransfer 축소) `g`(Metal 축소)
-- `gpuscale.m`: Metal(MPS Lanczos) NV12 축소. Metal 은 Objective-C API 라 Zig 에서 직접 못 부른다
-- `hello.zig`: 링크 확인용
+- `spike.zig`: reads packets with FFmpeg and submits them to VideoToolbox asynchronously, measuring throughput and CPU.
+  Modes: `d` (decoder downscales), `n` (original size), `t`/`p` (VTPixelTransfer downscale), `g` (Metal downscale)
+- `gpuscale.m`: NV12 downscale with Metal (MPS Lanczos). Metal is an Objective-C API, so Zig can't call it directly
+- `hello.zig`: link check
 
-## 빌드 (Zig 0.17.1)
+## Build (Zig 0.17.1)
 
-Zig 0.17 은 `@cImport` 가 없다. 헤더를 미리 변환한다. **한꺼번에 변환하면 10분 넘게 멈추므로** 나눠서:
+Zig 0.17 has no `@cImport`, so headers are translated ahead of time. **Translating everything at once stalls for
+more than 10 minutes**, so translate in pieces:
 
-    S=/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk   # 27 SDK 는 C 링크가 실패
+    S=/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk   # C linking fails with the 27 SDK
     F=../../vendor/ffmpeg
     printf '#include <VideoToolbox/VideoToolbox.h>\n' > vt.h && SDKROOT=$S zig translate-c vt.h -lc > vt.zig
     printf '#include <libavformat/avformat.h>\n#include <libavcodec/avcodec.h>\n#include <sys/resource.h>\n#include <time.h>\n' > ff.h \
@@ -18,4 +21,4 @@ Zig 0.17 은 `@cImport` 가 없다. 헤더를 미리 변환한다. **한꺼번�
     SDKROOT=$S zig build-exe spike.zig -cflags -fobjc-arc -- gpuscale.m -O ReleaseFast -lc -lobjc -L$F/lib \
       -lavformat -lavcodec -lavutil -framework VideoToolbox -framework CoreMedia -framework CoreFoundation \
       -framework CoreVideo -framework Metal -framework MetalPerformanceShaders -framework Foundation -rpath $F/lib
-    ./spike <파일> 1600 g
+    ./spike <file> 1600 g

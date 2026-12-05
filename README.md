@@ -1,128 +1,203 @@
 # Hiw
 
-Mac 네이티브 미디어 탐색기 (Apple Silicon, macOS 14+). Finder 가 해석하는 모든 위치(로컬, smb/afp/nfs/ftp 등)의
-영상·이미지를 빠르게 훑어보고, 영상은 키프레임과 프레임 단위로 정밀하게 탐색한다.
+A native media browser for macOS on Apple Silicon (macOS 14+). It skims video and images in any location
+Finder can resolve (local disks, SMB, AFP, NFS, FTP, WebDAV) and seeks through video by keyframe or by single frame,
+including formats macOS cannot play itself, such as AV1/VP9 in WebM and MKV.
 
-## 빌드
+The app's interface is currently in Korean.
 
-    scripts/build-ffmpeg.sh        # 처음 한 번: LGPL FFmpeg + dav1d → vendor/
-    swift build -c release         # 개발 빌드
-    scripts/build-app.sh           # build/Hiw.app (라이브러리 포함)
-    scripts/release.sh vX.Y.Z      # zip + 태그 + GitHub 릴리즈 (main 에서)
+## Features
 
-버전은 따로 정하지 않는 한 마이너를 유지하고 패치만 올린다 (v0.5.0 → v0.5.1).
+- **Browse**: a square-tile grid of a folder's videos and images. Hovering a tile enlarges it to the video's
+  aspect ratio and plays it silently on loop. Each tile has a badge for format, codec, resolution class and bitrate.
+- **Open anything Finder can**: Hiw registers for Finder's *Open With* for videos, images and folders. *Open Location*
+  (⌘L) takes a path or a `smb://`, `afp://`, `nfs://`, `ftp://` or `webdav://` URI and mounts the share through NetFS
+  without opening a Finder window. Opening a single file lists its folder, so the neighboring files are one step away.
+- **Frame-accurate seeking**: a keyframe filmstrip, previous/next keyframe and previous/next frame. A seek bar
+  shows hover previews and keyframe ticks.
+- **Trackpad scrubbing**: a two-finger swipe scrubs the video. The base gain is 0.05 s per point (observed in
+  QuickTime Player), and it falls along a continuous curve as the swipe slows, down to one frame per point at the slowest.
+  Hold Shift for 1/6 speed. Playback pauses during a gesture and resumes 0.25 s after it ends.
+- **Pinch to zoom**: pinching first grows the window up to the screen size, then zooms the video around the cursor
+  (up to 16384 px), with a haptic "magnet" at the screen-filling point. Drag to pan; press `0` to reset.
+- **Rotate, fill, loop**: rotate in 90° steps, switch between fill and fit, and toggle looping.
+- **Lossless remux and preview proxies**: a lossless remux copies the video stream bit for bit into a MOV container
+  and generates missing timestamps. A lossy HEVC preview proxy covers codecs this Mac cannot decode at all.
+- **Mac app conventions**: Recent Items, reopening the last location at launch, a Settings window (⌘,), arrow-key and
+  Return navigation in the grid, VoiceOver labels, and respect for *Reduce Motion*.
+
+### Keyboard
+
+| Key | Action |
+|---|---|
+| Space | Play / pause |
+| ← / → | Previous / next keyframe |
+| Shift-F / F | Previous / next frame |
+| L | Toggle loop |
+| R / Shift-R | Rotate clockwise / counter-clockwise |
+| Z | Fill / fit |
+| 0 | Reset zoom |
+| S | Swap the player to the other side |
+| Esc | Close the player |
+| ⌘O / ⌘L | Open… / Open location (URI)… |
+
+## Install
+
+Download the zip from [Releases](https://github.com/Rockheung/Hiw/releases), unzip it, and move `Hiw.app` to
+`/Applications`. The app is ad-hoc signed, so Gatekeeper blocks the first launch:
+
+    xattr -dr com.apple.quarantine /Applications/Hiw.app
+
+FFmpeg ships inside the app, so nothing else needs to be installed.
+
+## Build
+
+    scripts/build-ffmpeg.sh        # once: LGPL FFmpeg + dav1d → vendor/
+    swift build -c release         # development build
+    scripts/build-app.sh           # build/Hiw.app, with the libraries bundled
+    scripts/release.sh vX.Y.Z      # zip + tag + GitHub release (from main)
+
+Unless decided otherwise, the minor version stays the same and only the patch version goes up (v0.5.0 → v0.5.1).
 
 ---
 
-# 설계
+# Design
 
-## 원칙
+## Principles
 
-1. **강건함이 최우선.** 실제 파일은 자주 비정상이다 (yt-dlp 로 받은 AV1/VP9, 스트리밍 청크를 이어붙인 인덱스 없는
-   파일, 확장자와 내용이 다른 파일, 잘린 파일). 판단이 갈리면 성능·단순함보다 강건함을 택한다.
-   - 깨진 입력에서 멈춤·크래시·무한 대기 없음. 분석량과 시간에 상한을 둔다.
-   - 빠른 경로가 실패하면 자동으로 강건한 경로로 되돌아간다 (하드웨어 → 소프트웨어, 직접 구현 → FFmpeg).
-   - 가능한 부분은 보여 주고, 못 하는 부분은 이유를 화면에 알린다.
-   - 우리 구현이 못 읽는 파일은 FFmpeg 가 어떻게 다루는지 소스(`vendor/src/ffmpeg-*`)에서 보고, 더 싸게 같은 내성을
-     얻을 수 있으면 우리 쪽에 넣는다. 그 사례는 시험 파일 모음에 고정한다.
-2. **측정으로 정한다.** 엔진·방식 선택은 추측이 아니라 실제 파일로 잰 값(처리량, CPU, 탐색 지연, 프레임 정확도)으로.
-3. **Apple 전용 기술은 Swift, 플랫폼 무관한 바이트 처리는 (장차) Zig.**
+1. **Robustness first.** Real-world files are often malformed: AV1/VP9 downloaded with yt-dlp, files without an
+   index made by concatenating streaming chunks, files whose extension doesn't match their content, truncated files.
+   When a decision is close, robustness wins over performance and simplicity.
+   - No hangs, crashes or unbounded waits on broken input. Analysis is capped in both amount and time.
+   - When a fast path fails, Hiw falls back to a robust one automatically (hardware → software, our own code → FFmpeg).
+   - Show whatever can be shown, and tell the user on screen why the rest can't be.
+   - When our code can't read a file, look at how FFmpeg handles it (`vendor/src/ffmpeg-*`). If we can get the same
+     tolerance more cheaply, add it on our side, and pin that case in the test-file collection.
+2. **Decide by measurement.** Engines and techniques are chosen from numbers measured on real files (throughput,
+   CPU, seek latency, frame accuracy), not from guesses.
+3. **Swift for Apple-only technology, and eventually Zig for platform-independent byte processing.**
 
-## 계층
+## Layers
 
 ```
-SwiftUI / AppKit  ─ 목록, 재생 영역, 탐색 바, 메뉴, 설정, 제스처
+SwiftUI / AppKit  ─ grid, player area, seek bar, menus, settings, gestures
       │
-VideoModel        ─ 재생·탐색 상태. 두 경로 중 하나를 고른다
-      ├─ AVFoundation 경로 ─ macOS 가 직접 여는 파일 (mp4/mov 의 H.264·HEVC·ProRes)
-      │                      AVPlayer + AVPlayerItemVideoOutput, 키프레임은 AVAssetReader (디코딩 없이)
-      └─ 소프트 경로       ─ macOS 가 못 여는 파일 (webm, mkv, AV1 …) → SoftFrameSource
-                                │
-                   ┌────────────┴─────────────┐
-            패킷 공급자 (VideoPacketSource)  디코딩 엔진 (파일마다 속도를 재서 선택)
-            지금: FFmpeg libavformat     ├─ 하드웨어: VideoToolbox 비동기 (H.264·HEVC·VP9)
-            (장차 Zig 파서로 교체)       │            + Metal(MPS Lanczos) 축소
-                                        └─ 소프트웨어: FFmpeg libavcodec (AV1 = dav1d)
-                                                       + swscale 축소
+VideoModel        ─ playback and seek state; picks one of two paths
+      ├─ AVFoundation path ─ files macOS opens itself (H.264, HEVC, ProRes in MP4/MOV)
+      │                      AVPlayer + AVPlayerItemVideoOutput; keyframes via AVAssetReader (no decoding)
+      └─ soft path         ─ files macOS can't open (WebM, MKV, AV1 …) → SoftFrameSource
+                                 │
+                    ┌────────────┴──────────────┐
+         packet source (VideoPacketSource)   decode engine (picked per file by measured speed)
+         today: FFmpeg libavformat           ├─ hardware: async VideoToolbox (H.264, HEVC, VP9)
+         (to be replaced by a Zig parser)    │            + Metal (MPS Lanczos) downscale
+                                             └─ software: FFmpeg libavcodec (AV1 = dav1d)
+                                                          + swscale downscale
 ```
 
-### 주요 파일
+### Main files
 
-| 파일 | 역할 |
+| File | Role |
 |---|---|
-| `Views.swift` | 목록·재생 영역·VideoModel·스와이프 이득 곡선(`ScrubSettings`) |
-| `Packets.swift` | **패킷 공급자 경계**: `VideoStreamInfo`, `VideoPacket`, `VideoPacketSource`, FFmpeg 공급자, 공급자 패킷만 받는 소프트웨어 디코더·읽기 |
-| `SoftFrameSource.swift` | 소프트 경로의 프레임 격자(pts 배열), GOP 캐시, 엔진 선택·경쟁, 썸네일 |
-| `HWDecode.swift` | `VTVideoDecoder`(비동기 VideoToolbox), `GPUScaler`(Metal), `HWVideoReader` |
-| `FFReader.swift` | FFmpeg 열기(분석 시간 제한), 오디오·변환용 디코더, swscale 축소·회전 |
-| `FFAudioPlayer.swift` | 소프트 경로의 소리와 재생 시계 (AVSampleBufferRenderSynchronizer) |
-| `SoftPreview.swift` | 목록 호버 미리보기 (하드웨어 우선, 실패하면 소프트웨어) |
-| `SeekBar.swift` | 탐색 바, 손잡이(탐색 강도에 따라 크기), 재생 시계 |
-| `Converter.swift` / `FFRemux.swift` | 무손실 리먹스, 미리보기 프록시(HEVC) |
-| `Cache.swift` / `MediaInfo.swift` | 썸네일 캐시, 형식·코덱·해상도 배지 |
+| `Views.swift` | Grid, player area, `VideoModel`, swipe gain curve (`ScrubSettings`) |
+| `Packets.swift` | **Packet-source boundary**: `VideoStreamInfo`, `VideoPacket`, `VideoPacketSource`, the FFmpeg source, and a software decoder and reader that take only source packets |
+| `SoftFrameSource.swift` | Soft path: frame grid (array of PTS), GOP cache, engine selection and racing, thumbnails |
+| `HWDecode.swift` | `VTVideoDecoder` (async VideoToolbox), `GPUScaler` (Metal), `HWVideoReader` |
+| `FFReader.swift` | Opening files with FFmpeg (time-bounded analysis), decoders for audio and conversion, swscale downscale and rotation |
+| `FFAudioPlayer.swift` | Audio and the playback clock on the soft path (`AVSampleBufferRenderSynchronizer`) |
+| `SoftPreview.swift` | Hover previews in the grid (hardware first, software on failure) |
+| `SeekBar.swift` | Seek bar, handle (sized by seek precision), playback clock |
+| `Converter.swift` / `FFRemux.swift` | Lossless remux, preview proxy (HEVC) |
+| `Cache.swift` / `MediaInfo.swift` | Two-level thumbnail cache (memory + `~/Library/Caches/Hiw`), format, codec and resolution badges |
+| `URIResolver.swift` | Path or URI → local file URL; mounts remote shares with NetFS |
 
-## 디코딩
+## Decoding
 
-### 왜 VideoToolbox 를 직접 부르나
-FFmpeg 의 videotoolbox 연동은 프레임 하나를 넣고 끝날 때까지 기다린다 (`libavcodec/videotoolbox.c` 728~734행:
-`decodeFlags = 0` 다음 `VTDecompressionSessionWaitForAsynchronousFrames`). 하드웨어 가속 구조 자체가 "패킷 하나 →
-프레임 하나" 동기식이라, 미디어 엔진 성능의 약 1/5 만 쓴다. 그래서 FFmpeg 는 파일 읽기만 맡기고, 압축 패킷을
-`kVTDecodeFrame_EnableAsynchronousDecompression` 으로 VideoToolbox 에 바로 넣는다.
+### Why call VideoToolbox directly
+FFmpeg's VideoToolbox integration submits one frame and waits for it to finish (`libavcodec/videotoolbox.c`,
+lines 728–734: `decodeFlags = 0`, then `VTDecompressionSessionWaitForAsynchronousFrames`). Because FFmpeg's hardware
+acceleration is built around synchronous "one packet in, one frame out", it uses only about a fifth of the media
+engine. So FFmpeg only reads the file, and Hiw feeds the compressed packets straight to VideoToolbox with
+`kVTDecodeFrame_EnableAsynchronousDecompression`.
 
-- 형식 설명: H.264 `avcC`, HEVC `hvcC` 는 extradata 그대로. VP9 은 webm 에 없으므로 스트림 정보로 `vpcC` 를 만든다
-  (`VTRegisterSupplementalVideoDecoderIfAvailable` 필요). Annex-B(시작 코드) H.264 는 아직 소프트웨어로.
-- 출력 형식을 반드시 명시한다 (8비트 `420v`, 10비트 `x420`). 안 하면 Apple Silicon 은 GPU 가 바로 못 읽는 압축 형식을 낸다.
-- 출력 순서는 보장되지 않는다. 표시 시각(pts)으로 프레임 번호를 매기므로 캐시에는 상관없고, 미리보기는 시각순으로 모아 재생한다.
+- Format descriptions: H.264 `avcC` and HEVC `hvcC` come from extradata as is. WebM carries no VP9 configuration,
+  so Hiw builds a `vpcC` from the stream info (this needs `VTRegisterSupplementalVideoDecoderIfAvailable`).
+  Annex-B (start-code) H.264 still goes to software.
+- The output pixel format must be set explicitly (8-bit `420v`, 10-bit `x420`). Otherwise Apple Silicon emits a
+  compressed format the GPU can't read directly.
+- Output order isn't guaranteed. Frames are numbered by presentation time (PTS), so the cache doesn't care, and
+  previews collect frames and play them in time order.
 
-### 왜 축소를 Metal 로 하나
-VideoToolbox 디코더 안에서 줄이거나 `VTPixelTransferSession` 으로 줄이면 **CPU 로** 처리된다 (4K→1600 에서 CPU 600%).
-Metal(MPS Lanczos) 로 Y·CbCr 평면을 각각 줄이면 CPU 는 명령만 만든다. 결과는 ffmpeg lanczos 와 평균 0.05 차이(0~255).
+### Why downscale with Metal
+Downscaling inside the VideoToolbox decoder or with `VTPixelTransferSession` runs **on the CPU** (600% CPU for
+4K → 1600 px). Scaling the Y and CbCr planes separately with Metal (MPS Lanczos) leaves the CPU only building
+command buffers. The result differs from FFmpeg's Lanczos by 0.05 on average (on a 0–255 scale).
 
-### 엔진 선택 (강건함 우선)
-- 파일마다 하드웨어·소프트웨어 디코딩 속도(프레임/초)를 실제로 잰다.
-- 지금 보려는 구간(urgent)은 빠른 엔진으로, 미리 받는 이웃 구간은 빠른 엔진이 가득 찼을 때 다른 엔진으로
-  (동시: 하드웨어 1, 소프트웨어 2).
-- 미리 받던 구간이 지금 볼 구간이 됐는데 느린 엔진이 처리 중이면 빠른 엔진을 추가로 붙여 경쟁시킨다.
-- 하드웨어 세션 생성 실패, 넣기 실패, 프레임 0 개 → 그 파일은 이후 소프트웨어만.
-- 4K VP9 은 이 맥(M1 Max)에서 하드웨어(약 250fps)가 소프트웨어(약 380fps)보다 느려, 매끄러운 뒤로 탐색을 위해 자동으로 소프트웨어.
+### Engine selection (robustness first)
+- For each file, Hiw measures the actual hardware and software decode speed (frames per second).
+- The segment the user is looking at now (urgent) goes to the faster engine. Neighboring segments being prefetched
+  go to the other engine when the faster one is full (concurrency: 1 hardware, 2 software).
+- When a prefetching segment becomes urgent while a slower engine is working on it, the faster engine is added to
+  race it.
+- If a hardware session fails to start, a submit fails, or zero frames come out, that file uses software only from
+  then on.
+- On the M1 Max used for testing, hardware decodes 4K VP9 more slowly (about 250 fps) than software (about 380 fps),
+  so 4K VP9 automatically uses software for smooth backward seeking.
 
-### 탐색
-- 프레임 격자는 모든 패킷의 pts 배열 (가변 프레임률도 정확). 키프레임 사이를 GOP 로 디코딩해 캐시.
-- 다음 키프레임 뒤로 8 패킷 더 넣는다 (열린 GOP 에서 앞 구간에 보이는 프레임이 뒤늦게 디코딩되는 경우).
-- 방향 필터: 스와이프 방향과 반대로 가는 프레임, 목표에서 먼 대체 프레임은 그리지 않는다 (GOP 경계 튐 방지).
-- 스와이프 이득: 기준 0.05초/pt (QuickTime 관찰), 느릴수록 연속 곡선으로 줄어 가장 느릴 때 1pt = 1프레임(프레임레이트별).
+### Seeking
+- The frame grid is the array of every packet's PTS, so it stays exact at variable frame rates. Each span between
+  keyframes is decoded as a GOP and cached.
+- Hiw feeds 8 more packets past the next keyframe, for open GOPs where frames displayed in the earlier span are
+  decoded late.
+- Direction filter: frames that move against the swipe direction, and stand-in frames far from the target, are not
+  drawn. This prevents jumps at GOP boundaries.
+- Swipe gain: a base of 0.05 s/pt (observed in QuickTime), lowered along a continuous curve as the swipe slows,
+  down to 1 pt = 1 frame at the slowest (depends on frame rate).
 
-### 강건함 장치
-- 열기: probesize/analyzeduration 8M, 벽시계 제한 8초(설정), 인덱스 없는 파일의 키프레임 훑기는 3초. 넘으면 분석 생략 안내.
-- 시험: 잘린 mkv, 중간에 쓰레기 데이터를 넣은 mkv·webm 에서 멈춤·크래시 없이 표본 프레임 전부 표시.
+### Robustness measures
+- Opening a file: probesize/analyzeduration of 8M, a wall-clock limit of 8 s (configurable), and 3 s for scanning
+  keyframes in a file without an index. When a limit is hit, Hiw skips that analysis and says so.
+- Tests: a truncated MKV, and MKV and WebM files with garbage injected mid-stream, display every sampled frame
+  without hangs or crashes.
 
-## 측정 기록
+## Measurements
 
-M1 Max, 4K 테스트 영상, 디코딩 + 1600px 축소.
+M1 Max, 4K test clips, decode plus downscale to 1600 px.
 
-| 방식 | 4K H.264 | 4K HEVC 10비트 | 4K VP9 |
+| Method | 4K H.264 | 4K HEVC 10-bit | 4K VP9 |
 |---|---|---|---|
-| 소프트웨어 (FFmpeg + swscale) | 362 fps / CPU 475% | 255 fps / 742% | 381 fps / 627% |
-| FFmpeg videotoolbox (동기식) | 75 fps / 12% | 110 fps / 17% | 61 fps / 9% |
-| **VideoToolbox 비동기 + Metal** | **677 fps / 약 50%** | **720 fps / 약 50%** | 251 fps / 28% |
-| 참고: AVFoundation 기본 경로 (디코딩만) | 683 fps / 22% | | |
+| Software (FFmpeg + swscale) | 362 fps / 475% CPU | 255 fps / 742% | 381 fps / 627% |
+| FFmpeg videotoolbox (synchronous) | 75 fps / 12% | 110 fps / 17% | 61 fps / 9% |
+| **Async VideoToolbox + Metal** | **677 fps / ~50%** | **720 fps / ~50%** | 251 fps / 28% |
+| Reference: AVFoundation default path (decode only) | 683 fps / 22% | | |
 
-- 스와이프 탐색(4K H.264): CPU 258% → 23%, 역행·튐·멈춤 0.
-- 호버 미리보기: CPU 39~48% → 7~11%.
-- Zig 시험(`experiments/zig-vt-spike`)도 같은 결과: 언어가 아니라 방식(비동기 + GPU 축소)에서 나온 이득.
+- Swipe seeking (4K H.264): CPU 258% → 23%, with no backward steps, jumps or stalls.
+- Hover previews: CPU 39–48% → 7–11%.
+- A Zig spike (`experiments/zig-vt-spike`) gave the same result: the gain comes from the technique (async decode +
+  GPU downscale), not the language.
 
-## 로드맵
+## Roadmap
 
-1. ~~Swift 로 비동기 VideoToolbox + Metal 축소, 실패 시 소프트웨어~~ (v0.5.1)
-2. ~~파일 읽기를 **패킷 공급자** 경계로 분리~~: 영상 경로(하드웨어·소프트웨어 디코더, 키프레임 훑기, 썸네일, 미리보기, 프록시)는
-   `VideoPacketSource` 의 패킷만 본다. 오디오·무손실 리먹스는 아직 FFmpeg 컨테이너를 직접 쓴다
-3. **Zig 컨테이너 파서**: mkv/webm → mp4/mov 순. 같은 파일에서 FFmpeg 와 패킷 단위(위치·시각·키프레임·바이트) 비교 검증,
-   열기·키프레임 목록·탐색 지연을 FFmpeg 와 나란히 측정. 컨테이너 색인(mkv Cues, mp4 stss)을 직접 읽어 전체 훑기를 없앤다.
-4. 시험 파일 모음과 차이 비교를 통과하면 FFmpeg 를 대체 경로로 내리고, 최종적으로 제거 (LGPL 의무도 사라짐).
-   AV1 은 dav1d(BSD), Opus/Vorbis 는 libopus/libvorbis 를 C 로 직접 쓴다. AAC 등은 AudioToolbox.
+1. ~~Async VideoToolbox + Metal downscale in Swift, with software fallback~~ (v0.5.1)
+2. ~~Separate file reading behind a **packet source** boundary~~: the video path (hardware and software decoders,
+   keyframe scan, thumbnails, previews, proxies) sees only packets from `VideoPacketSource`. Audio and lossless
+   remux still use the FFmpeg container directly.
+3. **A container parser in Zig**: MKV/WebM first, then MP4/MOV. Verify it against FFmpeg packet by packet on the
+   same files (position, timestamps, keyframe flag, bytes), and measure open time, keyframe listing and seek latency
+   side by side with FFmpeg. Read container indexes directly (MKV Cues, MP4 `stss`) to remove full-file scans.
+4. Once the parser passes the test-file collection and the diff checks, demote FFmpeg to the fallback path and
+   eventually remove it, which also removes the LGPL obligations. AV1 would use dav1d (BSD), and Opus/Vorbis would
+   use libopus/libvorbis directly from C. AAC and similar codecs would use AudioToolbox.
 
-### Zig 를 파서에만 쓰는 이유
-VideoToolbox·Metal·CoreVideo 는 Apple 전용이고 Metal 은 Objective-C API 라, 디코딩·표시 층을 Zig 로 옮겨도 이식성은
-없고 언어만 늘어난다. 반면 컨테이너 파싱은 플랫폼과 무관한 바이트 처리라 메모리를 직접 다루는 Zig 가 맞고, 다른 도구에서도
-재사용할 수 있다. Zig 0.17 은 `@cImport` 가 없어 `zig translate-c` 로 헤더를 미리 변환하며, 큰 헤더를 한꺼번에 변환하면
-멈추므로 나눠서 변환한다. 이 맥에서는 27 SDK 로 C 링크가 실패해 26 SDK 를 지정한다.
+### Why Zig only for the parser
+VideoToolbox, Metal and CoreVideo are Apple-only, and Metal is an Objective-C API. Moving the decode and display
+layers to Zig would add a language without adding portability. Container parsing, on the other hand, is
+platform-independent byte processing: Zig, with direct memory control, fits it, and the parser can be reused in other
+tools. Zig 0.17 has no `@cImport`, so headers are converted ahead of time with `zig translate-c`. Converting large
+headers in one go hangs, so they are converted in pieces. On this Mac, C linking fails with the macOS 27 SDK, so the
+26 SDK is specified.
+
+## License
+
+Hiw bundles FFmpeg 7.1.1 (LGPL 2.1 or later, built without `--enable-gpl` or `--enable-nonfree`) as shared
+libraries, and dav1d 1.5.1 (BSD 2-Clause). See [`packaging/THIRD-PARTY.txt`](packaging/THIRD-PARTY.txt).
