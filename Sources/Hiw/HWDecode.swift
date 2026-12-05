@@ -98,45 +98,43 @@ final class VTVideoDecoder: @unchecked Sendable {
     private(set) var successes = 0
 
     /// 이 맥의 하드웨어가 디코딩하는 코덱만. AV1 은 M1/M2 에 하드웨어가 없다.
-    static func supports(_ id: AVCodecID) -> Bool {
-        switch id {
-        case AV_CODEC_ID_H264: return VTIsHardwareDecodeSupported(kCMVideoCodecType_H264)
-        case AV_CODEC_ID_HEVC: return VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
-        case AV_CODEC_ID_VP9: registerVP9(); return VTIsHardwareDecodeSupported(kCMVideoCodecType_VP9)
+    static func supports(_ c: VideoCodec) -> Bool {
+        switch c {
+        case .h264: return VTIsHardwareDecodeSupported(kCMVideoCodecType_H264)
+        case .hevc: return VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
+        case .vp9: registerVP9(); return VTIsHardwareDecodeSupported(kCMVideoCodecType_VP9)
         default: return false
         }
     }
     private static let vp9Once: Void = { VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9) }()
     private static func registerVP9() { _ = vp9Once }
 
-    init(_ par: UnsafeMutablePointer<AVCodecParameters>) throws {
-        let p = par.pointee
-        guard Self.supports(p.codec_id) else { throw Unsupported(why: "하드웨어 미지원 코덱") }
+    init(_ info: VideoStreamInfo) throws {
+        guard Self.supports(info.codec) else { throw Unsupported(why: "하드웨어 미지원 코덱") }
         let codec: CMVideoCodecType, atomName: String, atom: Data
-        let extra = p.extradata.map { Data(bytes: $0, count: Int(p.extradata_size)) } ?? Data()
-        switch p.codec_id {
-        case AV_CODEC_ID_H264:
+        let extra = info.extradata
+        switch info.codec {
+        case .h264:
             // avcC(길이 접두) 형식만. Annex-B(시작 코드) 설정은 아직 지원하지 않아 소프트웨어로.
             guard extra.count > 6, extra[0] == 1 else { throw Unsupported(why: "H.264 avcC 없음") }
             codec = kCMVideoCodecType_H264; atomName = "avcC"; atom = extra
-        case AV_CODEC_ID_HEVC:
+        case .hevc:
             guard extra.count > 22, extra[0] == 1 else { throw Unsupported(why: "HEVC hvcC 없음") }
             codec = kCMVideoCodecType_HEVC; atomName = "hvcC"; atom = extra
-        case AV_CODEC_ID_VP9:
-            codec = kCMVideoCodecType_VP9; atomName = "vpcC"; atom = Self.vpcC(p)
+        case .vp9:
+            codec = kCMVideoCodecType_VP9; atomName = "vpcC"; atom = Self.vpcC(info)
         default: throw Unsupported(why: "코덱")
         }
         var ext: [CFString: Any] = [kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: [atomName: atom]]
         // 색 정보가 있으면 함께 (없으면 시스템 기본)
-        if p.color_range == AVCOL_RANGE_JPEG { ext[kCMFormatDescriptionExtension_FullRangeVideo] = true }
+        if info.fullRange { ext[kCMFormatDescriptionExtension_FullRangeVideo] = true }
         var fd: CMVideoFormatDescription?
-        let rc = CMVideoFormatDescriptionCreate(allocator: nil, codecType: codec, width: p.width, height: p.height,
+        let rc = CMVideoFormatDescriptionCreate(allocator: nil, codecType: codec, width: Int32(info.width), height: Int32(info.height),
                                                 extensions: ext as CFDictionary, formatDescriptionOut: &fd)
         guard rc == noErr, let fd else { throw Unsupported(why: "형식 설명 생성 실패 \(rc)") }
         format = fd
         // 출력 형식을 명시한다 (안 하면 Apple Silicon 은 GPU 로 바로 못 읽는 압축 형식을 내보낼 수 있다)
-        let depth = av_pix_fmt_desc_get(AVPixelFormat(rawValue: p.format))?.pointee.comp.0.depth ?? 8
-        let pixfmt = depth > 8 ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        let pixfmt = info.bitDepth > 8 ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         let dest: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: pixfmt,
                                    kCVPixelBufferIOSurfacePropertiesKey as String: [:] as CFDictionary,
                                    kCVPixelBufferMetalCompatibilityKey as String: true]
@@ -149,17 +147,16 @@ final class VTVideoDecoder: @unchecked Sendable {
     deinit { if let session { VTDecompressionSessionInvalidate(session) } }
 
     /// VP9 설정 상자(vpcC, version 1). webm 에는 없으므로 스트림 정보로 만든다.
-    private static func vpcC(_ p: AVCodecParameters) -> Data {
-        let depth = av_pix_fmt_desc_get(AVPixelFormat(rawValue: p.format))?.pointee.comp.0.depth ?? 8
+    private static func vpcC(_ i: VideoStreamInfo) -> Data {
         let chroma: UInt8 = 1                       // 4:2:0 (휘도와 같은 위치)
-        let full: UInt8 = p.color_range == AVCOL_RANGE_JPEG ? 1 : 0
+        let full: UInt8 = i.fullRange ? 1 : 0
         var d = Data([1, 0, 0, 0])                  // version 1, flags 0
-        d.append(UInt8(max(p.profile, 0)))
-        d.append(UInt8(max(p.level, 0) & 0xff))
-        d.append(UInt8(depth) << 4 | chroma << 1 | full)
-        d.append(UInt8(p.color_primaries.rawValue & 0xff))
-        d.append(UInt8(p.color_trc.rawValue & 0xff))
-        d.append(UInt8(p.color_space.rawValue & 0xff))
+        d.append(UInt8(max(i.profile, 0)))
+        d.append(UInt8(max(i.level, 0) & 0xff))
+        d.append(UInt8(i.bitDepth) << 4 | chroma << 1 | full)
+        d.append(UInt8(i.primaries & 0xff))
+        d.append(UInt8(i.transfer & 0xff))
+        d.append(UInt8(i.matrix & 0xff))
         d.append(contentsOf: [0, 0])                // codecInitializationDataSize
         return d
     }
@@ -198,15 +195,12 @@ final class VTVideoDecoder: @unchecked Sendable {
     }
 }
 
-// MARK: - 하드웨어 영상 읽기 (FFmpeg 은 파일 읽기만)
+// MARK: - 하드웨어 영상 읽기 (패킷 공급자 → VideoToolbox → Metal)
 
-/// 파일 하나에 대한 하드웨어 디코딩 경로: FFmpeg 으로 패킷만 읽고, VideoToolbox 로 디코딩, Metal 로 축소·회전.
 final class HWVideoReader: @unchecked Sendable {
-    let input: FFInput
-    let stream: Int
+    let source: VideoPacketSource
     let decoder: VTVideoDecoder
     let geometry: FFScaler                      // 출력 크기·회전 계산 (FFmpeg 축소기는 쓰지 않음)
-    private var packet: UnsafeMutablePointer<AVPacket>? = av_packet_alloc()
 
     /// 설정에서 끌 수 있다. 시험 비교용 환경변수 HIW_HW=0.
     static var enabled: Bool {
@@ -216,40 +210,32 @@ final class HWVideoReader: @unchecked Sendable {
 
     init(url: URL, maxWidth: Int) throws {
         guard Self.enabled, GPUScaler.shared.available else { throw VTVideoDecoder.Unsupported(why: "꺼짐") }
-        input = try FFInput(url)
-        guard let v = input.best(AVMEDIA_TYPE_VIDEO) else { throw FFError("영상 스트림이 없습니다") }
-        input.only(v); stream = v
-        let par = input.stream(v).pointee.codecpar!
-        decoder = try VTVideoDecoder(par)
-        geometry = FFScaler(sourceWidth: Int(par.pointee.width), sourceHeight: Int(par.pointee.height),
-                            rotation: FFVideoReader.rotation(input.stream(v)), maxWidth: maxWidth)
+        source = try openVideoSource(url)
+        decoder = try VTVideoDecoder(source.info)
+        geometry = FFScaler(sourceWidth: source.info.width, sourceHeight: source.info.height,
+                            rotation: source.info.rotation, maxWidth: maxWidth)
     }
-    deinit { av_packet_free(&packet) }
 
     /// start(키프레임 시각)부터 패킷을 넣는다. keepGoing(패킷 시각, 키프레임 여부) 가 false 면 멈춘다.
     /// 디코딩된 프레임은 축소·회전 뒤 onFrame(표시 시각, 이미지) 으로 (순서는 보장하지 않음). 모든 작업이 끝나야 반환.
     /// 반환: 넣기가 실패 없이 끝났는가.
     @discardableResult
     func run(from start: Double, keepGoing: (Double, Bool) -> Bool, onFrame: @escaping @Sendable (Double, CVPixelBuffer) -> Void) -> Bool {
-        input.seek(stream: stream, to: start)
-        let tb = input.timeBase(stream)
+        source.seek(to: start)
         let group = DispatchGroup()
         let geo = geometry
         var ok = true
-        while av_read_frame(input.fmt, packet) >= 0 {
-            defer { av_packet_unref(packet) }
-            let p = packet!.pointee
-            guard p.stream_index == Int32(stream) else { continue }
-            let ts = p.pts != hiw_NOPTS ? p.pts : p.dts
-            let t = ts == hiw_NOPTS ? -1 : Double(ts) * tb
-            if !keepGoing(t, p.flags & AV_PKT_FLAG_KEY != 0) { break }
-            guard let data = p.data else { continue }
+        while let p = source.read() {
+            let t = p.pts ?? p.dts ?? -1
+            if !keepGoing(t, p.key) { break }
             group.enter()
-            let sent = decoder.decode(data, size: Int(p.size), pts: t) { pts, image in
-                guard let image else { group.leave(); return }
-                GPUScaler.shared.scale(image, width: geo.width, height: geo.height) { small in
-                    if let small { onFrame(pts, geo.rotate(small)) }
-                    group.leave()
+            let sent = p.data.withUnsafeBytes { raw in
+                decoder.decode(raw.bindMemory(to: UInt8.self).baseAddress!, size: p.data.count, pts: t) { pts, image in
+                    guard let image else { group.leave(); return }
+                    GPUScaler.shared.scale(image, width: geo.width, height: geo.height) { small in
+                        if let small { onFrame(pts, geo.rotate(small)) }
+                        group.leave()
+                    }
                 }
             }
             if !sent { group.leave(); ok = false; break }

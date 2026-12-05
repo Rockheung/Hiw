@@ -62,7 +62,7 @@ final class SoftPreviewHost: NSView {
                 }
             }
             player.start()
-            let ok = r.run(from: r.input.startTime, keepGoing: { [weak self] _, _ in
+            let ok = r.run(from: r.source.startTime, keepGoing: { [weak self] _, _ in
                 q.lock.lock()
                 while q.frames.count > 24, self?.isStopped == false { q.lock.wait(until: Date().addingTimeInterval(0.05)) }   // 앞서가지 않게
                 q.lock.unlock()
@@ -78,21 +78,21 @@ final class SoftPreviewHost: NSView {
     }
 
     private func playSoftware(_ url: URL) {
-        guard let reader = try? FFVideoReader(url: url, maxWidth: 480) else { return }
+        guard let reader = try? SoftwareVideoReader(url: url, maxWidth: 480) else { return }
         while !isStopped {
             var base: Double?; var began = Date(); var got = 0; var late = 0
-            reader.decoder.seek(to: reader.input.startTime)
-            while let (pts, f) = reader.decoder.next() {
-                if isStopped { return }
+            reader.play { pts, f in
+                if isStopped { return false }
                 if base == nil { base = pts; began = Date() }
                 let wait = (pts - base!) - Date().timeIntervalSince(began)
-                if wait < -0.1, late < 5 { late += 1; continue }       // 늦으면 축소를 건너뛰고 따라잡는다
+                if wait < -0.1, late < 5 { late += 1; return true }       // 늦으면 축소를 건너뛰고 따라잡는다
                 late = 0
                 if let pb = reader.scaler.convert(f) {
                     if wait > 0 { Thread.sleep(forTimeInterval: min(wait, 1)) }
                     got += 1
                     DispatchQueue.main.async { [weak self] in self?.display.show(pb); self?.frames += 1 }
                 }
+                return true
             }
             if got == 0 { return }              // 디코딩 실패 → 반복하지 않는다
         }

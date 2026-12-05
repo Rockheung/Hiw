@@ -39,8 +39,8 @@ VideoModel        ─ 재생·탐색 상태. 두 경로 중 하나를 고른다
       └─ 소프트 경로       ─ macOS 가 못 여는 파일 (webm, mkv, AV1 …) → SoftFrameSource
                                 │
                    ┌────────────┴─────────────┐
-            패킷 공급 (파일 읽기)         디코딩 엔진 (파일마다 속도를 재서 선택)
-            FFmpeg libavformat          ├─ 하드웨어: VideoToolbox 비동기 (H.264·HEVC·VP9)
+            패킷 공급자 (VideoPacketSource)  디코딩 엔진 (파일마다 속도를 재서 선택)
+            지금: FFmpeg libavformat     ├─ 하드웨어: VideoToolbox 비동기 (H.264·HEVC·VP9)
             (장차 Zig 파서로 교체)       │            + Metal(MPS Lanczos) 축소
                                         └─ 소프트웨어: FFmpeg libavcodec (AV1 = dav1d)
                                                        + swscale 축소
@@ -51,9 +51,10 @@ VideoModel        ─ 재생·탐색 상태. 두 경로 중 하나를 고른다
 | 파일 | 역할 |
 |---|---|
 | `Views.swift` | 목록·재생 영역·VideoModel·스와이프 이득 곡선(`ScrubSettings`) |
+| `Packets.swift` | **패킷 공급자 경계**: `VideoStreamInfo`, `VideoPacket`, `VideoPacketSource`, FFmpeg 공급자, 공급자 패킷만 받는 소프트웨어 디코더·읽기 |
 | `SoftFrameSource.swift` | 소프트 경로의 프레임 격자(pts 배열), GOP 캐시, 엔진 선택·경쟁, 썸네일 |
 | `HWDecode.swift` | `VTVideoDecoder`(비동기 VideoToolbox), `GPUScaler`(Metal), `HWVideoReader` |
-| `FFReader.swift` | FFmpeg 열기(분석 시간 제한), 소프트웨어 디코더, swscale 축소·회전 |
+| `FFReader.swift` | FFmpeg 열기(분석 시간 제한), 오디오·변환용 디코더, swscale 축소·회전 |
 | `FFAudioPlayer.swift` | 소프트 경로의 소리와 재생 시계 (AVSampleBufferRenderSynchronizer) |
 | `SoftPreview.swift` | 목록 호버 미리보기 (하드웨어 우선, 실패하면 소프트웨어) |
 | `SeekBar.swift` | 탐색 바, 손잡이(탐색 강도에 따라 크기), 재생 시계 |
@@ -113,7 +114,8 @@ M1 Max, 4K 테스트 영상, 디코딩 + 1600px 축소.
 ## 로드맵
 
 1. ~~Swift 로 비동기 VideoToolbox + Metal 축소, 실패 시 소프트웨어~~ (v0.5.1)
-2. 파일 읽기를 **패킷 공급자** 경계로 분리 (지금은 FFmpeg 가 공급자)
+2. ~~파일 읽기를 **패킷 공급자** 경계로 분리~~: 영상 경로(하드웨어·소프트웨어 디코더, 키프레임 훑기, 썸네일, 미리보기, 프록시)는
+   `VideoPacketSource` 의 패킷만 본다. 오디오·무손실 리먹스는 아직 FFmpeg 컨테이너를 직접 쓴다
 3. **Zig 컨테이너 파서**: mkv/webm → mp4/mov 순. 같은 파일에서 FFmpeg 와 패킷 단위(위치·시각·키프레임·바이트) 비교 검증,
    열기·키프레임 목록·탐색 지연을 FFmpeg 와 나란히 측정. 컨테이너 색인(mkv Cues, mp4 stss)을 직접 읽어 전체 훑기를 없앤다.
 4. 시험 파일 모음과 차이 비교를 통과하면 FFmpeg 를 대체 경로로 내리고, 최종적으로 제거 (LGPL 의무도 사라짐).

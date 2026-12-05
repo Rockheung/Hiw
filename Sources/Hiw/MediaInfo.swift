@@ -31,13 +31,11 @@ enum MediaInfo {
             let d = size.applying(t); w = abs(d.width); h = abs(d.height)
             bps = Double((try? await tr.load(.estimatedDataRate)) ?? 0)
             if let fd = (try? await tr.load(.formatDescriptions))?.first { codec = codecName(fourcc: CMFormatDescriptionGetMediaSubType(fd)) }
-        } else if let input = try? FFInput(url), let v = input.best(AVMEDIA_TYPE_VIDEO) {
+        } else if let src = try? openVideoSource(url) {
             // AVFoundation 이 못 여는 컨테이너
-            let st = input.stream(v), par = st.pointee.codecpar!.pointee
-            codec = String(cString: avcodec_get_name(par.codec_id))
-            w = Double(par.width); h = Double(par.height)
-            if FFVideoReader.rotation(st) % 180 != 0 { swap(&w, &h) }
-            bps = Double(par.bit_rate > 0 ? par.bit_rate : input.fmt!.pointee.bit_rate)
+            codec = src.info.codecName
+            w = Double(src.info.displayWidth); h = Double(src.info.displayHeight)
+            bps = Double(src.info.bitRate)
         }
         if bps <= 0, let dur = try? await asset.load(.duration).seconds, dur.isFinite, dur > 0,
            let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? Int {
