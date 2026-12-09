@@ -620,6 +620,19 @@ struct PlayerLayer: NSViewRepresentable {
     func updateNSView(_ v: AVPlayerView, context: Context) { v.videoGravity = fill ? .resizeAspectFill : .resizeAspect }
 }
 
+/// op 가 sec 초 안에 끝나면 그 결과, 아니면 nil (op 는 뒤에서 계속 돈다 — 취소를 따르지 않는 API 대비)
+private final class Once: @unchecked Sendable {
+    private let lock = NSLock(); private var done = false
+    func first() -> Bool { lock.lock(); defer { lock.unlock() }; if done { return false }; done = true; return true }
+}
+func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async -> T) async -> T? {
+    let once = Once()
+    return await withCheckedContinuation { (c: CheckedContinuation<T?, Never>) in
+        Task.detached { let v = await op(); if once.first() { c.resume(returning: v) } }
+        Task.detached { try? await Task.sleep(nanoseconds: UInt64(sec * 1e9)); if once.first() { c.resume(returning: nil) } }
+    }
+}
+
 @MainActor final class VideoModel: ObservableObject {
     let url: URL
     let asset: AVURLAsset
@@ -654,9 +667,12 @@ struct PlayerLayer: NSViewRepresentable {
     @Published var current = -1
     @Published var shown = -1          // 필름스트립 강조/스크롤 대상 (현재 시각 이하의 가장 가까운 키프레임)
     @Published var loading = true
+    @Published var scanning = false    // 키프레임 색인을 뒤에서 모으는 중 (재생은 막지 않는다)
+    private var scanTask: Task<Void, Never>?
     @Published var problem: String?
     @Published var aspect: CGFloat = 16.0 / 9.0
     @Published var converting = false
+    @Published var slowOpen = false      // macOS 가 여는 데 너무 오래 걸려 FFmpeg 로 표시 중 (코덱은 문제없음)
     @Published var undecodable = false   // 이 Mac 이 디코딩하지 못하는 코덱 → 프록시 필요
     @Published var convertError: String?
     @Published var loop = UserDefaults.standard.object(forKey: "play.loop") as? Bool ?? true      // 반복 재생 (끝에 닿으면 처음부터)
@@ -704,11 +720,13 @@ struct PlayerLayer: NSViewRepresentable {
     }
 
     /// 화면을 떠날 때: 대기 중인 자동 재생을 취소하고 소리를 멈춘다.
-    func close() { closed = true; gestureTimer?.invalidate(); gestureTimer = nil; gestureResume = false; pausePlayback(); stopPlayTimer() }
+    func close() { closed = true; scanTask?.cancel(); soft?.stopIndexing(); gestureTimer?.invalidate(); gestureTimer = nil; gestureResume = false; pausePlayback(); stopPlayTimer() }
     private func pausePlayback() { player.pause(); audio?.pause(); clock.playing = false }
     private var poller: Timer?
     private var pollDeadline = Date.distantPast
 
+    private let t0 = Date()
+    func trace(_ m: String) { if ProcessInfo.processInfo.environment["HIW_TRACE"] != nil { FileHandle.standardError.write(String(format: "TRACE %.3f %@\n", Date().timeIntervalSince(t0), m).data(using: .utf8)!) } }
     init(url: URL) {
         self.url = url
         asset = AVURLAsset(url: url)
@@ -731,7 +749,16 @@ struct PlayerLayer: NSViewRepresentable {
         Task {
             var useSoft = false
             var skipped = false          // 인덱스가 없어 분석을 건너뜀
-            if let tr = try? await asset.loadTracks(withMediaType: .video).first {
+            // AVFoundation 은 조각난 mp4 를 열 때 조각 색인을 끝까지 훑는다 (네트워크 저장소에서는 수십 초~수 분).
+            // 1.5초 안에 못 열면 기다리지 않고 FFmpeg 경로로 (FFmpeg 도 느리면 색인 없이 빠르게 연다).
+            let asset = self.asset
+            let tracks = await withTimeout(SoftFrameSource.quickOpen) { try? await asset.loadTracks(withMediaType: .video) }
+            trace("tracks \(tracks == nil ? "timeout" : "ok")")
+            if tracks == nil {
+                asset.cancelLoading(); player.replaceCurrentItem(with: nil)
+                useSoft = true; slowOpen = true
+                SlowOpen.warm(url) {}      // FFmpeg 도 일반으로 열면 느릴 것 → 곧바로 색인 없이 연다
+            } else if let tr = tracks??.first {
                 if let size = try? await tr.load(.naturalSize), let t = try? await tr.load(.preferredTransform) {
                     natural = size; xf = t
                     let d = size.applying(t)
@@ -753,46 +780,70 @@ struct PlayerLayer: NSViewRepresentable {
                 // AVFoundation 이 컨테이너 자체를 못 연다 (webm, mkv 등) → 전부 ffmpeg 로
                 useSoft = true; foreign = true; undecodable = true
             }
-            if let d = try? await asset.load(.duration).seconds, d.isFinite { duration = d }
+            if !slowOpen, let d = try? await asset.load(.duration).seconds, d.isFinite { duration = d }
             clock.duration = duration
             if useSoft {
                 // AVFoundation 으론 불가 → ffmpeg 소프트웨어 디코딩 (소리·시계는 AVPlayer 가 담당)
+                // 소리는 영상과 동시에, 메인 스레드 밖에서 연다 (느린 저장소에서는 몇 초 걸린다)
+                let url = self.url
+                let audioOpen = Task.detached { FFAudioPlayer(url: url) }
                 do {
                     let sfs = try await SoftFrameSource.make(url: url)
-                    frameDur = sfs.frameDur; duration = sfs.duration; clock.duration = sfs.duration
-                    keyframes = sfs.keyframes.map { CMTime(seconds: $0, preferredTimescale: 90000) }
+                    frameDur = sfs.frameDur
                     natural = CGSize(width: sfs.outW, height: sfs.outH); xf = .identity
                     aspect = max(0.3, min(CGFloat(sfs.outW) / CGFloat(sfs.outH), 4))
                     sfs.onFrames = { [weak self] in DispatchQueue.main.async { self?.softTick() } }
+                    // 나머지 색인은 뒤에서: 늘어날 때마다 키프레임 줄·탐색 바 길이를 갱신
+                    sfs.onIndex = { [weak self] in DispatchQueue.main.async { self?.softIndexed() } }
                     soft = sfs
+                    softIndexed()
                     loading = false
-                    problem = foreign ? "이 형식은 macOS 가 열지 못해 FFmpeg 로 표시합니다 (최대 1600폭, 처음 지나가는 구간은 느릴 수 있음)"
+                    problem = slowOpen ? "macOS 가 이 파일을 여는 데 오래 걸려 FFmpeg 로 표시합니다 (색인을 읽는 동안에는 먼 구간 탐색이 느릴 수 있음, 열화 없이 변환하면 빨라짐)"
+                            : foreign ? "이 형식은 macOS 가 열지 못해 FFmpeg 로 표시합니다 (최대 1600폭, 처음 지나가는 구간은 느릴 수 있음)"
                                       : "이 Mac 은 이 코덱을 디코딩하지 못해 FFmpeg 소프트웨어 디코딩으로 표시합니다 (최대 1600폭, 처음 지나가는 구간은 느릴 수 있음)"
                     present(0, dir: 0)
-                    audio = FFAudioPlayer(url: url)      // 소리와 재생 시계
+                    audio = await audioOpen.value; trace("audio ready")      // 소리와 재생 시계
                     await autoPlay()
                     return
                 } catch {
                     skipped = error is FFSkip
-                    problem = error is FFSkip ? "인덱스가 없는 영상이라 키프레임 분석을 건너뛰었습니다 (탐색 바·키프레임 줄 없음)"
+                    problem = error is FFSkip ? "파일을 여는 데 너무 오래 걸려 건너뛰었습니다"
                                               : "소프트웨어 디코딩도 실패했습니다: \(error.localizedDescription)"
                 }
             }
-            var r: (times: [CMTime], invalid: Int)?
-            if !skipped {
-                do { r = try await Keyframes.times(of: asset) }
-                catch is FFSkip { skipped = true; problem = "인덱스가 없는 영상이라 키프레임 분석을 건너뛰었습니다 (탐색 바·키프레임 줄 없음)" }
-                catch { r = nil }
-            }
-            keyframes = r?.times ?? []
-            origin = (keyframes.first?.seconds ?? 0).truncatingRemainder(dividingBy: frameDur)
             loading = false
-            if undecodable || skipped { /* 위에서 설정한 메시지 유지 */ }
-            else if r == nil { problem = "AVFoundation 이 이 파일을 읽지 못했습니다" }
-            else if keyframes.isEmpty { problem = "키프레임을 찾지 못했습니다" }
-            else if r!.invalid > 0 { problem = "타임스탬프가 깨진 키프레임 \(r!.invalid)개 제외됨" }
-            if r != nil { await autoPlay() }
+            if skipped || undecodable || slowOpen { return }
+            // 재생은 AVPlayer 가 하므로 키프레임을 기다리지 않는다. 색인은 뒤에서 모으며 조금씩 반영.
+            scanning = true
+            scanTask = Task { [weak self, asset] in
+                let r = try? await Keyframes.times(of: asset) { times in
+                    await MainActor.run { self?.setKeyframes(times) }
+                }
+                guard let self, !Task.isCancelled else { return }
+                self.scanning = false
+                if let r { self.setKeyframes(r.times) }
+                if r == nil { if self.keyframes.isEmpty { self.problem = "키프레임을 읽지 못했습니다 (재생은 가능)" } }
+                else if self.keyframes.isEmpty { self.problem = "키프레임을 찾지 못했습니다" }
+                else if r!.invalid > 0 { self.problem = "타임스탬프가 깨진 키프레임 \(r!.invalid)개 제외됨" }
+            }
+            await autoPlay()
         }
+    }
+
+    private func setKeyframes(_ times: [CMTime]) {
+        guard times.count >= keyframes.count, !closed else { return }
+        if keyframes.isEmpty { origin = (times.first?.seconds ?? 0).truncatingRemainder(dividingBy: frameDur) }
+        keyframes = times; trace("kf avf \(times.count)")
+        if clock.playing, !ownMode { updateShown(seconds: player.currentTime().seconds) }
+    }
+
+    /// 소프트 경로의 색인이 늘어남: 키프레임·길이 갱신
+    private func softIndexed() {
+        guard let soft, !closed else { return }
+        let kf = soft.keyframes
+        if kf.count != keyframes.count { keyframes = kf.map { CMTime(seconds: $0, preferredTimescale: 90000) } }
+        duration = soft.duration; clock.duration = soft.duration
+        scanning = !soft.indexed; trace("kf soft \(keyframes.count) dur=\(Int(duration)) indexed=\(soft.indexed)")
     }
 
     private func observeEnd(_ item: AVPlayerItem) {
@@ -956,7 +1007,7 @@ struct PlayerLayer: NSViewRepresentable {
         guard let soft, let audio else { return }
         if !audio.isPlaying { stopPlayTimer(); return }
         let t = audio.time
-        if t >= soft.duration {                    // 끝: 반복이면 처음부터
+        if t >= soft.duration, soft.indexed {      // 끝: 반복이면 처음부터 (색인 중에는 길이가 아직 늘어나는 중)
             if loop { audio.play(from: soft.time(of: 0)); displayedIdx = -1 } else { audio.pause(); stopPlayTimer(); clock.playing = false }
             return
         }
@@ -982,7 +1033,7 @@ struct PlayerLayer: NSViewRepresentable {
                 current = -1
                 audio.play(from: soft.time(of: i))
                 startPlayTimer()
-                clock.playing = true
+                clock.playing = true; trace("play soft frames=\(soft.frameCount)")
             } else {
                 let t = audio.time
                 audio.pause(); stopPlayTimer(); clock.playing = false
@@ -993,7 +1044,7 @@ struct PlayerLayer: NSViewRepresentable {
         if player.timeControlStatus == .paused {
             poller?.invalidate(); poller = nil     // 남은 탐색 폴링이 재생 화면을 덮지 않게
             ownMode = false            // 재생 중에는 AVPlayerView
-            player.play(); clock.playing = true
+            player.play(); clock.playing = true; trace("play avf")
         } else {
             player.pause(); clock.playing = false
             displayedIdx = -1
@@ -1092,7 +1143,7 @@ struct VideoDetail: View {
             HStack {
                 Text(m.url.lastPathComponent).lineLimit(1)
                 Spacer()
-                Text(m.loading ? "키프레임 스캔 중…" : "키프레임 \(m.keyframes.count)개").foregroundStyle(.secondary)
+                Text(m.loading ? "키프레임 스캔 중…" : m.scanning ? "키프레임 \(m.keyframes.count)개 (스캔 중…)" : "키프레임 \(m.keyframes.count)개").foregroundStyle(.secondary)
             }.font(.caption).padding(.horizontal, 8)
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -1117,7 +1168,7 @@ struct VideoDetail: View {
         GeometryReader { g in
             RotatedBox(rotation: rotation) {
                 ZStack {
-                    if !m.undecodable { PlayerLayer(player: m.player, fill: fill) }     // 소프트 경로에선 숨김 (재생 불가 아이콘 방지)
+                    if !m.undecodable, !m.slowOpen { PlayerLayer(player: m.player, fill: fill) }     // 소프트 경로에선 숨김 (재생 불가 아이콘 방지)
                     FrameLayerView(display: m.display, natural: m.natural, xf: m.xf, fill: fill, visible: m.ownMode)
                 }
             }

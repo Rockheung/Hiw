@@ -11,11 +11,23 @@ final class SoftFrameSource: @unchecked Sendable {
     let url: URL
     let outW: Int, outH: Int      // 표시(회전 반영) 해상도 — 최대 1600 폭으로 축소
     let frameDur: Double          // 프레임 간격 중앙값 (참고용; 실제 시각은 pts 배열)
-    let duration: Double
-    let keyframes: [Double]
-    let pts: [Double]             // 모든 프레임의 표시 시각 (정렬) — 가변 프레임률도 정확
     let startTime: Double         // 컨테이너 start_time
     var onFrames: (() -> Void)?
+    /// 뒤에서 하는 색인(키프레임·프레임 시각)이 늘어날 때마다 (임의 스레드)
+    var onIndex: (() -> Void)?
+
+    // 색인: 처음에는 앞부분만 훑고 바로 재생을 시작한 뒤, 나머지는 뒤에서 끝까지 훑으며 늘린다.
+    // 여러 스레드(디코더·화면)가 읽으므로 잠금으로 보호하고, 읽을 때는 배열 사본(CoW)을 쓴다.
+    private let ix = NSLock()
+    private var _keyframes: [Double], _pts: [Double], _duration: Double
+    private var _indexed = false          // 파일 끝까지 색인 완료
+    private var scanStopped = false
+    private let knownDuration: Double?    // 컨테이너가 알려 준 길이 (인덱스가 없으면 nil)
+    var keyframes: [Double] { ix.lock(); defer { ix.unlock() }; return _keyframes }
+    /// 모든 프레임의 표시 시각 (정렬) — 가변 프레임률도 정확
+    var pts: [Double] { ix.lock(); defer { ix.unlock() }; return _pts }
+    var duration: Double { ix.lock(); defer { ix.unlock() }; return _duration }
+    var indexed: Bool { ix.lock(); defer { ix.unlock() }; return _indexed }
 
     private final class GOP {
         var frames: [Int: CVPixelBuffer] = [:]
@@ -42,56 +54,129 @@ final class SoftFrameSource: @unchecked Sendable {
         fps = fps == 0 ? v : fps * 0.5 + v * 0.5
     }
     private let maxFrames = 200
+    /// 이 시간 안에 못 열면 '느린 파일'로 보고 색인 없이 연다
+    static let quickOpen = 1.5
     static let maxWidth = 1600
 
-    private init(url: URL, outW: Int, outH: Int, frameDur: Double, duration: Double, keyframes: [Double], pts: [Double], startTime: Double) {
+    private init(url: URL, outW: Int, outH: Int, frameDur: Double, knownDuration: Double?, startTime: Double) {
         self.url = url; self.outW = outW; self.outH = outH
-        self.frameDur = frameDur; self.duration = duration; self.keyframes = keyframes; self.pts = pts; self.startTime = startTime
+        self.frameDur = frameDur; self.knownDuration = knownDuration; self.startTime = startTime
+        _keyframes = []; _pts = []; _duration = knownDuration ?? 0
     }
+    deinit { stopIndexing() }
+    /// 뒤에서 하는 색인을 멈춘다 (화면을 떠날 때)
+    func stopIndexing() { ix.lock(); scanStopped = true; ix.unlock() }
 
     // MARK: 준비 (패킷만 훑어 프레임 시각·키프레임 수집 — 디코딩 없음)
+    /// 앞부분(첫 GOP 남짓)만 훑고 바로 돌려준다. 나머지는 뒤에서 끝까지 훑으며 색인을 늘린다 (onIndex).
+    /// 인덱스가 없는 영상(스트리밍 청크를 이어붙인 파일 등)도 재생은 바로 시작한다.
     static func make(url: URL) async throws -> SoftFrameSource {
-        try await Task.detached { () -> SoftFrameSource in
-            let reader = try SoftwareVideoReader(url: url, maxWidth: maxWidth)
+        let s = try await Task.detached { () -> SoftFrameSource in
+            // 여는 데 오래 걸리면(네트워크 저장소의 조각난 mp4 등) 색인 없이 빠르게 열고, 색인은 뒤에서 데운다
+            let reader: SoftwareVideoReader
+            do { reader = try SoftwareVideoReader(url: url, maxWidth: maxWidth, openTimeout: SlowOpen.contains(url) ? FFDeadline.seconds : quickOpen) }
+            catch is FFSkip {
+                SlowOpen.warm(url) {}
+                reader = try SoftwareVideoReader(url: url, maxWidth: maxWidth)
+            }
             let source = reader.source
-            // 인덱스가 없는 영상(스트리밍 청크를 이어붙인 파일 등)은 길이·키프레임을 알려면 파일 전체를 읽어야 한다.
-            // 작은 파일은 금방 끝나니 짧은 시간(3초)만 주고, 넘으면 분석을 건너뛴다. 인덱스가 있어도 8초가 상한.
-            source.limitReads(seconds: source.duration == nil ? min(3, FFDeadline.seconds) : FFDeadline.seconds)
+            source.limitReads(seconds: FFDeadline.seconds)      // 앞부분 읽기가 멈춰 버리는 파일 대비
             defer { source.unlimitReads() }
             var kfs: [Double] = [], all: [Double] = []
+            let started = Date()
+            var complete = true, after = 0
             while let p = source.read() {
                 guard let t = p.pts else { continue }
                 all.append(t)
                 if p.key { kfs.append(t) }
+                // 두 번째 키프레임 뒤로 몇 패킷 더(순서가 바뀐 B 프레임) 또는 0.3초가 지나면 일단 멈춘다.
+                if kfs.count >= 2 { after += 1 }
+                if after > 32 || (!kfs.isEmpty && Date().timeIntervalSince(started) > 0.3) { complete = false; break }
             }
-            if source.timedOut { throw FFSkip() }
-            all.sort(); kfs.sort()
-            guard !kfs.isEmpty, !all.isEmpty else { throw Failure(errorDescription: "키프레임이 없습니다") }
-            var pts: [Double] = []
-            for t in all where pts.isEmpty || t - pts[pts.count - 1] > 1e-6 { pts.append(t) }
+            if kfs.isEmpty { throw source.timedOut ? FFSkip() : Failure(errorDescription: "키프레임이 없습니다") }
+            if source.timedOut { complete = false }
+            let sorted = all.sorted()
             var gaps: [Double] = []
-            for i in 1..<max(pts.count, 1) where i < pts.count { gaps.append(pts[i] - pts[i - 1]) }
+            for i in 1..<max(sorted.count, 1) where i < sorted.count && sorted[i] - sorted[i - 1] > 1e-6 { gaps.append(sorted[i] - sorted[i - 1]) }
             let fd = gaps.isEmpty ? 1.0 / 30 : gaps.sorted()[gaps.count / 2]
-            // 길이 정보가 없는 파일(녹화 직후 webm 등)은 마지막 프레임 시각으로 대신한다.
-            let duration = max(source.duration ?? 0, pts[pts.count - 1] + fd)
             let s = SoftFrameSource(url: url, outW: reader.scaler.displayWidth, outH: reader.scaler.displayHeight, frameDur: fd,
-                                    duration: duration, keyframes: kfs, pts: pts, startTime: source.startTime)
+                                    knownDuration: source.duration, startTime: source.startTime)
+            s.publish(all: all, keys: kfs, complete: complete)
             s.idle = [reader]
             return s
         }.value
+        if !s.indexed { s.indexRest() }
+        return s
+    }
+
+    /// 파일 처음부터 끝까지 패킷만 훑는다 (따로 연 리더로, 시간 제한 없이). 0.5초마다 색인을 늘린다.
+    private func indexRest() {
+        Thread.detachNewThread { [weak self] in
+            guard let url = self?.url, let source = try? openVideoSource(url, timeout: nil) else { self?.publish(all: nil, keys: nil, complete: true); return }
+            source.unlimitReads()
+            if !source.preciseSeek { Thread.sleep(forTimeInterval: 2) }      // 느린 저장소: 첫 화면·소리가 먼저
+            var kfs: [Double] = [], all: [Double] = []
+            var last = Date()
+            while let p = source.read() {
+                guard let self else { return }
+                if let t = p.pts { all.append(t); if p.key { kfs.append(t) } }
+                if Date().timeIntervalSince(last) > 0.5 {
+                    last = Date()
+                    self.ix.lock(); let stop = self.scanStopped; self.ix.unlock()
+                    if stop { return }
+                    self.publish(all: all, keys: kfs, complete: false)
+                }
+            }
+            self?.publish(all: all, keys: kfs, complete: true)
+        }
+    }
+
+    /// 새 색인을 반영한다. 지금보다 짧으면 무시 (처음 빠르게 훑은 것보다 뒤의 전체 훑기가 앞부분에서는 짧을 수 있다).
+    private func publish(all: [Double]?, keys: [Double]?, complete: Bool) {
+        var pts: [Double] = [], kf: [Double] = []
+        if let all, let keys {
+            for t in all.sorted() where pts.isEmpty || t - pts[pts.count - 1] > 1e-6 { pts.append(t) }
+            for t in keys.sorted() where kf.isEmpty || t - kf[kf.count - 1] > 1e-6 { kf.append(t) }
+        }
+        ix.lock()
+        let grow = pts.count >= _pts.count && kf.count >= _keyframes.count && !pts.isEmpty
+        let oldTail = _keyframes.count - 1
+        if grow {
+            _pts = pts; _keyframes = kf
+            // 길이 정보가 없는 파일(녹화 직후 webm, 인덱스 없는 파일 등)은 마지막 프레임 시각으로 대신한다.
+            _duration = max(knownDuration ?? 0, pts[pts.count - 1] + frameDur)
+        }
+        let wasIndexed = _indexed
+        if complete { _indexed = true }
+        ix.unlock()
+        if grow, oldTail >= 0 {
+            // 색인이 늘어나면 이전의 마지막 GOP 는 범위가 바뀐다 → 받아 둔 프레임을 버리고 필요할 때 다시 디코딩
+            lock.lock()
+            if let g = gops[oldTail] { g.cancelled = true; gops[oldTail] = nil; lru.removeAll { $0 == oldTail } }
+            lock.unlock()
+        }
+        if grow || (complete && !wasIndexed) { onIndex?() }
+    }
+
+    /// 아직 색인이 끝나지 않은 마지막 GOP (끝이 어디인지 모른다)
+    private func openTail(_ k: Int) -> Bool {
+        ix.lock(); defer { ix.unlock() }
+        return !_indexed && k == _keyframes.count - 1
     }
 
     // MARK: 프레임 격자 (pts 배열 기반)
     var frameCount: Int { pts.count }
-    func time(of idx: Int) -> Double { pts[min(max(idx, 0), pts.count - 1)] }
+    func time(of idx: Int) -> Double { let pts = self.pts; return pts[min(max(idx, 0), pts.count - 1)] }
     /// t 이하(1e-4 허용)의 마지막 프레임 번호. t 가 첫 프레임 이전이면 -1.
     func index(at t: Double) -> Int {
+        let pts = self.pts
         var lo = 0, hi = pts.count
         while lo < hi { let m = (lo + hi) / 2; if pts[m] <= t + 1e-4 { lo = m + 1 } else { hi = m } }
         return lo - 1
     }
     /// t 에 가장 가까운 프레임 번호
     func frameIndex(round t: Double) -> Int {
+        let pts = self.pts
         let i = index(at: t)
         if i + 1 < pts.count, abs(pts[i + 1] - t) < abs(t - pts[max(i, 0)]) { return i + 1 }
         return max(i, 0)
@@ -99,6 +184,7 @@ final class SoftFrameSource: @unchecked Sendable {
 
     private func gopIndex(forFrame idx: Int) -> Int {
         let t = time(of: idx) + 0.0005
+        let keyframes = self.keyframes
         var lo = 0, hi = keyframes.count
         while lo < hi { let m = (lo + hi) / 2; if keyframes[m] <= t { lo = m + 1 } else { hi = m } }
         return max(lo - 1, 0)
@@ -113,6 +199,8 @@ final class SoftFrameSource: @unchecked Sendable {
     /// idx 이하에서 같은 GOP 안에 이미 디코딩된 가장 가까운 프레임 (목표 프레임이 아직 없을 때의 대체 표시용)
     func nearest(atOrBefore idx: Int) -> (Int, CVPixelBuffer)? {
         let k = gopIndex(forFrame: idx)
+        let keyframes = self.keyframes
+        guard keyframes.indices.contains(k) else { return nil }
         let lo = frameIndex(round: keyframes[k])
         lock.lock(); defer { lock.unlock() }
         guard let g = gops[k] else { return nil }
@@ -124,6 +212,7 @@ final class SoftFrameSource: @unchecked Sendable {
     /// idx 가 속한 GOP 디코딩을 시작/유지. dir 쪽 경계가 가까우면 이웃 GOP 도 미리 디코딩.
     func request(_ idx: Int, dir: Int) {
         let k = gopIndex(forFrame: idx)
+        let keyframes = self.keyframes
         lock.lock(); defer { lock.unlock() }
         var want: [Int] = []
         let margin = 150 * frameDur       // 이웃 GOP 를 일찍 준비 (4K AV1 은 GOP 하나 디코딩에 수 초)
@@ -204,13 +293,15 @@ final class SoftFrameSource: @unchecked Sendable {
 
     /// 하드웨어(VideoToolbox 비동기 + Metal 축소). 실패하면 false → 소프트웨어로 다시.
     private func decodeHardware(_ k: Int, _ gop: GOP) -> Bool {
-        lock.lock(); let pooled = hwIdle.popLast(); lock.unlock()
+        lock.lock(); let pooled = takeFresh(&hwIdle) { $0.source.preciseSeek }; lock.unlock()
         guard let reader = pooled ?? (try? HWVideoReader(url: url, maxWidth: Self.maxWidth)) else {
             lock.lock(); hwBroken = true; lock.unlock(); return false
         }
+        let keyframes = self.keyframes, count = frameCount, tail = openTail(k)
+        guard keyframes.indices.contains(k) else { return true }
         let start = keyframes[k]
         let lo = frameIndex(round: start)
-        let hi = k + 1 < keyframes.count ? frameIndex(round: keyframes[k + 1]) : pts.count      // [lo, hi)
+        let hi = k + 1 < keyframes.count ? frameIndex(round: keyframes[k + 1]) : count      // [lo, hi)
         let next = k + 1 < keyframes.count ? keyframes[k + 1] : .infinity
         var beyond = 0
         nonisolated(unsafe) var got = 0
@@ -224,6 +315,7 @@ final class SoftFrameSource: @unchecked Sendable {
             guard let self else { return }
             let idx = self.frameIndex(round: t)
             guard idx >= lo, idx < hi else { return }
+            if tail, abs(self.time(of: idx) - t) > self.frameDur * 0.5 { return }      // 아직 색인되지 않은 프레임
             self.lock.lock()
             if !gop.cancelled, gop.frames[idx] == nil { gop.frames[idx] = pb; got += 1 }
             let n = got
@@ -233,7 +325,7 @@ final class SoftFrameSource: @unchecked Sendable {
         lock.lock()
         let cancelled = gop.cancelled
         if !ok || (got == 0 && !cancelled) { hwBroken = true }      // 넣기 실패·프레임 없음 → 이 파일은 소프트웨어로
-        else { usedHardware = true; if !cancelled { gop.done = true } }
+        else { usedHardware = true; if !cancelled, !tail { gop.done = true } }
         if hwIdle.count < 3, !hwBroken { hwIdle.append(reader) }
         let fine = !hwBroken
         lock.unlock()
@@ -242,10 +334,12 @@ final class SoftFrameSource: @unchecked Sendable {
     }
 
     private func decodeSoftware(_ k: Int, _ gop: GOP) {
+        let keyframes = self.keyframes, count = frameCount, tail = openTail(k)
+        guard keyframes.indices.contains(k) else { return }
         let start = keyframes[k]
         let lo = frameIndex(round: start)
-        let hi = k + 1 < keyframes.count ? frameIndex(round: keyframes[k + 1]) : pts.count      // [lo, hi)
-        lock.lock(); let pooled = idle.popLast(); let cancelled = gop.cancelled; lock.unlock()
+        let hi = k + 1 < keyframes.count ? frameIndex(round: keyframes[k + 1]) : count      // [lo, hi)
+        lock.lock(); let pooled = takeFresh(&idle) { $0.source.preciseSeek }; let cancelled = gop.cancelled; lock.unlock()
         defer { if let pooled { recycle(pooled) } }
         if cancelled { return }
         let fresh = pooled == nil ? try? SoftwareVideoReader(url: url, maxWidth: Self.maxWidth) : nil
@@ -255,6 +349,7 @@ final class SoftFrameSource: @unchecked Sendable {
         reader.decode(from: start) { t, f in
             let idx = frameIndex(round: t)
             if idx >= hi { return false }
+            if tail, t > time(of: count - 1) + frameDur * 0.5 { return false }      // 아직 색인되지 않은 프레임
             lock.lock(); let c = gop.cancelled || gop.done; let have = gop.frames[idx] != nil; lock.unlock()
             if c { return false }
             if idx >= lo, !have, let pb = reader.scaler.convert(f) {
@@ -263,8 +358,15 @@ final class SoftFrameSource: @unchecked Sendable {
             }
             return true
         }
-        lock.lock(); if !gop.cancelled { gop.done = true }; lock.unlock()
+        lock.lock(); if !gop.cancelled, !tail { gop.done = true }; lock.unlock()
         onFrames?()
+    }
+
+    /// 풀에서 리더 하나. 색인 없이 열었던 리더는 색인이 준비됐으면 버린다 (새로 열면 탐색이 정확).
+    private func takeFresh<R>(_ pool: inout [R], _ precise: (R) -> Bool) -> R? {
+        let slow = SlowOpen.contains(url)
+        while let r = pool.popLast() { if precise(r) || slow { return r } }
+        return nil
     }
 
     private func recycle(_ r: SoftwareVideoReader) {
