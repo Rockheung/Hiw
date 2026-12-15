@@ -509,31 +509,21 @@ struct HoverPlayer: NSViewRepresentable {
 // MARK: - Detail
 
 /// 영상 영역 안의 확대 상태. offset 은 영역 중심 기준 이동량.
-/// 창이 화면에 꽉 찬 지점의 '자석': 이 지점을 넘어가려면 핀치를 조금 더 해야 하고, 한 제스처 안에서는 한 번만 걸린다.
-/// 입력이 잠시(0.3초) 끊기면 다시 걸린다.
-struct PinchDetent {
-    static let threshold: CGFloat = 0.14       // 약 15% — ln(1.15)
-    static let quiet = 0.3
-    private(set) var held: CGFloat = 0
-    private(set) var released = false
-    private var last = Date.distantPast
-
-    /// 경계를 넘으려는 로그 배율을 넣으면, 실제로 넘어가도록 허용된 로그 배율을 돌려준다.
-    mutating func pass(_ d: CGFloat, now: Date = Date()) -> (value: CGFloat, justReleased: Bool) {
-        if now.timeIntervalSince(last) > Self.quiet { held = 0; released = false }
-        last = now
-        if released { return (d, false) }
-        held += d
-        if abs(held) < Self.threshold { return (0, false) }
-        released = true
-        let over = held > 0 ? held - Self.threshold : held + Self.threshold
-        return (over, true)
-    }
-    /// 경계에 머무는 중인가 (햅틱을 한 번만 주기 위한 용도)
-    mutating func touch(now: Date = Date()) {
-        if now.timeIntervalSince(last) > Self.quiet { held = 0; released = false }
+/// 핀치 한 사이클(손가락을 대고 뗄 때까지)에는 창 크기 조절과 영상 확대 중 하나만 한다. 사이클이 시작될 때 정한다:
+/// - 확대: 창을 더 키울 수 있으면 창만 (화면에 닿으면 거기서 멈춤), 이미 화면에 꽉 찼으면 영상 확대
+/// - 축소: 영상이 확대돼 있으면 영상만 (원래 크기에서 멈춤), 아니면 창 축소
+/// 한계에 닿으면 햅틱을 한 번 주고, 다음 동작은 손을 떼고 다시 핀치해야 시작된다.
+struct PinchCycle {
+    enum Mode { case window, content }
+    static let quiet = 0.3          // 단계 정보가 없는 입력은 이만큼 끊기면 새 사이클
+    var mode: Mode?
+    var hitLimit = false
+    private var last = 0.0
+    mutating func event(phase: NSEvent.Phase, now: Double = ProcessInfo.processInfo.systemUptime) {
+        if phase.contains(.began) || phase.contains(.mayBegin) || (phase.isEmpty && now - last > Self.quiet) { mode = nil; hitLimit = false }
         last = now
     }
+    mutating func end() { mode = nil; hitLimit = false }
 }
 
 struct ZoomState: Equatable {
@@ -588,47 +578,36 @@ struct PlayerPane: View {
     @State private var over = false
     @State private var zoom = ZoomState()      // 영상 확대 (창이 화면 크기에 닿은 뒤)
     @State private var probe = HoverProbe.Box()
-    @State private var detent = PinchDetent()
+    @State private var cycle = PinchCycle()
     @State private var rotation = 0     // 시계 방향 90° 단위 (0...3), 보기 전용 — 파일은 바꾸지 않는다
 
     func rotate(_ d: Int) { rotation = (rotation + d + 4) % 4 }
 
     /// 핀치: 확대는 창을 화면 크기까지 키운 뒤 남는 만큼 영상을 커서 위치 중심으로 확대(영역 밖은 잘림, 최대 16384px).
     /// 축소는 반대 순서: 영상 확대를 먼저 되돌리고, 그다음 창을 줄인다.
-    private func pinch(_ m: CGFloat, at loc: NSPoint, window w: NSWindow) {
+    private func pinch(_ m: CGFloat, phase: NSEvent.Phase, at loc: NSPoint, window w: NSWindow) {
         guard let v = probe.view else { return }
+        cycle.event(phase: phase)
+        if phase.contains(.ended) || phase.contains(.cancelled) { cycle.end(); return }
+        guard m != 0 else { return }
         NotificationCenter.default.post(name: .hiwGesture, object: nil)      // 재생 중이면 멈췄다가 끝나면 이어서
         let side = max(min(v.bounds.width, v.bounds.height), 1)
         let p = v.convert(loc, from: nil)
         let c = CGPoint(x: p.x - v.bounds.midX, y: v.bounds.midY - p.y)       // 영역 중심 기준, 아래쪽이 +
-        func contentZoom(_ k: CGFloat) -> CGFloat {                            // 실제 적용된 배율을 돌려준다
+        let k = 1 + m
+        if cycle.mode == nil {
+            cycle.mode = k > 1 ? (windowAtMax(w) ? .content : .window) : (zoom.scale > 1.0001 ? .content : .window)
+        }
+        func limit() {          // 이 사이클의 한계: 한 번만 햅틱
+            if !cycle.hitLimit { cycle.hitLimit = true; NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
+        }
+        switch cycle.mode! {
+        case .window:
+            if abs(WindowZoom.apply(w, magnification: k - 1) - 1) < 0.0005 { limit() }          // 화면에 닿음 / 최소 크기
+        case .content:
             let before = zoom.scale
             let after = min(max(before * k, 1), 16384 / side)
-            if after != before { zoom.zoom(by: after / before, around: c, area: v.bounds.size) }
-            return after / before
-        }
-        func click() { NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
-        let k = 1 + m
-        if k >= 1 {
-            let grown = WindowZoom.apply(w, magnification: k - 1)
-            var leftover = k / max(grown, 1)                                         // 창이 못 키운 만큼
-            if zoom.scale <= 1.0001, leftover > 1.0001 {                              // 꽉 찬 지점: 자석
-                if detent.held == 0, !detent.released { click() }                // 꽉 찬 지점에 도달: 걸림
-                let r = detent.pass(log(leftover))
-                if r.justReleased { click() }
-                leftover = exp(r.value)
-            }
-            if leftover > 1.0001 { _ = contentZoom(leftover) }
-        } else {
-            let used = zoom.scale > 1 ? contentZoom(k) : 1                           // 영상 확대부터 되돌림
-            if zoom.scale <= 1.0001, used < 1 { detent.touch(); click() }            // 꽉 찬 지점에 도달: 걸림
-            var leftover = k / used
-            if leftover < 0.9999, windowAtMax(w) {
-                let r = detent.pass(log(leftover))
-                if r.justReleased { click() }
-                leftover = exp(r.value)
-            }
-            if leftover < 0.9999 { WindowZoom.apply(w, magnification: leftover - 1) }
+            if after != before { zoom.zoom(by: after / before, around: c, area: v.bounds.size) } else { limit() }      // 원래 크기 / 최대 확대
         }
     }
 
@@ -668,7 +647,7 @@ struct PlayerPane: View {
             go(code == 124 ? 1 : -1); return true
         }
         .onSwipe(enabled: !item.isVideo && over) { d in go(d) }
-        .onMagnify(enabled: over) { m, loc, w in pinch(m, at: loc, window: w) }
+        .onMagnify(enabled: over) { m, phase, loc, w in pinch(m, phase: phase, at: loc, window: w) }
         .onKey { code, mods in
             guard mods.isEmpty, code == 29 else { return false }        // 0: 확대 초기화
             zoom = ZoomState(); return true

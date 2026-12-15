@@ -69,20 +69,20 @@ enum WindowZoom {
     }
 }
 
-/// 영상 영역 위에서의 핀치를 전달하고 소비한다. handler(배율 변화량, 창 좌표의 위치, 창)
+/// 영상 영역 위에서의 핀치를 전달하고 소비한다. handler(배율 변화량, 제스처 단계, 창 좌표의 위치, 창)
 struct MagnifyModifier: ViewModifier {
     let enabled: Bool
-    let handler: (CGFloat, NSPoint, NSWindow) -> Void
+    let handler: (CGFloat, NSEvent.Phase, NSPoint, NSWindow) -> Void
     @State private var monitor: Any?
     @State private var on = HandlerBox<Bool>(true)
-    @State private var box = HandlerBox<(CGFloat, NSPoint, NSWindow) -> Void>({ _, _, _ in })
+    @State private var box = HandlerBox<(CGFloat, NSEvent.Phase, NSPoint, NSWindow) -> Void>({ _, _, _, _ in })
     func body(content: Content) -> some View {
         on.f = enabled; box.f = handler
         return content
             .onAppear {
                 monitor = NSEvent.addLocalMonitorForEvents(matching: .magnify) { e in
                     guard on.f, let w = e.window else { return e }
-                    box.f(e.magnification, e.locationInWindow, w)
+                    box.f(e.magnification, e.phase, e.locationInWindow, w)
                     return nil
                 }
             }
@@ -90,5 +90,5 @@ struct MagnifyModifier: ViewModifier {
     }
 }
 extension View {
-    func onMagnify(enabled: Bool = true, _ h: @escaping (CGFloat, NSPoint, NSWindow) -> Void) -> some View { modifier(MagnifyModifier(enabled: enabled, handler: h)) }
+    func onMagnify(enabled: Bool = true, _ h: @escaping (CGFloat, NSEvent.Phase, NSPoint, NSWindow) -> Void) -> some View { modifier(MagnifyModifier(enabled: enabled, handler: h)) }
 }
