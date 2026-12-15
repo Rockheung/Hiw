@@ -1271,7 +1271,8 @@ extension View { func onKey(_ h: @escaping (UInt16, NSEvent.ModifierFlags) -> Bo
 
 final class HandlerBox<F> { var f: F; init(_ f: F) { self.f = f } }
 
-/// 이미지용: 두 손가락 가로 스와이프(오른쪽 = 다음) → -1(이전)/+1(다음), 제스처당 1회. (관성 구간 포함, began/공백으로 제스처 경계)
+/// 이미지용: 두 손가락 가로 스와이프(오른쪽 = 다음) → -1(이전)/+1(다음). 손가락(관성 포함)이 움직이는 동안
+/// 일정 거리마다 계속 넘기되, 초당 6장을 넘지 않는다 (스로틀 중에 쌓인 이동량은 버려 몰아서 넘어가지 않게).
 struct SwipeModifier: ViewModifier {
     let enabled: Bool
     let handler: (Int) -> Void
@@ -1282,16 +1283,25 @@ struct SwipeModifier: ViewModifier {
         box.f = handler; on.f = enabled
         return content
             .onAppear {
-                var accum: CGFloat = 0, fired = false, last = Date.distantPast
+                var accum: CGFloat = 0, last = Date.distantPast, lastFire = Date.distantPast
+                let stepDistance: CGFloat = 30, minInterval = 1.0 / 6
                 monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { e in
                     guard on.f, e.phase != [] || e.momentumPhase != [] else { return e }
                     let now = Date()
-                    if e.phase.contains(.began) || e.phase.contains(.mayBegin) || now.timeIntervalSince(last) > 0.4 { accum = 0; fired = false }
+                    if e.phase.contains(.began) || e.phase.contains(.mayBegin) || now.timeIntervalSince(last) > 0.4 { accum = 0 }
                     last = now
                     let horizontal = abs(e.scrollingDeltaX) > abs(e.scrollingDeltaY)
-                    if horizontal, !fired {
-                        accum += e.isDirectionInvertedFromDevice ? e.scrollingDeltaX : -e.scrollingDeltaX   // 실제 손가락 이동량
-                        if abs(accum) > 30 { fired = true; box.f(accum > 0 ? 1 : -1) }     // 영상과 같은 방향: 오른쪽 = 다음
+                    if horizontal {
+                        let d = e.isDirectionInvertedFromDevice ? e.scrollingDeltaX : -e.scrollingDeltaX   // 실제 손가락 이동량
+                        if d != 0, accum != 0, (d > 0) != (accum > 0) { accum = 0 }       // 방향이 바뀌면 새로
+                        accum += d
+                        if abs(accum) >= stepDistance {
+                            let dir = accum > 0 ? 1 : -1
+                            if now.timeIntervalSince(lastFire) >= minInterval {
+                                lastFire = now; accum = 0
+                                box.f(dir)                                                   // 영상과 같은 방향: 오른쪽 = 다음
+                            } else { accum = CGFloat(dir) * stepDistance }                   // 스로틀 중: 한 장 분량만 남긴다
+                        }
                     }
                     return horizontal ? nil : e
                 }
