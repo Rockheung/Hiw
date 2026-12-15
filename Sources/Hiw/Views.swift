@@ -1127,20 +1127,21 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             display.show(pb)
             displayedIdx = wanted; ownMode = true
             updateShown(seconds: soft.time(of: wanted))
-        } else if let k = placeholderKey, k != displayedIdx, dir != 0, dir > 0 ? k > displayedIdx : k < displayedIdx, let pb = soft.frame(k) {
-            // 목표 프레임 디코딩 대기 중: 목표의 이전 키프레임을 띄워 둔다 (목표는 그대로, 끝나면 목표 프레임으로 바뀐다).
-            // 지금 보이는 프레임에서 스와이프 방향 쪽일 때만 — 반대 방향으로 되돌아가 보이지 않게.
-            display.show(pb)
-            displayedIdx = k; ownMode = true
-            updateShown(seconds: soft.time(of: k))
-        } else if dir != 0,
-                  let (j, pb) = displayedIdx >= 0 ? soft.decoded(after: displayedIdx, toward: wanted) : soft.nearest(atOrBefore: wanted),
-                  j != displayedIdx, dir > 0 ? j > displayedIdx : j < displayedIdx {
-            // 목표 프레임은 아직 디코딩 중: 진행 방향으로 이미 디코딩된 가장 가까운 프레임(없으면 키프레임)을 대신 보여 준다.
-            // 진행 방향으로만 바꾸므로 지나온 쪽으로 되돌아가 보이지는 않는다.
-            display.show(pb)
-            displayedIdx = j; ownMode = true
-            updateShown(seconds: soft.time(of: j))
+        } else if dir != 0 {
+            // 목표 프레임은 아직 디코딩 중: 이미 디코딩해 둔 프레임 중 목표에 가장 가까운 것을 대신 보여 준다 (지나간 탐색에서 여러 번 디코딩됐을 근처 프레임).
+            // 그런 게 없으면 목표의 이전 키프레임(CPU 디코딩일 때). 어느 쪽이든 지금 보이는 프레임보다 목표에 더 가깝고 스와이프 방향 쪽일 때만 바꾼다
+            // — 그래서 키프레임 쪽으로 튀었다 돌아오거나 반대 방향으로 되돌아가 보이지 않는다.
+            var cands: [(Int, CVPixelBuffer)] = []
+            if let c = displayedIdx >= 0 ? soft.decoded(after: displayedIdx, toward: wanted) : soft.nearest(atOrBefore: wanted) { cands.append(c) }
+            if let k = placeholderKey, let pb = soft.frame(k) { cands.append((k, pb)) }
+            let gap = displayedIdx >= 0 ? abs(wanted - displayedIdx) : Int.max
+            if let (j, pb) = cands
+                .filter({ $0.0 != displayedIdx && abs(wanted - $0.0) < gap && (displayedIdx < 0 || (dir > 0 ? $0.0 > displayedIdx : $0.0 < displayedIdx)) })
+                .min(by: { abs(wanted - $0.0) < abs(wanted - $1.0) }) {
+                display.show(pb)
+                displayedIdx = j; ownMode = true
+                updateShown(seconds: soft.time(of: j))
+            }
         }
     }
     private func startPlayTimer() {
