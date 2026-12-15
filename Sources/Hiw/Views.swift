@@ -1265,9 +1265,9 @@ struct VideoDetail: View {
     }
     /// 아래쪽 판: 마우스가 아래쪽에 있거나 키로 탐색할 때. 스와이프 중에는 가운데 줄만 (마우스 위치와 무관)
     private var controls: Bool { (navigating || nearBottom) && !m.swipeStrip }
-    private static let sheetHeight: CGFloat = 210
+    private static let sheetHeight: CGFloat = 110
 
-    /// 영상 아래에 뜨는 어두운 판: 안내/변환, 키프레임 줄
+    /// 영상 아래에 뜨는 어두운 판: 안내/변환, 파일 이름, 재생 조작 (키프레임 줄은 스와이프할 때 가운데에)
     private var sheet: some View {
         VStack(alignment: .leading, spacing: 4) {
             if let pr = m.problem {
@@ -1293,18 +1293,6 @@ struct VideoDetail: View {
                 Spacer()
                 Text(m.loading ? "키프레임 스캔 중…" : m.scanning ? "키프레임 \(m.keyframes.count)개 (스캔 중…)" : "키프레임 \(m.keyframes.count)개").foregroundStyle(.secondary)
             }.font(.caption).padding(.horizontal, 8)
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 4) {
-                        ForEach(Array(m.keyframes.enumerated()), id: \.offset) { i, t in
-                            KeyframeCell(m: m, index: i, time: t).id(i)
-                        }
-                    }.padding(.horizontal, 8)
-                }
-                .frame(height: 118)
-                .onChange(of: m.shown) { _, c in if c >= 0 { proxy.scrollTo(c, anchor: .center) } }
-                .onChange(of: controls) { _, v in if v, m.shown >= 0 { proxy.scrollTo(m.shown, anchor: .center) } }
-            }
             ControlBar(m: m, clock: m.clock).padding(.horizontal, 10).padding(.bottom, 6)      // 관례대로 맨 아래
         }
         .padding(.top, 24)
