@@ -1103,6 +1103,11 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             display.show(pb)
             displayedIdx = wanted; ownMode = true
             updateShown(seconds: soft.time(of: wanted))
+        } else if let k = placeholderKey, k != displayedIdx, let pb = soft.frame(k) {
+            // 목표 프레임 디코딩 대기 중: 가까운 키프레임을 띄워 둔다 (목표는 그대로, 끝나면 목표 프레임으로 바뀐다)
+            display.show(pb)
+            displayedIdx = k; ownMode = true
+            updateShown(seconds: soft.time(of: k))
         } else if dir != 0,
                   let (j, pb) = displayedIdx >= 0 ? soft.decoded(after: displayedIdx, toward: wanted) : soft.nearest(atOrBefore: wanted),
                   j != displayedIdx, dir > 0 ? j > displayedIdx : j < displayedIdx {
@@ -1216,19 +1221,20 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         scrubTime += step
         scrubTime = min(max(scrubTime, 0), max(duration - 0.001, 0))
         current = -1
-        var i = idx(at: scrubTime)
-        // 빠른 탐색(bullet time 아님, FFmpeg CPU 디코딩): 이번 입력 한 번에 지나가는 프레임 수보다 가까이에 키프레임이 있으면 그 키프레임을 보여 준다.
-        // 키프레임은 혼자 디코딩되는 한 장이라 바로 나오고, 어차피 여러 프레임씩 건너뛰는 속도라 차이가 보이지 않는다. 위치(scrubTime)는 그대로 따른다.
-        if let soft, !bulletTime, soft.cpuDecoding {
-            let span = abs(step) / max(frameDur, 1e-6)
-            if let k = nearestKeyframeIndex(soft, around: scrubTime), Double(abs(k - i)) <= span { i = k }
-        }
+        let i = idx(at: scrubTime)
+        // 빠른 탐색(bullet time 아님, FFmpeg CPU 디코딩): 목표 프레임은 그대로 두고, 이번 입력 한 번에 지나가는 프레임 수보다
+        // 가까이에 키프레임이 있으면 목표 프레임 디코딩이 끝날 때까지 그 키프레임을 대신 띄워 둔다 (softTick).
+        placeholderKey = nil
+        if let soft, !bulletTime, soft.cpuDecoding,
+           let k = nearestKeyframeIndex(soft, around: scrubTime), Double(abs(k - i)) <= abs(step) / max(frameDur, 1e-6) { placeholderKey = k }
         if i == lastFrame { return }
         lastFrame = i
         swipeFrameChanged()
         present(i, dir: dx > 0 ? 1 : (dx < 0 ? -1 : dir))
     }
 
+    /// 목표 프레임 디코딩을 기다리는 동안 띄워 둘 키프레임 (CPU 디코딩 빠른 탐색에서만)
+    private var placeholderKey: Int?
     /// t 에 가장 가까운 키프레임의 프레임 번호
     private func nearestKeyframeIndex(_ soft: SoftFrameSource, around t: Double) -> Int? {
         let kf = soft.keyframes
