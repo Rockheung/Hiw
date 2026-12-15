@@ -1210,6 +1210,8 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         let floor = ScrubSettings.slowFactor(frameDur: frameDur)             // 이 영상에서 가장 느린 배율 (1pt = 1프레임)
         let factor = ScrubSettings.gain(speed: scrubSpeed, floor: floor) / (shift ? ScrubSettings.shiftDivisor : 1)
         clock.scrubbing = true; clock.scrubFactor = factor; clock.scrubFloor = floor            // 탐색 바 손잡이 크기로 강도를 보여 준다
+        // 손잡이가 커지면(느린 탐색) 가운데 키프레임 줄은 완전히 사라지고, 원래 크기로 돌아오면 다시 보인다 — 손잡이와 같은 시점·같은 애니메이션
+        if clock.knobEnlarged != slowScrub { withAnimation(PlaybackClock.knobAnimation) { slowScrub = clock.knobEnlarged } }
         scrubTime += Double(dx) * ScrubSettings.secondsPerPoint * factor
         scrubTime = min(max(scrubTime, 0), max(duration - 0.001, 0))
         current = -1
@@ -1225,6 +1227,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     // 손가락은 그대로인데 프레임 변화가 디바운스만큼 멈추면 같은 시간에 걸쳐 다시 보인다. 제스처가 끝나면 사라진다.
     @Published var swipeStrip = false
     @Published var swipeStripFaded = false
+    @Published var slowScrub = false        // 탐색 바 손잡이가 커진 상태 (느린 탐색) → 가운데 줄 숨김
     private var changeRunStart: Double?
     private var stillTimer: Timer?
     private func swipeFrameChanged() {
@@ -1246,7 +1249,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         stillTimer?.invalidate(); stillTimer = nil; changeRunStart = nil
         guard swipeStrip else { return }
         withAnimation(.easeOut(duration: Self.gestureQuiet)) { swipeStrip = false }
-        swipeStripFaded = false
+        swipeStripFaded = false; slowScrub = false
     }
 }
 
@@ -1313,7 +1316,7 @@ struct VideoDetail: View {
             .overlay(alignment: .bottom) { sheet.opacity(controls ? 1 : 0).allowsHitTesting(controls) }
             .overlay(alignment: .center) {      // 스와이프 중: 가운데 반투명 키프레임 줄
                 if m.swipeStrip {
-                    CenterKeyframeStrip(m: m).opacity(m.swipeStripFaded ? CenterKeyframeStrip.fadedOpacity : 1).allowsHitTesting(false).transition(.opacity)
+                    CenterKeyframeStrip(m: m).opacity(m.slowScrub ? 0 : m.swipeStripFaded ? CenterKeyframeStrip.fadedOpacity : 1).allowsHitTesting(false).transition(.opacity)
                 }
             }
             .animation(.easeOut(duration: 0.18), value: controls)

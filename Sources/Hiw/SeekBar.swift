@@ -18,6 +18,9 @@ import SwiftUI
         let t = log(1 / max(scrubFactor, 0.001)) / log(1 / scrubFloor)           // 0(기준 속도) … 1(가장 느림) … 1 초과(Shift)
         return Self.knobBase + 7 * CGFloat(min(max(t, 0), 1.4))
     }
+    /// 손잡이가 눈에 띄게 커진 상태 (느린·정밀 탐색). 가운데 키프레임 줄도 이 판정으로 사라진다.
+    var knobEnlarged: Bool { knobDiameter >= Self.knobBase + 1 }
+    static let knobAnimation = Animation.easeOut(duration: 0.12)
 }
 
 func timeText(_ s: Double) -> String {
