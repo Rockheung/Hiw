@@ -178,6 +178,10 @@ struct GridDivider: View {
 struct LocationBar: View {
     let path: String?
     let leadingInset: CGFloat
+    /// 폴더 일부(끌어다 놓은 파일들)만 보이고 있으면 그 개수. 폴더 전체면 nil
+    var picked: Int? = nil
+    /// 이 폴더의 미디어 전체를 불러온다 (picked 일 때만 보인다)
+    var onLoadAll: (() -> Void)? = nil
     let onCollapse: (() -> Void)?
 
     var body: some View {
@@ -190,10 +194,18 @@ struct LocationBar: View {
                 }
                 .buttonStyle(.plain)
                 .help(path + "\nFinder 에서 열기")
+                if let picked {
+                    Text("의 파일 \(picked)개").foregroundStyle(.secondary).lineLimit(1).fixedSize()
+                }
             } else {
                 Text("열린 위치 없음").foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
+            if picked != nil, let onLoadAll {
+                Button(action: onLoadAll) { Image(systemName: "plus.rectangle.on.folder") }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                    .help("이 폴더의 미디어 모두 불러오기")
+            }
             if let onCollapse {
                 Button(action: onCollapse) { Image(systemName: "sidebar.squares.left") }
                     .buttonStyle(.plain).foregroundStyle(.secondary)

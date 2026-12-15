@@ -30,6 +30,7 @@ func scan(_ urls: [URL], deep: Bool = true) -> [MediaItem] {
 struct ContentView: View {
     @State private var items: [MediaItem] = []
     @State private var opened: MediaItem?
+    @State private var picked = false         // 끌어다 놓은 파일들만 보이는 중 (폴더 전체가 아님)
     @State private var showURI = false
     @State private var uri = ""
     @State private var error: String?
@@ -76,7 +77,10 @@ struct ContentView: View {
 
     private func grid(underLights: Bool, panel: Bool, size: CGSize) -> some View {
         VStack(spacing: 0) {
-            LocationBar(path: location, leadingInset: underLights ? 78 : 10, onCollapse: opened != nil ? { collapseGrid(size) } : nil)
+            LocationBar(path: location, leadingInset: underLights ? 78 : 10,
+                        picked: picked ? items.count : nil,
+                        onLoadAll: { if let l = location { loadAll(l) } },
+                        onCollapse: opened != nil ? { collapseGrid(size) } : nil)
                 .background(panel ? Color.black.opacity(0.25) : .clear)
                 .gesture(panel ? DragGesture(coordinateSpace: .named("root"))      // 가운데 패널: 위쪽 막대를 끌어 옮긴다
                     .onChanged { v in
@@ -215,7 +219,7 @@ struct ContentView: View {
                 let u = URL(fileURLWithPath: lastLocation)
                 var dir: ObjCBool = false
                 FileManager.default.fileExists(atPath: u.path, isDirectory: &dir)
-                items = scan([u]); opened = nil
+                items = scan([u]); opened = nil; picked = false
             }
         }
         .onChange(of: requests.pending) { _, urls in
@@ -230,6 +234,7 @@ struct ContentView: View {
                        let u = URL(dataRepresentation: d, relativeTo: nil) { urls.append(u) }
                 }
                 items = scan(urls); opened = nil
+                picked = !urls.contains { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
             }
             return true
         }
@@ -267,8 +272,16 @@ struct ContentView: View {
     }
 
     /// 파일 하나: 그 폴더를 목록으로 보여 주고 그 파일을 연다 (이전/다음으로 이웃 파일 탐색). 여러 개·폴더: 그것들을 목록으로.
+    /// 폴더의 미디어 전체로 목록을 바꾼다 (하위 폴더 제외). 열려 있는 영상은 그대로 둔다.
+    private func loadAll(_ folder: String) {
+        let all = scan([URL(fileURLWithPath: folder)], deep: false)
+        guard !all.isEmpty else { return }
+        withAnimation(Self.spring) { items = all; picked = false }
+        if let o = opened { opened = all.first { $0.url.standardizedFileURL == o.url.standardizedFileURL } ?? o }
+    }
+
     func openFiles(_ urls: [URL]) {
-        remember(urls)
+        remember(urls); picked = false
         var dir: ObjCBool = false
         if urls.count == 1, FileManager.default.fileExists(atPath: urls[0].path, isDirectory: &dir), !dir.boolValue {
             let file = urls[0].standardizedFileURL
@@ -309,7 +322,7 @@ struct ContentView: View {
     func openURI() {
         let input = uri
         Task {
-            do { let u = try await URIResolver.resolve(input); remember([u]); items = scan([u]); opened = nil }
+            do { let u = try await URIResolver.resolve(input); remember([u]); items = scan([u]); opened = nil; picked = false }
             catch { self.error = error.localizedDescription }
         }
     }
@@ -317,7 +330,10 @@ struct ContentView: View {
     func open() {
         let p = NSOpenPanel()
         p.canChooseDirectories = true; p.canChooseFiles = true; p.allowsMultipleSelection = true
-        if p.runModal() == .OK { remember(p.urls); items = scan(p.urls); opened = nil }
+        if p.runModal() == .OK {
+            remember(p.urls); items = scan(p.urls); opened = nil
+            picked = !p.urls.contains { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+        }
     }
 }
 
