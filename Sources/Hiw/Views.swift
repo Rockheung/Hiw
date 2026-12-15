@@ -760,6 +760,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                 guard let self else { return }
                 if TrackpadContact.holding, !self.closed { self.armGestureTimer(); return }
                 self.gestureTimer = nil
+                self.endSwipeStrip()
                 self.clock.scrubbing = false; self.clock.scrubFactor = 1; self.clock.scrubFloor = 1
                 if self.gestureResume, !self.closed, !self.isPlaying { self.gestureResume = false; self.toggle() }
                 self.gestureResume = false
@@ -834,7 +835,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     }
 
     /// 화면을 떠날 때: 대기 중인 자동 재생을 취소하고 소리를 멈춘다.
-    func close() { closed = true; scanTask?.cancel(); soft?.stopIndexing(); gestureTimer?.invalidate(); gestureTimer = nil; gestureResume = false; pausePlayback(); stopPlayTimer() }
+    func close() { closed = true; stillTimer?.invalidate(); scanTask?.cancel(); soft?.stopIndexing(); gestureTimer?.invalidate(); gestureTimer = nil; gestureResume = false; pausePlayback(); stopPlayTimer() }
     private func pausePlayback() { player.pause(); audio?.pause(); clock.playing = false }
     private var poller: Timer?
     private var pollDeadline = Date.distantPast
@@ -1197,7 +1198,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     /// 스와이프 스크럽(QuickTime 규약): 손가락을 오른쪽으로 밀면 앞으로, 왼쪽이면 뒤로. Shift = 1/6 속도.
     func scrub(dx: CGFloat, shift: Bool, time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         gestureActivity()
-        activity += 1
+        if !swipeStrip { swipeStrip = true; swipeStripFaded = false }      // 스와이프 시작: 가운데 키프레임 줄 (아래쪽 판은 띄우지 않는다)
         pausePlayback()
         if Date().timeIntervalSince(lastScrub) > 0.4 { scrubTime = currentSeconds(); scrubSpeed = 0; lastScrubEvent = 0 }
         lastScrub = Date()
@@ -1215,7 +1216,37 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         let i = idx(at: scrubTime)
         if i == lastFrame { return }
         lastFrame = i
+        swipeFrameChanged()
         present(i, dir: dx > 0 ? 1 : (dx < 0 ? -1 : dir))
+    }
+
+    // MARK: 스와이프 중 가운데 키프레임 줄
+    // 프레임이 계속 바뀌는 상태가 디바운스(gestureQuiet)보다 길어지면 그 시간에 걸쳐 투명해지고,
+    // 손가락은 그대로인데 프레임 변화가 디바운스만큼 멈추면 같은 시간에 걸쳐 다시 보인다. 제스처가 끝나면 사라진다.
+    @Published var swipeStrip = false
+    @Published var swipeStripFaded = false
+    private var changeRunStart: Double?
+    private var stillTimer: Timer?
+    private func swipeFrameChanged() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if changeRunStart == nil { changeRunStart = now }
+        if !swipeStripFaded, now - changeRunStart! >= Self.gestureQuiet {
+            withAnimation(.linear(duration: Self.gestureQuiet)) { swipeStripFaded = true }
+        }
+        stillTimer?.invalidate()
+        stillTimer = Timer.scheduledTimer(withTimeInterval: Self.gestureQuiet, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.changeRunStart = nil
+                if self.swipeStripFaded { withAnimation(.linear(duration: Self.gestureQuiet)) { self.swipeStripFaded = false } }
+            }
+        }
+    }
+    private func endSwipeStrip() {
+        stillTimer?.invalidate(); stillTimer = nil; changeRunStart = nil
+        guard swipeStrip else { return }
+        withAnimation(.easeOut(duration: Self.gestureQuiet)) { swipeStrip = false }
+        swipeStripFaded = false
     }
 }
 
@@ -1291,6 +1322,11 @@ struct VideoDetail: View {
             .frame(width: g.size.width, height: g.size.height)
             .zoomable($zoom)
             .overlay(alignment: .bottom) { sheet.opacity(controls ? 1 : 0).allowsHitTesting(controls) }
+            .overlay(alignment: .center) {      // 스와이프 중: 가운데 반투명 키프레임 줄
+                if m.swipeStrip, !nearBottom {
+                    CenterKeyframeStrip(m: m).opacity(m.swipeStripFaded ? 0 : 1).allowsHitTesting(false).transition(.opacity)
+                }
+            }
             .animation(.easeOut(duration: 0.18), value: controls)
             .contentShape(Rectangle())
             .onContinuousHover { phase in
@@ -1335,6 +1371,26 @@ struct VideoDetail: View {
         }
         .onScrollX(enabled: over) { dx, shift, t in m.scrub(dx: dx, shift: shift, time: t) }
         .onDisappear { m.player.pause() }
+    }
+}
+
+/// 스와이프 중 화면 가운데에 뜨는 키프레임 줄 (조작 불가, 지금 키프레임이 가운데)
+struct CenterKeyframeStrip: View {
+    @ObservedObject var m: VideoModel
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 4) {
+                    ForEach(Array(m.keyframes.enumerated()), id: \.offset) { i, t in KeyframeCell(m: m, index: i, time: t).id(i) }
+                }.padding(.horizontal, 8)
+            }
+            .frame(height: 118)
+            .onAppear { if m.shown >= 0 { proxy.scrollTo(m.shown, anchor: .center) } }
+            .onChange(of: m.shown) { _, c in if c >= 0 { proxy.scrollTo(c, anchor: .center) } }
+        }
+        .padding(.vertical, 6)
+        .background(.black.opacity(0.35))
+        .environment(\.colorScheme, .dark)
     }
 }
 
