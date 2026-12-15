@@ -1230,10 +1230,20 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     // MARK: bullet time — 손가락을 댄 채 실제 재생(1×)보다 느리게 탐색하는 상태. 탐색 바 손잡이가 커지고 가운데 키프레임 줄은 숨는다.
     // 들어감: 손가락이 닿은 상태에서 탐색 속도 < bulletEnter 가 디바운스(gestureQuiet) 동안 유지 (Shift 정밀 탐색은 바로)
     // 나옴: 탐색 속도 > bulletExit (히스테리시스: 기준 근처에서 깜빡이지 않게), 또는 손을 뗌 (관성 구간은 bullet time 이 아니다)
-    // 기준값: 1× 는 거의 멈춘 손가락(약 30pt/초)이라 너무 엄격했다. 스와이프 곡선이 눈에 띄게 촘촘해지는 구간(이득이 하위 25%)이
-    // 약 10× 라서 8× 로 들어가고 10× 로 나온다. 설정 키: scrub.bulletEnter / scrub.bulletExit
-    static var bulletEnter: Double { let v = UserDefaults.standard.double(forKey: "scrub.bulletEnter"); return v > 0 ? v : 8 }
-    static var bulletExit: Double { let v = UserDefaults.standard.double(forKey: "scrub.bulletExit"); return v > 0 ? v : 10 }
+    // 기준은 영상마다 그 영상의 스와이프 곡선에서 구한다 (곡선의 하한이 프레임레이트로 정해지므로 고정 배속은 영상마다 의미가 달라진다):
+    // 이득이 가능한 범위의 하위 bulletEnterFraction(25%)이 되는 손가락 속도에서의 탐색 속도로 들어가고, 하위 35% 에서 나온다.
+    // 설정 키: scrub.bulletEnterFraction / scrub.bulletExitFraction
+    static var bulletEnterFraction: Double { let v = UserDefaults.standard.double(forKey: "scrub.bulletEnterFraction"); return v > 0 ? v : 0.25 }
+    static var bulletExitFraction: Double { let v = UserDefaults.standard.double(forKey: "scrub.bulletExitFraction"); return v > 0 ? v : 0.35 }
+    /// 곡선 위치 q(0 = 가장 느림 … 1 = 기준 이득)에 해당하는 탐색 속도 (영상 초 / 실제 초)
+    private func bulletRate(_ q: Double) -> Double {
+        let floor = ScrubSettings.slowFactor(frameDur: frameDur)
+        // 이득 = floor + (1 − floor)·(1 − e^−(v/v0)^p) → (1 − e^−x) = q 인 손가락 속도 v
+        let v = ScrubSettings.curveSpeed * pow(-log(1 - min(max(q, 0.001), 0.999)), 1 / ScrubSettings.curveExponent)
+        return v * ScrubSettings.secondsPerPoint * (floor + (1 - floor) * q)
+    }
+    var bulletEnter: Double { bulletRate(Self.bulletEnterFraction) }
+    var bulletExit: Double { bulletRate(Self.bulletExitFraction) }
     @Published var bulletTime = false
     private var mediaRate = 0.0              // 탐색 속도: 영상 초 / 실제 초 (평활)
     private var belowSince: Double?
@@ -1243,8 +1253,8 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         var on = bulletTime
         if !TrackpadContact.fingersDown { on = false; belowSince = nil }
         else if shift { on = true }
-        else if on { if mediaRate > Self.bulletExit { on = false; belowSince = nil } }
-        else if mediaRate < Self.bulletEnter {
+        else if on { if mediaRate > bulletExit { on = false; belowSince = nil } }
+        else if mediaRate < bulletEnter {
             if belowSince == nil { belowSince = now }
             if now - belowSince! >= Self.gestureQuiet { on = true }
         } else { belowSince = nil }
