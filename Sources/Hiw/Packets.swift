@@ -49,11 +49,13 @@ protocol VideoPacketSource: AnyObject {
     func limitReads(seconds: Double)
     func unlimitReads()
     var timedOut: Bool { get }
+    /// 탐색이 정확한가 (색인 없이 빠르게 연 입력이면 false → 탐색이 앞쪽에 내려앉아 앞에서부터 읽게 된다)
+    var preciseSeek: Bool { get }
 }
 
 /// 공급자 열기. 지금은 FFmpeg 하나 (장차: Zig 파서 → 실패하면 FFmpeg).
-func openVideoSource(_ url: URL) throws -> VideoPacketSource {
-    try FFPacketSource(url)
+func openVideoSource(_ url: URL, timeout: Double? = FFDeadline.seconds) throws -> VideoPacketSource {
+    try FFPacketSource(url, timeout: timeout)
 }
 
 // MARK: - FFmpeg 공급자
@@ -65,8 +67,8 @@ final class FFPacketSource: VideoPacketSource {
     private var packet: UnsafeMutablePointer<AVPacket>? = av_packet_alloc()
     let info: VideoStreamInfo
 
-    init(_ url: URL) throws {
-        input = try FFInput(url)
+    init(_ url: URL, timeout: Double? = FFDeadline.seconds) throws {
+        input = try FFInput(url, timeout: timeout)
         guard let v = input.best(AVMEDIA_TYPE_VIDEO) else { throw FFError("영상 스트림이 없습니다") }
         input.only(v); stream = v
         tb = input.timeBase(v)
@@ -115,6 +117,7 @@ final class FFPacketSource: VideoPacketSource {
     func limitReads(seconds: Double) { input.deadline.arm(seconds) }
     func unlimitReads() { input.deadline.disarm() }
     var timedOut: Bool { input.deadline.expired }
+    var preciseSeek: Bool { !input.fast }
 
     /// 디스플레이 행렬 → 시계 방향 회전각
     static func rotation(_ s: UnsafeMutablePointer<AVStream>) -> Int {
@@ -212,8 +215,8 @@ final class SoftwareVideoReader {
     let decoder: SoftwareVideoDecoder
     let scaler: FFScaler
 
-    init(url: URL, maxWidth: Int) throws {
-        source = try openVideoSource(url)
+    init(url: URL, maxWidth: Int, openTimeout: Double? = FFDeadline.seconds) throws {
+        source = try openVideoSource(url, timeout: openTimeout)
         decoder = try SoftwareVideoDecoder(source.info)
         scaler = FFScaler(sourceWidth: source.info.width, sourceHeight: source.info.height, rotation: source.info.rotation, maxWidth: maxWidth)
     }

@@ -29,6 +29,8 @@ final class FFAudioPlayer: @unchecked Sendable {
 
     var time: Double { sync.currentTime().seconds }
 
+    func setVolume(_ v: Float, muted: Bool) { renderer.volume = v; renderer.isMuted = muted }
+
     func play(from t: Double) {
         pause()
         isPlaying = true
@@ -39,6 +41,9 @@ final class FFAudioPlayer: @unchecked Sendable {
                 let g = generation
                 renderer.flush()
                 pcm = FFPCM()
+                // 색인 없이 열었던 입력은 색인이 준비되면 다시 연다 (그 전에는 탐색이 앞쪽에 내려앉아 앞에서부터 읽는다)
+                if let i = input, i.fast, !SlowOpen.contains(url), let n = try? FFInput(url), let a = n.best(AVMEDIA_TYPE_AUDIO),
+                   let d = try? FFDecoder(n, stream: a) { n.only(a); input = n; decoder = d }
                 decoder?.seek(to: max(t - 0.1, 0))      // 코덱 프리롤
                 startAt = t
                 renderer.requestMediaDataWhenReady(on: queue) { [weak self] in self?.feed(g) }

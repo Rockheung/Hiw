@@ -63,17 +63,20 @@ final class ThumbCache: @unchecked Sendable {
 
 enum Keyframes {
     /// 압축 샘플의 sync 플래그만 읽어 키프레임 PTS 수집 — 디코딩 없음.
-    static func times(of asset: AVAsset) async throws -> (times: [CMTime], invalid: Int) {
+    /// 재생을 막지 않도록 뒤에서 돌리고, 모은 만큼을 progress 로 조금씩 알린다 (인덱스가 없는 큰 파일도 시간 제한 없이 끝까지).
+    /// 작업(Task)이 취소되면 중단하고 CancellationError 를 던진다.
+    static func times(of asset: AVAsset, progress: (@Sendable ([CMTime]) async -> Void)? = nil) async throws -> (times: [CMTime], invalid: Int) {
         guard let track = try await asset.loadTracks(withMediaType: .video).first else { return ([], 0) }
+        let segs = (try? await track.load(.segments)) ?? []
         let reader = try AVAssetReader(asset: asset)
         let out = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
         out.alwaysCopiesSampleData = false
         reader.add(out)
         guard reader.startReading() else { throw reader.error ?? CocoaError(.fileReadUnknown) }
         var result: [CMTime] = []; var invalid = 0
-        let started = Date()      // 인덱스가 없는 큰 파일은 전부 훑으면 오래 걸린다 → 시간 제한 (넘으면 건너뜀)
+        var lastReport = Date()
         while let sb = out.copyNextSampleBuffer() {
-            if Date().timeIntervalSince(started) > FFDeadline.seconds { reader.cancelReading(); throw FFSkip() }
+            if Task.isCancelled { reader.cancelReading(); throw CancellationError() }
             let a = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]]
             let att = a?.first
             // 속성이 없는 샘플(스트림 마지막 등)이나 다른 프레임에 의존하는 샘플은 키프레임이 아니다.
@@ -82,9 +85,18 @@ enum Keyframes {
                 || ((att?[kCMSampleAttachmentKey_DependsOnOthers] as? Bool) ?? false)
             let pts = CMSampleBufferGetPresentationTimeStamp(sb)
             if !notSync { if pts.isNumeric { result.append(pts) } else { invalid += 1 } }
+            if let progress, Date().timeIntervalSince(lastReport) > 0.5 {
+                lastReport = Date()
+                await progress(finish(result, segs))
+            }
         }
-        // 미디어 시간 → 재생 타임라인(편집 목록 반영). 편집 목록 없으면 그대로.
-        let segs = (try? await track.load(.segments)) ?? []
+        if reader.status == .failed, result.isEmpty { throw reader.error ?? CocoaError(.fileReadUnknown) }
+        return (finish(result, segs), invalid)
+    }
+
+    /// 미디어 시간 → 재생 타임라인(편집 목록 반영) 후 정렬·중복 제거.
+    private static func finish(_ raw: [CMTime], _ segs: [AVAssetTrackSegment]) -> [CMTime] {
+        var result = raw
         if !segs.isEmpty {
             result = result.compactMap { pts in
                 for seg in segs where !seg.isEmpty {
@@ -99,7 +111,7 @@ enum Keyframes {
         }
         var uniq: [CMTime] = []
         for t in result.sorted() where uniq.last.map({ t.seconds - $0.seconds > 0.0005 }) ?? true { uniq.append(t) }
-        return (uniq, invalid)
+        return uniq
     }
 
     /// 키프레임 썸네일 스트림. 캐시 히트는 즉시, 미스는 병렬 디코딩.

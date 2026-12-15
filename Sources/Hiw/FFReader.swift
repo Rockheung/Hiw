@@ -35,12 +35,36 @@ struct FFSkip: LocalizedError {
     let errorDescription: String? = "인덱스가 없거나 분석이 오래 걸리는 영상이라 분석을 건너뜁니다"
 }
 
+/// 여는 데 오래 걸리는 파일 (네트워크 저장소의 조각난 mp4 등: 여는 순간 조각 색인 수천 개를 찾아다닌다).
+/// 전체 색인을 뒤에서 한 번 읽는 동안(저장소 캐시가 데워질 때까지)은 색인 없이 빠르게 연다 — 앞에서부터는 정확히 읽히고, 탐색만 부정확하다.
+enum SlowOpen {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var urls: Set<String> = []
+    static func contains(_ u: URL) -> Bool { lock.lock(); defer { lock.unlock() }; return urls.contains(u.path) }
+    /// 표시하고, 뒤에서 색인을 끝까지 읽어 캐시를 데운 뒤 표시를 지운다. done 은 임의 스레드에서.
+    static func warm(_ u: URL, done: @escaping @Sendable () -> Void) {
+        lock.lock(); let fresh = urls.insert(u.path).inserted; lock.unlock()
+        guard fresh else { return }
+        Thread.detachNewThread {
+            Thread.sleep(forTimeInterval: 2)      // 첫 화면·소리가 먼저 저장소를 쓰도록
+            _ = try? FFInput(u, timeout: nil, fast: false)
+            lock.lock(); urls.remove(u.path); lock.unlock()
+            done()
+        }
+    }
+}
+
 /// 열린 컨테이너 (demuxer). 스레드 하나에서만 사용한다.
 class FFInput {
     var fmt: UnsafeMutablePointer<AVFormatContext>?
     let deadline = FFDeadline()
+    /// 색인 없이 연 입력 (SlowOpen) — 탐색이 정확하지 않다
+    let fast: Bool
 
-    init(_ url: URL) throws {
+    /// timeout: 열기+분석 제한 (nil 이면 제한 없음). fast: 색인 무시 (기본: SlowOpen 에 있으면)
+    init(_ url: URL, timeout: Double? = FFDeadline.seconds, fast: Bool? = nil) throws {
+        self.fast = fast ?? SlowOpen.contains(url)
+        if let timeout { deadline.arm(timeout) } else { deadline.disarm() }
         var f = avformat_alloc_context()
         // 시간이 지나면 읽기를 중단시키는 콜백 (open / find_stream_info / read_frame 모두에 적용)
         f!.pointee.interrupt_callback = AVIOInterruptCB(callback: { ctx in
@@ -49,6 +73,7 @@ class FFInput {
         var opts: OpaquePointer?
         av_dict_set(&opts, "probesize", FFDeadline.probeBytes, 0)
         av_dict_set(&opts, "analyzeduration", FFDeadline.probeMicros, 0)
+        if self.fast { av_dict_set(&opts, "fflags", "+ignidx", 0) }
         var rc = avformat_open_input(&f, url.path, nil, &opts)
         av_dict_free(&opts)
         guard rc >= 0, f != nil else { throw deadline.expired ? FFSkip() : FFError("파일을 열지 못했습니다", rc) }

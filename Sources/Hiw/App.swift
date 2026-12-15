@@ -69,26 +69,77 @@ enum WindowZoom {
     }
 }
 
-/// 영상 영역 위에서의 핀치를 전달하고 소비한다. handler(배율 변화량, 창 좌표의 위치, 창)
+/// 영상 영역 위에서의 핀치를 전달하고 소비한다. handler(배율 변화량, 제스처 단계, 창 좌표의 위치, 창)
 struct MagnifyModifier: ViewModifier {
     let enabled: Bool
-    let handler: (CGFloat, NSPoint, NSWindow) -> Void
+    let handler: (CGFloat, NSEvent.Phase, NSPoint, NSWindow) -> Void
     @State private var monitor: Any?
     @State private var on = HandlerBox<Bool>(true)
-    @State private var box = HandlerBox<(CGFloat, NSPoint, NSWindow) -> Void>({ _, _, _ in })
+    @State private var box = HandlerBox<(CGFloat, NSEvent.Phase, NSPoint, NSWindow) -> Void>({ _, _, _, _ in })
+    @State private var pan = PinchPan()
+    @State private var touchMonitor: Any?
     func body(content: Content) -> some View {
         on.f = enabled; box.f = handler
         return content
             .onAppear {
+                for w in NSApp.windows { w.contentView?.allowedTouchTypes.insert(.indirect) }      // 첫 핀치부터 손가락 위치를 받도록
+                // 손가락 위치는 핀치 이벤트가 아니라 함께 오는 제스처(터치) 이벤트에 실린다
+                touchMonitor = NSEvent.addLocalMonitorForEvents(matching: .gesture) { e in
+                    MainActor.assumeIsolated { if on.f { pan.touches(e) } }
+                    return e
+                }
                 monitor = NSEvent.addLocalMonitorForEvents(matching: .magnify) { e in
                     guard on.f, let w = e.window else { return e }
-                    box.f(e.magnification, e.locationInWindow, w)
+                    box.f(e.magnification, e.phase, e.locationInWindow, w)
+                    MainActor.assumeIsolated { TrackpadContact.observeMagnify(e); pan.pinch(e) }
                     return nil
                 }
             }
-            .onDisappear { if let m = monitor { NSEvent.removeMonitor(m); monitor = nil } }
+            .onDisappear {
+                if let m = monitor { NSEvent.removeMonitor(m); monitor = nil }
+                if let m = touchMonitor { NSEvent.removeMonitor(m); touchMonitor = nil }
+            }
     }
 }
+/// 핀치를 이어 가며 손가락을 옮기는 동작 → 확대된 화면을 옮긴다 (지도·사진 앱처럼).
+/// macOS 는 손을 뗄 때까지 제스처 전체를 핀치로 보고 스크롤 이벤트를 보내지 않으며, 핀치 이벤트에는 손가락 위치도 없다
+/// → 함께 오는 제스처(터치) 이벤트에서 두 손가락 중심의 이동을 읽어 보낸다 (.hiwPinchPan, 트랙패드 크기 대비 비율).
+@MainActor final class PinchPan {
+    static let start: CGFloat = 8          // 중심이 이만큼(트랙패드 pt) 움직이면 이동으로 본다 (핀치 중 흔들림과 구분)
+    private var last: CGPoint?
+    private var moved: CGFloat = 0
+    private var panning = false
+
+    private var pinching = false
+
+    /// 핀치 시작·끝 (핀치 중일 때만 손가락 움직임을 탐색으로 본다)
+    func pinch(_ e: NSEvent) {
+        if e.phase.contains(.began) || e.phase.contains(.mayBegin) { pinching = true; last = nil; moved = 0; panning = false }
+        if e.phase.contains(.changed) { pinching = true }
+        if e.phase.contains(.ended) || e.phase.contains(.cancelled) { pinching = false; last = nil; moved = 0; panning = false }
+    }
+
+    /// 제스처(터치) 이벤트: 두 손가락 중심의 이동
+    func touches(_ e: NSEvent) {
+        guard pinching else { return }
+        let ts = e.touches(matching: .touching, in: nil)
+        guard ts.count >= 2 else { last = nil; return }
+        let n = CGFloat(ts.count)
+        let c = CGPoint(x: ts.reduce(0) { $0 + $1.normalizedPosition.x } / n, y: ts.reduce(0) { $0 + $1.normalizedPosition.y } / n)
+        defer { last = c }
+        guard let l = last else { return }
+        let d = CGVector(dx: c.x - l.x, dy: c.y - l.y)        // 트랙패드 크기 대비 (오른쪽·위가 +)
+        if !panning {
+            let size = ts.first!.deviceSize
+            moved += hypot(d.dx * size.width, d.dy * size.height)
+            if moved < Self.start { return }
+            panning = true
+        }
+        NotificationCenter.default.post(name: .hiwPinchPan, object: nil, userInfo: ["dx": d.dx, "dy": d.dy])
+    }
+}
+extension Notification.Name { static let hiwPinchPan = Notification.Name("hiw.pinchPan") }
+
 extension View {
-    func onMagnify(enabled: Bool = true, _ h: @escaping (CGFloat, NSPoint, NSWindow) -> Void) -> some View { modifier(MagnifyModifier(enabled: enabled, handler: h)) }
+    func onMagnify(enabled: Bool = true, _ h: @escaping (CGFloat, NSEvent.Phase, NSPoint, NSWindow) -> Void) -> some View { modifier(MagnifyModifier(enabled: enabled, handler: h)) }
 }

@@ -30,6 +30,7 @@ func scan(_ urls: [URL], deep: Bool = true) -> [MediaItem] {
 struct ContentView: View {
     @State private var items: [MediaItem] = []
     @State private var opened: MediaItem?
+    @State private var picked = false         // 끌어다 놓은 파일들만 보이는 중 (폴더 전체가 아님)
     @State private var showURI = false
     @State private var uri = ""
     @State private var error: String?
@@ -40,22 +41,63 @@ struct ContentView: View {
     @AppStorage("open.restoreLast") private var restoreLast = true
     @AppStorage("open.last") private var lastLocation = ""
 
-    @AppStorage("playerOnRight") private var playerOnRight = false
+    @AppStorage("playerOnRight") private var playerOnRight = false      // 이전 설정 (목록 위치의 기본값으로만 읽는다)
+    @AppStorage("grid.edge") private var gridEdgeRaw = ""
+    @AppStorage("grid.extent") private var gridExtent: Double = -1      // 가장자리 목록의 폭/높이. -1: 자동
+    @AppStorage("grid.collapsed") private var gridCollapsed = false
+    @AppStorage("grid.handleX") private var handleX: Double = 0.97      // 접힌 버튼 위치 (창 크기 대비 0…1)
+    @AppStorage("grid.handleY") private var handleY: Double = 0.5
+    @State private var panelOffset = CGSize.zero        // 가운데 패널을 끌어 옮긴 양
+    @State private var dragBase: CGFloat?                // 경계선 끌기 시작 시점의 목록 크기
+    @State private var panelBase: CGSize?
     @State private var fill = false
-    private static let minGrid: CGFloat = 172
+    private static let spring = Animation.spring(response: 0.38, dampingFraction: 0.86)
 
-    private func player(side: CGFloat) -> some View {
+    private var gridEdge: GridEdge { GridEdge(rawValue: gridEdgeRaw) ?? (playerOnRight ? .leading : .trailing) }
+    private func layout(_ size: CGSize) -> GridLayout {
+        GridLayout(size: size, edge: gridEdge, extent: gridExtent < 0 ? nil : gridExtent, collapsed: gridCollapsed, panelOffset: panelOffset)
+    }
+    /// 지금 보고 있는 위치 (목록 맨 위에 표시)
+    private var location: String? {
+        if !lastLocation.isEmpty, items.isEmpty || items.allSatisfy({ $0.url.path.hasPrefix(lastLocation + "/") }) { return lastLocation }
+        return commonFolder(items.map(\.url))
+    }
+
+    private func player(_ r: CGRect) -> some View {
         ZStack {
             Color.black
             if let m = opened {
-                PlayerPane(item: m, items: items, fill: fill, underTrafficLights: !playerOnRight, onNav: { opened = $0 })
+                PlayerPane(item: m, items: items, fill: fill, underTrafficLights: r.minX < 1 && r.minY < 1, onNav: { opened = $0 })
             }
         }
-        .frame(width: side).frame(maxHeight: .infinity)
+        .frame(width: max(r.width, 0), height: max(r.height, 0))
         .clipped()
+        .onDrop(of: [.fileURL], isTargeted: nil) { dropped($0, play: true) }      // 영상 영역에 놓으면 바로 재생
+        .position(x: r.midX, y: r.midY)
     }
 
-    private var grid: some View {
+    private func grid(underLights: Bool, panel: Bool, size: CGSize) -> some View {
+        VStack(spacing: 0) {
+            LocationBar(path: location, leadingInset: underLights ? 78 : 10,
+                        picked: picked ? items.count : nil,
+                        onLoadAll: { if let l = location { loadAll(l) } },
+                        onCollapse: opened != nil ? { collapseGrid(size) } : nil)
+                .background(panel ? Color.black.opacity(0.25) : .clear)
+                .gesture(panel ? DragGesture(coordinateSpace: .named("root"))      // 가운데 패널: 위쪽 막대를 끌어 옮긴다
+                    .onChanged { v in
+                        if panelBase == nil { panelBase = panelOffset }
+                        let l = layout(size), p = l.panelSize
+                        let mx = max(0, (size.width - p.width) / 2), my = max(0, (size.height - p.height) / 2)
+                        panelOffset = CGSize(width: min(max(panelBase!.width + v.translation.width, -mx), mx),
+                                             height: min(max(panelBase!.height + v.translation.height, -my), my))
+                    }
+                    .onEnded { _ in panelBase = nil } : nil)
+            Divider()
+            gridBody
+        }
+    }
+
+    private var gridBody: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 6)], spacing: 6) {
@@ -68,7 +110,7 @@ struct ContentView: View {
                             .onTapGesture { selected = it.url; opened = it }
                             .id(it.id)
                     }
-                }.padding(6).padding(.top, opened == nil || playerOnRight ? 24 : 0)      // 목록이 왼쪽 끝이면 창 버튼 자리를 비운다
+                }.padding(6)
             }
             .background(Color.black.opacity(hovered != nil ? 0.3 : 0))      // 칸 사이·바탕도 함께 어둡게
             .animation(.easeOut(duration: GridCell.zoomDuration), value: hovered)
@@ -76,7 +118,6 @@ struct ContentView: View {
             .onChange(of: selected) { _, s in if let s { withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(s) } } }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .windowBackgroundColor))
         .overlay {
             if items.isEmpty {
                 VStack(spacing: 12) {
@@ -87,17 +128,83 @@ struct ContentView: View {
         }
     }
 
+    // MARK: 목록 접기·펼치기
+    private func collapseGrid(_ size: CGSize) {
+        guard opened != nil else { return }
+        // 버튼은 목록이 있던 변의 가운데(가운데 패널이었으면 패널 자리)에 둔다
+        let e = gridEdge
+        let mid: CGPoint = switch e {
+        case .leading: CGPoint(x: 0, y: size.height / 2)
+        case .trailing: CGPoint(x: size.width, y: size.height / 2)
+        case .top: CGPoint(x: size.width / 2, y: 0)
+        case .bottom: CGPoint(x: size.width / 2, y: size.height)
+        case .center: CGPoint(x: size.width / 2, y: size.height / 2)
+        }
+        let p = GridLayout.snap(mid, to: e, in: size)
+        handleX = p.x / max(size.width, 1); handleY = p.y / max(size.height, 1)
+        withAnimation(Self.spring) { gridCollapsed = true }
+    }
+    private func expandGrid(at edge: GridEdge) {
+        // 붙을 곳을 먼저 정하고(접힌 상태로 그쪽 변·가운데에 놓임) 다음 틀에서 펼친다 → 그 자리에서 커지며 열린다
+        var t = Transaction(); t.disablesAnimations = true
+        withTransaction(t) { gridEdgeRaw = edge.rawValue; if edge == .center { panelOffset = .zero } }
+        DispatchQueue.main.async { withAnimation(Self.spring) { gridCollapsed = false } }
+    }
+    private func toggleGrid(_ size: CGSize) {
+        if gridCollapsed { expandGrid(at: gridEdge) } else { collapseGrid(size) }
+    }
+
     var body: some View {
         GeometryReader { g in
-            // 영상 영역은 창 높이만큼의 정사각형. 창이 좁으면 목록 한 칸 폭을 남기고 줄인다.
-            let side = max(0, min(g.size.height, g.size.width - Self.minGrid))
-            let _ = updateGridWidth(g.size.width - (opened != nil ? side : 0))
-            HStack(spacing: 0) {
+            let L = layout(g.size)
+            let full = opened == nil
+            let gr = full ? CGRect(origin: .zero, size: g.size) : L.grid
+            let panel = !full && gridEdge == .center
+            let _ = updateGridWidth(gr.width)
+            let _ = updateSize(g.size)
+            ZStack(alignment: .topLeading) {
                 // 처음엔 목록만. 항목을 클릭하면 영상 영역이 나타난다.
-                if opened != nil, !playerOnRight { player(side: side) }
-                grid
-                if opened != nil, playerOnRight { player(side: side) }
+                if !full { player(L.player) }
+                if !full, L.docked {
+                    let d = L.divider
+                    let sign: CGFloat = gridEdge == .leading || gridEdge == .top ? 1 : -1
+                    GridDivider(horizontal: gridEdge.horizontal,
+                                onDrag: { delta in
+                                    if dragBase == nil { dragBase = L.dockedExtent }
+                                    gridExtent = Double(dragBase! + delta * sign)
+                                },
+                                onEnd: { dragBase = nil; gridExtent = Double(layout(g.size).dockedExtent) },
+                                onCollapse: { collapseGrid(g.size) })
+                        .frame(width: d.width, height: d.height).position(x: d.midX, y: d.midY)
+                }
+                grid(underLights: !panel && gr.minX < 1 && gr.minY < 1, panel: panel, size: g.size)
+                    .frame(width: max(panel ? L.panelSize.width : gr.width, 0), height: max(panel ? L.panelSize.height : gr.height, 0))
+                    .background(Color(nsColor: .windowBackgroundColor))
+                    .clipShape(RoundedRectangle(cornerRadius: panel ? 12 : 0))
+                    .overlay { if panel { RoundedRectangle(cornerRadius: 12).stroke(.white.opacity(0.15)) } }
+                    .shadow(color: .black.opacity(panel ? 0.5 : 0), radius: 20, y: 6)
+                    // 가운데 패널은 크기를 고정한 채 배율로 작게↔크게 (내용이 다시 배치되지 않게)
+                    .scaleEffect(panel ? gr.width / max(L.panelSize.width, 1) : 1)
+                    .frame(width: max(gr.width, 0), height: max(gr.height, 0))
+                    .position(x: gr.midX, y: gr.midY)
+                    .opacity(!full && gridCollapsed ? 0 : 1)
+                    .allowsHitTesting(full || !gridCollapsed)
+                if !full, gridCollapsed {
+                    GridHandle(position: CGPoint(x: handleX * g.size.width, y: handleY * g.size.height), size: g.size,
+                               onMove: { p in handleX = p.x / g.size.width; handleY = p.y / g.size.height },
+                               onDrop: { p in
+                                   let z = GridLayout.zone(for: p, in: g.size)
+                                   let s = GridLayout.snap(p, to: z, in: g.size)
+                                   withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
+                                       handleX = s.x / g.size.width; handleY = s.y / g.size.height
+                                   }
+                                   var t = Transaction(); t.disablesAnimations = true
+                                   withTransaction(t) { gridEdgeRaw = z.rawValue; panelOffset = .zero }
+                               },
+                               onOpen: { expandGrid(at: GridLayout.zone(for: CGPoint(x: handleX * g.size.width, y: handleY * g.size.height), in: g.size)) })
+                }
             }
+            .coordinateSpace(name: "root")
         }
         .ignoresSafeArea()
         .frame(minWidth: 800, minHeight: 400)
@@ -113,31 +220,22 @@ struct ContentView: View {
                 let u = URL(fileURLWithPath: lastLocation)
                 var dir: ObjCBool = false
                 FileManager.default.fileExists(atPath: u.path, isDirectory: &dir)
-                items = scan([u]); opened = nil
+                items = scan([u]); opened = nil; picked = false
             }
         }
         .onChange(of: requests.pending) { _, urls in
             guard !urls.isEmpty else { return }
             openFiles(urls); requests.pending = []
         }
-        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
-            Task {
-                var urls: [URL] = []
-                for p in providers {
-                    if let d = try? await p.loadItem(forTypeIdentifier: "public.file-url") as? Data,
-                       let u = URL(dataRepresentation: d, relativeTo: nil) { urls.append(u) }
-                }
-                items = scan(urls); opened = nil
-            }
-            return true
-        }
+        .onDrop(of: [.fileURL], isTargeted: nil) { dropped($0, play: false) }
         .onCommand { c in
             switch c {
             case .open: open()
             case .openURI: showURI = true
             case .closePlayer: opened = nil
             case .toggleFill: fill.toggle()
-            case .swapSide: playerOnRight.toggle()
+            case .swapSide: withAnimation(Self.spring) { gridEdgeRaw = gridEdge.opposite.rawValue }
+            case .toggleGrid: toggleGrid(windowSize)
             default: break
             }
         }
@@ -145,7 +243,8 @@ struct ContentView: View {
             guard mods.intersection([.command, .control, .option, .shift]).isEmpty else { return false }
             switch code {
             case 53 where opened != nil: opened = nil      // Esc: 영상 영역 닫기 (목록 전체 화면)
-            case 1: playerOnRight.toggle()      // S: 영상 영역 좌우 바꾸기
+            case 1: withAnimation(Self.spring) { gridEdgeRaw = gridEdge.opposite.rawValue }      // S: 목록을 반대쪽으로
+            case 5 where opened != nil: toggleGrid(windowSize)      // G: 목록 접기·펼치기
             case 6: fill.toggle()               // Z: 전체 보기 ↔ 가득 채우기
             // 목록만 보일 때: 방향키로 선택, Return·space 로 열기
             case 123, 124, 125, 126 where opened == nil && !items.isEmpty: moveSelection(code)
@@ -163,8 +262,34 @@ struct ContentView: View {
     }
 
     /// 파일 하나: 그 폴더를 목록으로 보여 주고 그 파일을 연다 (이전/다음으로 이웃 파일 탐색). 여러 개·폴더: 그것들을 목록으로.
+    /// 끌어다 놓은 항목으로 목록을 바꾼다. 파일만 놓았으면 '폴더의 파일 N개' 상태. play 면 첫 항목을 바로 연다 (영상 영역에 놓았을 때).
+    private func dropped(_ providers: [NSItemProvider], play: Bool) -> Bool {
+        Task {
+            var urls: [URL] = []
+            for p in providers {
+                if let d = try? await p.loadItem(forTypeIdentifier: "public.file-url") as? Data,
+                   let u = URL(dataRepresentation: d, relativeTo: nil) { urls.append(u) }
+            }
+            let found = scan(urls)
+            guard !found.isEmpty else { return }
+            remember(urls)
+            items = found
+            picked = !urls.contains { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+            opened = play ? found.first : nil
+        }
+        return true
+    }
+
+    /// 폴더의 미디어 전체로 목록을 바꾼다 (하위 폴더 제외). 열려 있는 영상은 그대로 둔다.
+    private func loadAll(_ folder: String) {
+        let all = scan([URL(fileURLWithPath: folder)], deep: false)
+        guard !all.isEmpty else { return }
+        withAnimation(Self.spring) { items = all; picked = false }
+        if let o = opened { opened = all.first { $0.url.standardizedFileURL == o.url.standardizedFileURL } ?? o }
+    }
+
     func openFiles(_ urls: [URL]) {
-        remember(urls)
+        remember(urls); picked = false
         var dir: ObjCBool = false
         if urls.count == 1, FileManager.default.fileExists(atPath: urls[0].path, isDirectory: &dir), !dir.boolValue {
             let file = urls[0].standardizedFileURL
@@ -185,6 +310,10 @@ struct ContentView: View {
         lastLocation = (urls.count == 1 && !dir.boolValue ? u.deletingLastPathComponent() : u).path
     }
 
+    @State private var windowSize = CGSize(width: 800, height: 400)
+    private func updateSize(_ s: CGSize) {
+        if s != windowSize { DispatchQueue.main.async { windowSize = s } }
+    }
     private func updateGridWidth(_ w: CGFloat) {
         if abs(w - gridWidth) > 0.5 { DispatchQueue.main.async { gridWidth = w } }
     }
@@ -201,7 +330,7 @@ struct ContentView: View {
     func openURI() {
         let input = uri
         Task {
-            do { let u = try await URIResolver.resolve(input); remember([u]); items = scan([u]); opened = nil }
+            do { let u = try await URIResolver.resolve(input); remember([u]); items = scan([u]); opened = nil; picked = false }
             catch { self.error = error.localizedDescription }
         }
     }
@@ -209,7 +338,10 @@ struct ContentView: View {
     func open() {
         let p = NSOpenPanel()
         p.canChooseDirectories = true; p.canChooseFiles = true; p.allowsMultipleSelection = true
-        if p.runModal() == .OK { remember(p.urls); items = scan(p.urls); opened = nil }
+        if p.runModal() == .OK {
+            remember(p.urls); items = scan(p.urls); opened = nil
+            picked = !p.urls.contains { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+        }
     }
 }
 
@@ -342,6 +474,7 @@ struct GridCell: View {
                 if !hover, let badge {
                     chip(badge.spec, side: s, alignment: .topTrailing)      // 해상도 · 비트레이트
                     chip(badge.type, side: s, alignment: .topLeading)       // 형식 · 코덱
+                    if let len = badge.length { chip(len, side: s, alignment: .bottomLeading) }      // 재생 시간
                 }
             }
             .frame(width: s, height: s, alignment: .center)
@@ -400,31 +533,21 @@ struct HoverPlayer: NSViewRepresentable {
 // MARK: - Detail
 
 /// 영상 영역 안의 확대 상태. offset 은 영역 중심 기준 이동량.
-/// 창이 화면에 꽉 찬 지점의 '자석': 이 지점을 넘어가려면 핀치를 조금 더 해야 하고, 한 제스처 안에서는 한 번만 걸린다.
-/// 입력이 잠시(0.3초) 끊기면 다시 걸린다.
-struct PinchDetent {
-    static let threshold: CGFloat = 0.14       // 약 15% — ln(1.15)
-    static let quiet = 0.3
-    private(set) var held: CGFloat = 0
-    private(set) var released = false
-    private var last = Date.distantPast
-
-    /// 경계를 넘으려는 로그 배율을 넣으면, 실제로 넘어가도록 허용된 로그 배율을 돌려준다.
-    mutating func pass(_ d: CGFloat, now: Date = Date()) -> (value: CGFloat, justReleased: Bool) {
-        if now.timeIntervalSince(last) > Self.quiet { held = 0; released = false }
-        last = now
-        if released { return (d, false) }
-        held += d
-        if abs(held) < Self.threshold { return (0, false) }
-        released = true
-        let over = held > 0 ? held - Self.threshold : held + Self.threshold
-        return (over, true)
-    }
-    /// 경계에 머무는 중인가 (햅틱을 한 번만 주기 위한 용도)
-    mutating func touch(now: Date = Date()) {
-        if now.timeIntervalSince(last) > Self.quiet { held = 0; released = false }
+/// 핀치 한 사이클(손가락을 대고 뗄 때까지)에는 창 크기 조절과 영상 확대 중 하나만 한다. 사이클이 시작될 때 정한다:
+/// - 확대: 창을 더 키울 수 있으면 창만 (화면에 닿으면 거기서 멈춤), 이미 화면에 꽉 찼으면 영상 확대
+/// - 축소: 영상이 확대돼 있으면 영상만 (원래 크기에서 멈춤), 아니면 창 축소
+/// 한계에 닿으면 햅틱을 한 번 주고, 다음 동작은 손을 떼고 다시 핀치해야 시작된다.
+struct PinchCycle {
+    enum Mode { case window, content }
+    static let quiet = 0.3          // 단계 정보가 없는 입력은 이만큼 끊기면 새 사이클
+    var mode: Mode?
+    var hitLimit = false
+    private var last = 0.0
+    mutating func event(phase: NSEvent.Phase, now: Double = ProcessInfo.processInfo.systemUptime) {
+        if phase.contains(.began) || phase.contains(.mayBegin) || (phase.isEmpty && now - last > Self.quiet) { mode = nil; hitLimit = false }
         last = now
     }
+    mutating func end() { mode = nil; hitLimit = false }
 }
 
 struct ZoomState: Equatable {
@@ -432,16 +555,16 @@ struct ZoomState: Equatable {
     var offset: CGSize = .zero
 
     /// 점 c(영역 중심 기준)가 가리키는 영상 위치를 고정한 채 k 배 확대
-    mutating func zoom(by k: CGFloat, around c: CGPoint, side: CGFloat) {
+    mutating func zoom(by k: CGFloat, around c: CGPoint, area: CGSize) {
         scale *= k
         offset = CGSize(width: c.x - (c.x - offset.width) * k, height: c.y - (c.y - offset.height) * k)
-        clamp(side: side)
+        clamp(area: area)
     }
-    /// 확대한 영상이 영역을 벗어나 빈 곳이 보이지 않게
-    mutating func clamp(side: CGFloat) {
-        let limit = max(0, (scale - 1) * side / 2)
-        offset.width = min(max(offset.width, -limit), limit)
-        offset.height = min(max(offset.height, -limit), limit)
+    /// 확대한 영역이 화면을 벗어나 빈 곳이 보이지 않게 (가로·세로 따로)
+    mutating func clamp(area: CGSize) {
+        let lx = max(0, (scale - 1) * area.width / 2), ly = max(0, (scale - 1) * area.height / 2)
+        offset.width = min(max(offset.width, -lx), lx)
+        offset.height = min(max(offset.height, -ly), ly)
         if scale <= 1.0001 { scale = 1; offset = .zero }
     }
 }
@@ -461,7 +584,7 @@ struct ZoomModifier: ViewModifier {
                     zoom.offset = CGSize(width: zoom.offset.width + v.location.x - v.startLocation.x - zoomDragBase.width,
                                          height: zoom.offset.height + v.location.y - v.startLocation.y - zoomDragBase.height)
                     zoomDragBase = CGSize(width: v.location.x - v.startLocation.x, height: v.location.y - v.startLocation.y)
-                    zoom.clamp(side: min(g.size.width, g.size.height))
+                    zoom.clamp(area: g.size)
                 }.onEnded { _ in zoomDragBase = .zero }, including: zoom.scale > 1 ? .all : .subviews)
         }
     }
@@ -479,47 +602,36 @@ struct PlayerPane: View {
     @State private var over = false
     @State private var zoom = ZoomState()      // 영상 확대 (창이 화면 크기에 닿은 뒤)
     @State private var probe = HoverProbe.Box()
-    @State private var detent = PinchDetent()
+    @State private var cycle = PinchCycle()
     @State private var rotation = 0     // 시계 방향 90° 단위 (0...3), 보기 전용 — 파일은 바꾸지 않는다
 
     func rotate(_ d: Int) { rotation = (rotation + d + 4) % 4 }
 
     /// 핀치: 확대는 창을 화면 크기까지 키운 뒤 남는 만큼 영상을 커서 위치 중심으로 확대(영역 밖은 잘림, 최대 16384px).
     /// 축소는 반대 순서: 영상 확대를 먼저 되돌리고, 그다음 창을 줄인다.
-    private func pinch(_ m: CGFloat, at loc: NSPoint, window w: NSWindow) {
+    private func pinch(_ m: CGFloat, phase: NSEvent.Phase, at loc: NSPoint, window w: NSWindow) {
         guard let v = probe.view else { return }
+        cycle.event(phase: phase)
+        if phase.contains(.ended) || phase.contains(.cancelled) { cycle.end(); return }
+        guard m != 0 else { return }
         NotificationCenter.default.post(name: .hiwGesture, object: nil)      // 재생 중이면 멈췄다가 끝나면 이어서
         let side = max(min(v.bounds.width, v.bounds.height), 1)
         let p = v.convert(loc, from: nil)
         let c = CGPoint(x: p.x - v.bounds.midX, y: v.bounds.midY - p.y)       // 영역 중심 기준, 아래쪽이 +
-        func contentZoom(_ k: CGFloat) -> CGFloat {                            // 실제 적용된 배율을 돌려준다
+        let k = 1 + m
+        if cycle.mode == nil {
+            cycle.mode = k > 1 ? (windowAtMax(w) ? .content : .window) : (zoom.scale > 1.0001 ? .content : .window)
+        }
+        func limit() {          // 이 사이클의 한계: 한 번만 햅틱
+            if !cycle.hitLimit { cycle.hitLimit = true; NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
+        }
+        switch cycle.mode! {
+        case .window:
+            if abs(WindowZoom.apply(w, magnification: k - 1) - 1) < 0.0005 { limit() }          // 화면에 닿음 / 최소 크기
+        case .content:
             let before = zoom.scale
             let after = min(max(before * k, 1), 16384 / side)
-            if after != before { zoom.zoom(by: after / before, around: c, side: side) }
-            return after / before
-        }
-        func click() { NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
-        let k = 1 + m
-        if k >= 1 {
-            let grown = WindowZoom.apply(w, magnification: k - 1)
-            var leftover = k / max(grown, 1)                                         // 창이 못 키운 만큼
-            if zoom.scale <= 1.0001, leftover > 1.0001 {                              // 꽉 찬 지점: 자석
-                if detent.held == 0, !detent.released { click() }                // 꽉 찬 지점에 도달: 걸림
-                let r = detent.pass(log(leftover))
-                if r.justReleased { click() }
-                leftover = exp(r.value)
-            }
-            if leftover > 1.0001 { _ = contentZoom(leftover) }
-        } else {
-            let used = zoom.scale > 1 ? contentZoom(k) : 1                           // 영상 확대부터 되돌림
-            if zoom.scale <= 1.0001, used < 1 { detent.touch(); click() }            // 꽉 찬 지점에 도달: 걸림
-            var leftover = k / used
-            if leftover < 0.9999, windowAtMax(w) {
-                let r = detent.pass(log(leftover))
-                if r.justReleased { click() }
-                leftover = exp(r.value)
-            }
-            if leftover < 0.9999 { WindowZoom.apply(w, magnification: leftover - 1) }
+            if after != before { zoom.zoom(by: after / before, around: c, area: v.bounds.size) } else { limit() }      // 원래 크기 / 최대 확대
         }
     }
 
@@ -559,7 +671,15 @@ struct PlayerPane: View {
             go(code == 124 ? 1 : -1); return true
         }
         .onSwipe(enabled: !item.isVideo && over) { d in go(d) }
-        .onMagnify(enabled: over) { m, loc, w in pinch(m, at: loc, window: w) }
+        .onMagnify(enabled: over) { m, phase, loc, w in pinch(m, phase: phase, at: loc, window: w) }
+        // 핀치를 이어 가며 손가락을 옮기면 확대된 화면을 옮긴다 (확대돼 있을 때만). 트랙패드에서 움직인 비율만큼 영상 영역에서 움직인다.
+        .onReceive(NotificationCenter.default.publisher(for: .hiwPinchPan)) { n in
+            guard over, zoom.scale > 1, let v = probe.view,
+                  let dx = n.userInfo?["dx"] as? CGFloat, let dy = n.userInfo?["dy"] as? CGFloat else { return }
+            zoom.offset.width += dx * v.bounds.width
+            zoom.offset.height -= dy * v.bounds.height          // 트랙패드는 위가 +, 화면은 아래가 +
+            zoom.clamp(area: v.bounds.size)
+        }
         .onKey { code, mods in
             guard mods.isEmpty, code == 29 else { return false }        // 0: 확대 초기화
             zoom = ZoomState(); return true
@@ -614,10 +734,25 @@ struct ImageDetail: View {
 struct PlayerLayer: NSViewRepresentable {
     let player: AVPlayer
     let fill: Bool
+    /// 마우스 이벤트를 가져가지 않는다 (확대 중 끌어서 이동·탭 등은 SwiftUI 가 받는다)
+    final class PassThrough: AVPlayerView { override func hitTest(_ point: NSPoint) -> NSView? { nil } }
     func makeNSView(context: Context) -> AVPlayerView {
-        let v = AVPlayerView(); v.player = player; v.controlsStyle = .none; return v
+        let v = PassThrough(); v.player = player; v.controlsStyle = .none; return v
     }
     func updateNSView(_ v: AVPlayerView, context: Context) { v.videoGravity = fill ? .resizeAspectFill : .resizeAspect }
+}
+
+/// op 가 sec 초 안에 끝나면 그 결과, 아니면 nil (op 는 뒤에서 계속 돈다 — 취소를 따르지 않는 API 대비)
+private final class Once: @unchecked Sendable {
+    private let lock = NSLock(); private var done = false
+    func first() -> Bool { lock.lock(); defer { lock.unlock() }; if done { return false }; done = true; return true }
+}
+func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async -> T) async -> T? {
+    let once = Once()
+    return await withCheckedContinuation { (c: CheckedContinuation<T?, Never>) in
+        Task.detached { let v = await op(); if once.first() { c.resume(returning: v) } }
+        Task.detached { try? await Task.sleep(nanoseconds: UInt64(sec * 1e9)); if once.first() { c.resume(returning: nil) } }
+    }
 }
 
 @MainActor final class VideoModel: ObservableObject {
@@ -639,11 +774,17 @@ struct PlayerLayer: NSViewRepresentable {
         autoplay = false
         if gestureTimer == nil { gestureResume = isPlaying }       // 제스처 시작 시점의 재생 여부
         if isPlaying { pausePlayback(); stopPlayTimer() }
+        armGestureTimer()
+    }
+    /// 입력이 잠시 끊기면 제스처가 끝난 것으로 본다. 단, 손가락이 패드에 닿아 있거나 관성 스크롤 중이면 (움직이지 않아도) 계속 기다린다.
+    private func armGestureTimer() {
         gestureTimer?.invalidate()
         gestureTimer = Timer.scheduledTimer(withTimeInterval: Self.gestureQuiet, repeats: false) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                if TrackpadContact.holding, !self.closed { self.armGestureTimer(); return }
                 self.gestureTimer = nil
+                self.endSwipeStrip()
                 self.clock.scrubbing = false; self.clock.scrubFactor = 1; self.clock.scrubFloor = 1
                 if self.gestureResume, !self.closed, !self.isPlaying { self.gestureResume = false; self.toggle() }
                 self.gestureResume = false
@@ -654,11 +795,25 @@ struct PlayerLayer: NSViewRepresentable {
     @Published var current = -1
     @Published var shown = -1          // 필름스트립 강조/스크롤 대상 (현재 시각 이하의 가장 가까운 키프레임)
     @Published var loading = true
+    @Published var scanning = false    // 키프레임 색인을 뒤에서 모으는 중 (재생은 막지 않는다)
+    private var scanTask: Task<Void, Never>?
     @Published var problem: String?
     @Published var aspect: CGFloat = 16.0 / 9.0
     @Published var converting = false
+    @Published var slowOpen = false      // macOS 가 여는 데 너무 오래 걸려 FFmpeg 로 표시 중 (코덱은 문제없음)
     @Published var undecodable = false   // 이 Mac 이 디코딩하지 못하는 코덱 → 프록시 필요
     @Published var convertError: String?
+    /// 볼륨 0…1 과 음소거 (영상마다가 아니라 앱 전체에서 기억한다)
+    @Published var volume = UserDefaults.standard.object(forKey: "play.volume") as? Float ?? 1 {
+        didSet { UserDefaults.standard.set(volume, forKey: "play.volume"); applyVolume() }
+    }
+    @Published var muted = UserDefaults.standard.bool(forKey: "play.muted") {
+        didSet { UserDefaults.standard.set(muted, forKey: "play.muted"); applyVolume() }
+    }
+    private func applyVolume() {
+        player.volume = volume; player.isMuted = muted
+        audio?.setVolume(volume, muted: muted)
+    }
     @Published var loop = UserDefaults.standard.object(forKey: "play.loop") as? Bool ?? true      // 반복 재생 (끝에 닿으면 처음부터)
     @Published var ownMode = false     // true: 직접 그린 프레임 표시, false: AVPlayerView (재생 중)
     @Published var activity = 0        // 탐색 조작 횟수 — 키프레임 줄을 잠깐 띄운다
@@ -704,11 +859,13 @@ struct PlayerLayer: NSViewRepresentable {
     }
 
     /// 화면을 떠날 때: 대기 중인 자동 재생을 취소하고 소리를 멈춘다.
-    func close() { closed = true; gestureTimer?.invalidate(); gestureTimer = nil; gestureResume = false; pausePlayback(); stopPlayTimer() }
+    func close() { closed = true; stillTimer?.invalidate(); scanTask?.cancel(); soft?.stopIndexing(); gestureTimer?.invalidate(); gestureTimer = nil; gestureResume = false; pausePlayback(); stopPlayTimer() }
     private func pausePlayback() { player.pause(); audio?.pause(); clock.playing = false }
     private var poller: Timer?
     private var pollDeadline = Date.distantPast
 
+    private let t0 = Date()
+    func trace(_ m: String) { if ProcessInfo.processInfo.environment["HIW_TRACE"] != nil { FileHandle.standardError.write(String(format: "TRACE %.3f %@\n", Date().timeIntervalSince(t0), m).data(using: .utf8)!) } }
     init(url: URL) {
         self.url = url
         asset = AVURLAsset(url: url)
@@ -717,6 +874,8 @@ struct PlayerLayer: NSViewRepresentable {
         item.add(output)
         player = AVPlayer(playerItem: item)
         observeEnd(item)
+        TrackpadContact.install()
+        player.volume = volume; player.isMuted = muted
         gestureObserver = NotificationCenter.default.addObserver(forName: .hiwGesture, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.gestureActivity() }
         }
@@ -731,7 +890,16 @@ struct PlayerLayer: NSViewRepresentable {
         Task {
             var useSoft = false
             var skipped = false          // 인덱스가 없어 분석을 건너뜀
-            if let tr = try? await asset.loadTracks(withMediaType: .video).first {
+            // AVFoundation 은 조각난 mp4 를 열 때 조각 색인을 끝까지 훑는다 (네트워크 저장소에서는 수십 초~수 분).
+            // 1.5초 안에 못 열면 기다리지 않고 FFmpeg 경로로 (FFmpeg 도 느리면 색인 없이 빠르게 연다).
+            let asset = self.asset
+            let tracks = await withTimeout(SoftFrameSource.quickOpen) { try? await asset.loadTracks(withMediaType: .video) }
+            trace("tracks \(tracks == nil ? "timeout" : "ok")")
+            if tracks == nil {
+                asset.cancelLoading(); player.replaceCurrentItem(with: nil)
+                useSoft = true; slowOpen = true
+                SlowOpen.warm(url) {}      // FFmpeg 도 일반으로 열면 느릴 것 → 곧바로 색인 없이 연다
+            } else if let tr = tracks??.first {
                 if let size = try? await tr.load(.naturalSize), let t = try? await tr.load(.preferredTransform) {
                     natural = size; xf = t
                     let d = size.applying(t)
@@ -753,46 +921,70 @@ struct PlayerLayer: NSViewRepresentable {
                 // AVFoundation 이 컨테이너 자체를 못 연다 (webm, mkv 등) → 전부 ffmpeg 로
                 useSoft = true; foreign = true; undecodable = true
             }
-            if let d = try? await asset.load(.duration).seconds, d.isFinite { duration = d }
+            if !slowOpen, let d = try? await asset.load(.duration).seconds, d.isFinite { duration = d }
             clock.duration = duration
             if useSoft {
                 // AVFoundation 으론 불가 → ffmpeg 소프트웨어 디코딩 (소리·시계는 AVPlayer 가 담당)
+                // 소리는 영상과 동시에, 메인 스레드 밖에서 연다 (느린 저장소에서는 몇 초 걸린다)
+                let url = self.url
+                let audioOpen = Task.detached { FFAudioPlayer(url: url) }
                 do {
                     let sfs = try await SoftFrameSource.make(url: url)
-                    frameDur = sfs.frameDur; duration = sfs.duration; clock.duration = sfs.duration
-                    keyframes = sfs.keyframes.map { CMTime(seconds: $0, preferredTimescale: 90000) }
+                    frameDur = sfs.frameDur
                     natural = CGSize(width: sfs.outW, height: sfs.outH); xf = .identity
                     aspect = max(0.3, min(CGFloat(sfs.outW) / CGFloat(sfs.outH), 4))
                     sfs.onFrames = { [weak self] in DispatchQueue.main.async { self?.softTick() } }
+                    // 나머지 색인은 뒤에서: 늘어날 때마다 키프레임 줄·탐색 바 길이를 갱신
+                    sfs.onIndex = { [weak self] in DispatchQueue.main.async { self?.softIndexed() } }
                     soft = sfs
+                    softIndexed()
                     loading = false
-                    problem = foreign ? "이 형식은 macOS 가 열지 못해 FFmpeg 로 표시합니다 (최대 1600폭, 처음 지나가는 구간은 느릴 수 있음)"
+                    problem = slowOpen ? "macOS 가 이 파일을 여는 데 오래 걸려 FFmpeg 로 표시합니다 (색인을 읽는 동안에는 먼 구간 탐색이 느릴 수 있음, 열화 없이 변환하면 빨라짐)"
+                            : foreign ? "이 형식은 macOS 가 열지 못해 FFmpeg 로 표시합니다 (최대 1600폭, 처음 지나가는 구간은 느릴 수 있음)"
                                       : "이 Mac 은 이 코덱을 디코딩하지 못해 FFmpeg 소프트웨어 디코딩으로 표시합니다 (최대 1600폭, 처음 지나가는 구간은 느릴 수 있음)"
                     present(0, dir: 0)
-                    audio = FFAudioPlayer(url: url)      // 소리와 재생 시계
+                    audio = await audioOpen.value; applyVolume(); trace("audio ready")      // 소리와 재생 시계
                     await autoPlay()
                     return
                 } catch {
                     skipped = error is FFSkip
-                    problem = error is FFSkip ? "인덱스가 없는 영상이라 키프레임 분석을 건너뛰었습니다 (탐색 바·키프레임 줄 없음)"
+                    problem = error is FFSkip ? "파일을 여는 데 너무 오래 걸려 건너뛰었습니다"
                                               : "소프트웨어 디코딩도 실패했습니다: \(error.localizedDescription)"
                 }
             }
-            var r: (times: [CMTime], invalid: Int)?
-            if !skipped {
-                do { r = try await Keyframes.times(of: asset) }
-                catch is FFSkip { skipped = true; problem = "인덱스가 없는 영상이라 키프레임 분석을 건너뛰었습니다 (탐색 바·키프레임 줄 없음)" }
-                catch { r = nil }
-            }
-            keyframes = r?.times ?? []
-            origin = (keyframes.first?.seconds ?? 0).truncatingRemainder(dividingBy: frameDur)
             loading = false
-            if undecodable || skipped { /* 위에서 설정한 메시지 유지 */ }
-            else if r == nil { problem = "AVFoundation 이 이 파일을 읽지 못했습니다" }
-            else if keyframes.isEmpty { problem = "키프레임을 찾지 못했습니다" }
-            else if r!.invalid > 0 { problem = "타임스탬프가 깨진 키프레임 \(r!.invalid)개 제외됨" }
-            if r != nil { await autoPlay() }
+            if skipped || undecodable || slowOpen { return }
+            // 재생은 AVPlayer 가 하므로 키프레임을 기다리지 않는다. 색인은 뒤에서 모으며 조금씩 반영.
+            scanning = true
+            scanTask = Task { [weak self, asset] in
+                let r = try? await Keyframes.times(of: asset) { times in
+                    await MainActor.run { self?.setKeyframes(times) }
+                }
+                guard let self, !Task.isCancelled else { return }
+                self.scanning = false
+                if let r { self.setKeyframes(r.times) }
+                if r == nil { if self.keyframes.isEmpty { self.problem = "키프레임을 읽지 못했습니다 (재생은 가능)" } }
+                else if self.keyframes.isEmpty { self.problem = "키프레임을 찾지 못했습니다" }
+                else if r!.invalid > 0 { self.problem = "타임스탬프가 깨진 키프레임 \(r!.invalid)개 제외됨" }
+            }
+            await autoPlay()
         }
+    }
+
+    private func setKeyframes(_ times: [CMTime]) {
+        guard times.count >= keyframes.count, !closed else { return }
+        if keyframes.isEmpty { origin = (times.first?.seconds ?? 0).truncatingRemainder(dividingBy: frameDur) }
+        keyframes = times; trace("kf avf \(times.count)")
+        if clock.playing, !ownMode { updateShown(seconds: player.currentTime().seconds) }
+    }
+
+    /// 소프트 경로의 색인이 늘어남: 키프레임·길이 갱신
+    private func softIndexed() {
+        guard let soft, !closed else { return }
+        let kf = soft.keyframes
+        if kf.count != keyframes.count { keyframes = kf.map { CMTime(seconds: $0, preferredTimescale: 90000) } }
+        duration = soft.duration; clock.duration = soft.duration
+        scanning = !soft.indexed; trace("kf soft \(keyframes.count) dur=\(Int(duration)) indexed=\(soft.indexed)")
     }
 
     private func observeEnd(_ item: AVPlayerItem) {
@@ -935,10 +1127,32 @@ struct PlayerLayer: NSViewRepresentable {
             display.show(pb)
             displayedIdx = wanted; ownMode = true
             updateShown(seconds: soft.time(of: wanted))
+        } else if dir != 0, soft.cpuDecoding {
+            // CPU 디코딩, 목표 프레임은 아직 디코딩 중. 후보: 지금 프레임과 목표 프레임 사이의 디코딩된 프레임, 디코딩된 프레임 중 목표 프레임의
+            // 가장 가까운 이전 프레임, 목표 프레임 구간의 키프레임(디코딩돼 있을 때). 그중 목표 프레임에 가장 가까운 것.
+            // 원칙: 스와이프 방향 쪽이고 목표 프레임을 넘지 않는다 — 디코딩은 키프레임부터 정방향이라, 넘어선 프레임을 띄우면 목표까지 손가락과
+            // 반대로 되돌아오는 게 보인다 (역방향 스와이프에서 키프레임·이전 프레임이 그렇다).
+            // 보완: 넘어서는 거리가 이번 입력 한 번에 움직인 프레임 수 이하면 허용 (빠른 스와이프에선 그 움직임에 묻힌다; 느려지면 자연히 꺼진다).
+            var cands: [(Int, CVPixelBuffer)] = []
+            if displayedIdx >= 0, let c = soft.decoded(after: displayedIdx, toward: wanted) { cands.append(c) }
+            if let c = soft.decoded(atOrBefore: wanted) { cands.append(c) }
+            if let k = placeholderKey, let pb = soft.frame(k) { cands.append((k, pb)) }
+            let span = Int(lastSpan.rounded(.down))
+            if let (j, pb) = cands.filter({ c in
+                    let j = c.0
+                    guard j != displayedIdx else { return false }
+                    if displayedIdx >= 0, dir > 0 ? j < displayedIdx : j > displayedIdx { return false }      // 반대 방향
+                    let overshoot = dir > 0 ? j - wanted : wanted - j                                        // 목표를 넘어선 거리
+                    return overshoot <= 0 || overshoot <= span
+                })
+                .min(by: { abs(wanted - $0.0) < abs(wanted - $1.0) }) {
+                display.show(pb)
+                displayedIdx = j; ownMode = true
+                updateShown(seconds: soft.time(of: j))
+            }
         } else if dir != 0, let (j, pb) = soft.nearest(atOrBefore: wanted), j != displayedIdx,
                   abs(wanted - j) <= 3, dir > 0 ? j > displayedIdx : j < displayedIdx {
-            // 목표 프레임은 아직 디코딩 중: 바로 근처(3프레임 이내)만 대신 보여 주고, 멀면 이전 프레임을 유지한다
-            // (먼 프레임을 보여 주면 GOP 경계에서 화면이 키프레임 쪽으로 튄다).
+            // 하드웨어 디코딩: 목표 프레임이 아직 디코딩 중이면 바로 근처(3프레임 이내)만 대신 보여 준다 (이전 동작 그대로)
             display.show(pb)
             displayedIdx = j; ownMode = true
             updateShown(seconds: soft.time(of: j))
@@ -956,7 +1170,7 @@ struct PlayerLayer: NSViewRepresentable {
         guard let soft, let audio else { return }
         if !audio.isPlaying { stopPlayTimer(); return }
         let t = audio.time
-        if t >= soft.duration {                    // 끝: 반복이면 처음부터
+        if t >= soft.duration, soft.indexed {      // 끝: 반복이면 처음부터 (색인 중에는 길이가 아직 늘어나는 중)
             if loop { audio.play(from: soft.time(of: 0)); displayedIdx = -1 } else { audio.pause(); stopPlayTimer(); clock.playing = false }
             return
         }
@@ -982,7 +1196,7 @@ struct PlayerLayer: NSViewRepresentable {
                 current = -1
                 audio.play(from: soft.time(of: i))
                 startPlayTimer()
-                clock.playing = true
+                clock.playing = true; trace("play soft frames=\(soft.frameCount)")
             } else {
                 let t = audio.time
                 audio.pause(); stopPlayTimer(); clock.playing = false
@@ -993,7 +1207,7 @@ struct PlayerLayer: NSViewRepresentable {
         if player.timeControlStatus == .paused {
             poller?.invalidate(); poller = nil     // 남은 탐색 폴링이 재생 화면을 덮지 않게
             ownMode = false            // 재생 중에는 AVPlayerView
-            player.play(); clock.playing = true
+            player.play(); clock.playing = true; trace("play avf")
         } else {
             player.pause(); clock.playing = false
             displayedIdx = -1
@@ -1030,7 +1244,7 @@ struct PlayerLayer: NSViewRepresentable {
     /// 스와이프 스크럽(QuickTime 규약): 손가락을 오른쪽으로 밀면 앞으로, 왼쪽이면 뒤로. Shift = 1/6 속도.
     func scrub(dx: CGFloat, shift: Bool, time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         gestureActivity()
-        activity += 1
+        if !swipeStrip { swipeStrip = true; swipeStripFaded = false }      // 스와이프 시작: 가운데 키프레임 줄 (아래쪽 판은 띄우지 않는다)
         pausePlayback()
         if Date().timeIntervalSince(lastScrub) > 0.4 { scrubTime = currentSeconds(); scrubSpeed = 0; lastScrubEvent = 0 }
         lastScrub = Date()
@@ -1042,13 +1256,88 @@ struct PlayerLayer: NSViewRepresentable {
         let floor = ScrubSettings.slowFactor(frameDur: frameDur)             // 이 영상에서 가장 느린 배율 (1pt = 1프레임)
         let factor = ScrubSettings.gain(speed: scrubSpeed, floor: floor) / (shift ? ScrubSettings.shiftDivisor : 1)
         clock.scrubbing = true; clock.scrubFactor = factor; clock.scrubFloor = floor            // 탐색 바 손잡이 크기로 강도를 보여 준다
-        scrubTime += Double(dx) * ScrubSettings.secondsPerPoint * factor
+        let step = Double(dx) * ScrubSettings.secondsPerPoint * factor
+        updateBulletTime(step: step, dt: dt, shift: shift, now: time)
+        scrubTime += step
         scrubTime = min(max(scrubTime, 0), max(duration - 0.001, 0))
         current = -1
         let i = idx(at: scrubTime)
+        // 빠른 탐색(bullet time 아님, FFmpeg CPU 디코딩): 목표 프레임은 그대로 두고, 디코딩이 끝날 때까지 목표 프레임의 바로 이전 키프레임
+        // (목표가 속한 구간의 시작 — 디코딩이 가장 먼저 내놓는 프레임)을 띄워 둔다. 목표가 바뀌면 이전 디코딩은 취소되고 새 목표의 키프레임으로 간다.
+        placeholderKey = nil
+        if let soft, !bulletTime { placeholderKey = soft.keyframeIndex(atOrBefore: i) }
+        lastSpan = abs(step) / max(frameDur, 1e-6)      // 쓰는 곳(softTick)이 CPU 디코딩일 때만
         if i == lastFrame { return }
         lastFrame = i
+        swipeFrameChanged()
         present(i, dir: dx > 0 ? 1 : (dx < 0 ? -1 : dir))
+    }
+
+    /// 목표 프레임 디코딩을 기다리는 동안 띄워 둘 키프레임 (CPU 디코딩 빠른 탐색에서만)
+    private var placeholderKey: Int?
+    /// 이번 입력 한 번에 움직인 프레임 수 (대기 표시가 목표 프레임을 넘어서도 되는 거리)
+    private var lastSpan = 0.0
+    // MARK: 스와이프 중 가운데 키프레임 줄
+    // 프레임이 계속 바뀌는 상태가 디바운스(gestureQuiet)보다 길어지면 그 시간에 걸쳐 흐려지고 (완전히 사라지지는 않음),
+    // 손가락은 그대로인데 프레임 변화가 디바운스만큼 멈추면 같은 시간에 걸쳐 다시 보인다. 제스처가 끝나면 사라진다.
+    @Published var swipeStrip = false
+    @Published var swipeStripFaded = false
+    // MARK: bullet time — 손가락을 댄 채 실제 재생(1×)보다 느리게 탐색하는 상태. 탐색 바 손잡이가 커지고 가운데 키프레임 줄은 숨는다.
+    // 들어감: 손가락이 닿은 상태에서 탐색 속도 < bulletEnter 가 디바운스(gestureQuiet) 동안 유지 (Shift 정밀 탐색은 바로)
+    // 나옴: 탐색 속도 > bulletExit (히스테리시스: 기준 근처에서 깜빡이지 않게), 또는 손을 뗌 (관성 구간은 bullet time 이 아니다)
+    // 기준은 영상마다 그 영상의 스와이프 곡선에서 구한다 (곡선의 하한이 프레임레이트로 정해지므로 고정 배속은 영상마다 의미가 달라진다):
+    // 이득이 가능한 범위의 하위 bulletEnterFraction(25%)이 되는 손가락 속도에서의 탐색 속도로 들어가고, 하위 35% 에서 나온다.
+    // 설정 키: scrub.bulletEnterFraction / scrub.bulletExitFraction
+    static var bulletEnterFraction: Double { let v = UserDefaults.standard.double(forKey: "scrub.bulletEnterFraction"); return v > 0 ? v : 0.25 }
+    static var bulletExitFraction: Double { let v = UserDefaults.standard.double(forKey: "scrub.bulletExitFraction"); return v > 0 ? v : 0.35 }
+    /// 곡선 위치 q(0 = 가장 느림 … 1 = 기준 이득)에 해당하는 탐색 속도 (영상 초 / 실제 초)
+    private func bulletRate(_ q: Double) -> Double {
+        let floor = ScrubSettings.slowFactor(frameDur: frameDur)
+        // 이득 = floor + (1 − floor)·(1 − e^−(v/v0)^p) → (1 − e^−x) = q 인 손가락 속도 v
+        let v = ScrubSettings.curveSpeed * pow(-log(1 - min(max(q, 0.001), 0.999)), 1 / ScrubSettings.curveExponent)
+        return v * ScrubSettings.secondsPerPoint * (floor + (1 - floor) * q)
+    }
+    var bulletEnter: Double { bulletRate(Self.bulletEnterFraction) }
+    var bulletExit: Double { bulletRate(Self.bulletExitFraction) }
+    @Published var bulletTime = false
+    private var mediaRate = 0.0              // 탐색 속도: 영상 초 / 실제 초 (평활)
+    private var belowSince: Double?
+    private func updateBulletTime(step: Double, dt: Double, shift: Bool, now: Double) {
+        let inst = abs(step) / dt
+        mediaRate = mediaRate == 0 ? inst : mediaRate * 0.6 + inst * 0.4
+        var on = bulletTime
+        if !TrackpadContact.fingersDown { on = false; belowSince = nil }
+        else if shift { on = true }
+        else if on { if mediaRate > bulletExit { on = false; belowSince = nil } }
+        else if mediaRate < bulletEnter {
+            if belowSince == nil { belowSince = now }
+            if now - belowSince! >= Self.gestureQuiet { on = true }
+        } else { belowSince = nil }
+        if on != bulletTime { withAnimation(PlaybackClock.knobAnimation) { bulletTime = on; clock.bulletTime = on } }
+    }
+    private var changeRunStart: Double?
+    private var stillTimer: Timer?
+    private func swipeFrameChanged() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if changeRunStart == nil { changeRunStart = now }
+        if !swipeStripFaded, now - changeRunStart! >= Self.gestureQuiet {
+            withAnimation(.linear(duration: Self.gestureQuiet)) { swipeStripFaded = true }
+        }
+        stillTimer?.invalidate()
+        stillTimer = Timer.scheduledTimer(withTimeInterval: Self.gestureQuiet, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.changeRunStart = nil
+                if self.swipeStripFaded { withAnimation(.linear(duration: Self.gestureQuiet)) { self.swipeStripFaded = false } }
+            }
+        }
+    }
+    private func endSwipeStrip() {
+        stillTimer?.invalidate(); stillTimer = nil; changeRunStart = nil
+        guard swipeStrip else { return }
+        withAnimation(.easeOut(duration: Self.gestureQuiet)) { swipeStrip = false }
+        swipeStripFaded = false
+        bulletTime = false; clock.bulletTime = false; mediaRate = 0; belowSince = nil
     }
 }
 
@@ -1065,10 +1354,11 @@ struct VideoDetail: View {
         _m = StateObject(wrappedValue: VideoModel(url: url)); self.rotation = rotation; self.fill = fill; _zoom = zoom; self.over = over
         self.onConverted = onConverted
     }
-    private var controls: Bool { navigating || nearBottom }
-    private static let sheetHeight: CGFloat = 210
+    /// 아래쪽 판(탐색 바): 마우스가 아래쪽에 있거나, 키로 탐색하거나, 스와이프하는 동안
+    private var controls: Bool { navigating || nearBottom || m.swipeStrip }
+    private static let sheetHeight: CGFloat = 110
 
-    /// 영상 아래에 뜨는 어두운 판: 안내/변환, 키프레임 줄
+    /// 영상 아래에 뜨는 어두운 판: 안내/변환, 파일 이름, 재생 조작 (키프레임 줄은 스와이프할 때 가운데에)
     private var sheet: some View {
         VStack(alignment: .leading, spacing: 4) {
             if let pr = m.problem {
@@ -1092,20 +1382,8 @@ struct VideoDetail: View {
             HStack {
                 Text(m.url.lastPathComponent).lineLimit(1)
                 Spacer()
-                Text(m.loading ? "키프레임 스캔 중…" : "키프레임 \(m.keyframes.count)개").foregroundStyle(.secondary)
+                Text(m.loading ? "키프레임 스캔 중…" : m.scanning ? "키프레임 \(m.keyframes.count)개 (스캔 중…)" : "키프레임 \(m.keyframes.count)개").foregroundStyle(.secondary)
             }.font(.caption).padding(.horizontal, 8)
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 4) {
-                        ForEach(Array(m.keyframes.enumerated()), id: \.offset) { i, t in
-                            KeyframeCell(m: m, index: i, time: t).id(i)
-                        }
-                    }.padding(.horizontal, 8)
-                }
-                .frame(height: 118)
-                .onChange(of: m.shown) { _, c in if c >= 0 { proxy.scrollTo(c, anchor: .center) } }
-                .onChange(of: controls) { _, v in if v, m.shown >= 0 { proxy.scrollTo(m.shown, anchor: .center) } }
-            }
             ControlBar(m: m, clock: m.clock).padding(.horizontal, 10).padding(.bottom, 6)      // 관례대로 맨 아래
         }
         .padding(.top, 24)
@@ -1117,13 +1395,18 @@ struct VideoDetail: View {
         GeometryReader { g in
             RotatedBox(rotation: rotation) {
                 ZStack {
-                    if !m.undecodable { PlayerLayer(player: m.player, fill: fill) }     // 소프트 경로에선 숨김 (재생 불가 아이콘 방지)
+                    if !m.undecodable, !m.slowOpen { PlayerLayer(player: m.player, fill: fill) }     // 소프트 경로에선 숨김 (재생 불가 아이콘 방지)
                     FrameLayerView(display: m.display, natural: m.natural, xf: m.xf, fill: fill, visible: m.ownMode)
                 }
             }
             .frame(width: g.size.width, height: g.size.height)
             .zoomable($zoom)
             .overlay(alignment: .bottom) { sheet.opacity(controls ? 1 : 0).allowsHitTesting(controls) }
+            .overlay(alignment: .center) {      // 스와이프 중: 가운데 반투명 키프레임 줄
+                if m.swipeStrip {
+                    CenterKeyframeStrip(m: m).opacity(m.bulletTime ? 0 : m.swipeStripFaded ? CenterKeyframeStrip.fadedOpacity : 1).allowsHitTesting(false).transition(.opacity)
+                }
+            }
             .animation(.easeOut(duration: 0.18), value: controls)
             .contentShape(Rectangle())
             .onContinuousHover { phase in
@@ -1150,6 +1433,7 @@ struct VideoDetail: View {
             case 125: m.jump(1)
             case 49: m.toggle()
             case 37: m.loop.toggle()                             // L: 반복 재생
+            case 46: m.muted.toggle()                            // M: 음소거
             default: return false
             }
             return true
@@ -1167,6 +1451,28 @@ struct VideoDetail: View {
         }
         .onScrollX(enabled: over) { dx, shift, t in m.scrub(dx: dx, shift: shift, time: t) }
         .onDisappear { m.player.pause() }
+    }
+}
+
+/// 스와이프 중 화면 가운데에 뜨는 키프레임 줄 (조작 불가, 지금 키프레임이 가운데)
+struct CenterKeyframeStrip: View {
+    /// 계속 탐색 중일 때의 불투명도: 영상을 가리지 않되 키프레임이 바뀌는 건 보이게
+    static let fadedOpacity = 0.3
+    @ObservedObject var m: VideoModel
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 4) {
+                    ForEach(Array(m.keyframes.enumerated()), id: \.offset) { i, t in KeyframeCell(m: m, index: i, time: t).id(i) }
+                }.padding(.horizontal, 8)
+            }
+            .frame(height: 118)
+            .onAppear { if m.shown >= 0 { proxy.scrollTo(m.shown, anchor: .center) } }
+            .onChange(of: m.shown) { _, c in if c >= 0 { proxy.scrollTo(c, anchor: .center) } }
+        }
+        .padding(.vertical, 6)
+        .background(.black.opacity(0.35))
+        .environment(\.colorScheme, .dark)
     }
 }
 
@@ -1218,7 +1524,8 @@ extension View { func onKey(_ h: @escaping (UInt16, NSEvent.ModifierFlags) -> Bo
 
 final class HandlerBox<F> { var f: F; init(_ f: F) { self.f = f } }
 
-/// 이미지용: 두 손가락 가로 스와이프(오른쪽 = 다음) → -1(이전)/+1(다음), 제스처당 1회. (관성 구간 포함, began/공백으로 제스처 경계)
+/// 이미지용: 두 손가락 가로 스와이프(오른쪽 = 다음) → -1(이전)/+1(다음). 손가락(관성 포함)이 움직이는 동안
+/// 일정 거리마다 계속 넘기되, 시스템 키 반복 속도보다 빠르지 않게 (스로틀 중에 쌓인 이동량은 버려 몰아서 넘어가지 않게).
 struct SwipeModifier: ViewModifier {
     let enabled: Bool
     let handler: (Int) -> Void
@@ -1229,16 +1536,26 @@ struct SwipeModifier: ViewModifier {
         box.f = handler; on.f = enabled
         return content
             .onAppear {
-                var accum: CGFloat = 0, fired = false, last = Date.distantPast
+                var accum: CGFloat = 0, last = Date.distantPast, lastFire = Date.distantPast
+                // 상한은 시스템 키 반복 속도 — 방향키를 누르고 있을 때와 같은 빠르기 (시스템 설정 > 키보드)
+                let stepDistance: CGFloat = 30, minInterval = max(NSEvent.keyRepeatInterval, 1.0 / 30)
                 monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { e in
                     guard on.f, e.phase != [] || e.momentumPhase != [] else { return e }
                     let now = Date()
-                    if e.phase.contains(.began) || e.phase.contains(.mayBegin) || now.timeIntervalSince(last) > 0.4 { accum = 0; fired = false }
+                    if e.phase.contains(.began) || e.phase.contains(.mayBegin) || now.timeIntervalSince(last) > 0.4 { accum = 0 }
                     last = now
                     let horizontal = abs(e.scrollingDeltaX) > abs(e.scrollingDeltaY)
-                    if horizontal, !fired {
-                        accum += e.isDirectionInvertedFromDevice ? e.scrollingDeltaX : -e.scrollingDeltaX   // 실제 손가락 이동량
-                        if abs(accum) > 30 { fired = true; box.f(accum > 0 ? 1 : -1) }     // 영상과 같은 방향: 오른쪽 = 다음
+                    if horizontal {
+                        let d = e.isDirectionInvertedFromDevice ? e.scrollingDeltaX : -e.scrollingDeltaX   // 실제 손가락 이동량
+                        if d != 0, accum != 0, (d > 0) != (accum > 0) { accum = 0 }       // 방향이 바뀌면 새로
+                        accum += d
+                        if abs(accum) >= stepDistance {
+                            let dir = accum > 0 ? 1 : -1
+                            if now.timeIntervalSince(lastFire) >= minInterval {
+                                lastFire = now; accum = 0
+                                box.f(dir)                                                   // 영상과 같은 방향: 오른쪽 = 다음
+                            } else { accum = CGFloat(dir) * stepDistance }                   // 스로틀 중: 한 장 분량만 남긴다
+                        }
                     }
                     return horizontal ? nil : e
                 }
@@ -1264,6 +1581,7 @@ struct ScrollModifier: ViewModifier {
                     guard abs(e.scrollingDeltaX) > abs(e.scrollingDeltaY) else { return e }
                     // 실제 손가락 이동량으로 정규화: 자연스러운 스크롤(inverted)이면 부호 그대로, 아니면 반전
                     let finger = e.isDirectionInvertedFromDevice ? e.scrollingDeltaX : -e.scrollingDeltaX
+                    MainActor.assumeIsolated { TrackpadContact.observe(e) }
                     box.f(finger, e.modifierFlags.contains(.shift), e.timestamp)
                     return nil
                 }
@@ -1279,6 +1597,44 @@ extension View { func onScrollX(enabled: Bool = true, _ h: @escaping (CGFloat, B
 
 
 extension Notification.Name { static let hiwGesture = Notification.Name("hiw.gesture") }
+
+/// 트랙패드에 손가락이 닿아 있는가 (가만히 있어도), 또는 뗀 뒤 관성 스크롤이 이어지는 중인가.
+/// 스크롤 이벤트의 단계(began/mayBegin … ended/cancelled, 관성 단계)로 판단한다. 메인 스레드에서만.
+@MainActor enum TrackpadContact {
+    private static var touching = false, momentum = false
+    private static var lastEvent = 0.0
+    private static var monitor: Any?
+    /// 끝 이벤트를 놓친 경우(창 밖으로 포커스가 넘어감 등) 대비: 이벤트가 이만큼 없으면 뗀 것으로 본다
+    static let staleAfter = 30.0
+    /// 손가락이 실제로 패드에 닿아 있는가 (관성 스크롤은 제외)
+    static var fingersDown: Bool { holding && touching }
+    static var holding: Bool {
+        guard touching || momentum else { return false }
+        if ProcessInfo.processInfo.systemUptime - lastEvent > staleAfter { touching = false; momentum = false; return false }
+        return true
+    }
+    static func install() {
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { e in
+            MainActor.assumeIsolated { observe(e) }
+            return e
+        }
+    }
+    /// 핀치도 손가락 접촉이다 (핀치를 이어 가는 동안에는 스크롤 이벤트가 오지 않는다)
+    static func observeMagnify(_ e: NSEvent) {
+        lastEvent = ProcessInfo.processInfo.systemUptime
+        if e.phase.contains(.began) || e.phase.contains(.mayBegin) || e.phase.contains(.changed) { touching = true; momentum = false }
+        if e.phase.contains(.ended) || e.phase.contains(.cancelled) { touching = false }
+    }
+    /// 이벤트를 소비하는 다른 모니터(스와이프 탐색)도 부른다 — 모니터 호출 순서와 무관하게 상태를 맞추기 위해
+    static func observe(_ e: NSEvent) {
+        if e.phase != [] || e.momentumPhase != [] { lastEvent = ProcessInfo.processInfo.systemUptime }
+        if e.phase.contains(.began) || e.phase.contains(.mayBegin) { touching = true; momentum = false }
+        if e.phase.contains(.ended) || e.phase.contains(.cancelled) { touching = false }
+        if e.momentumPhase.contains(.began) || e.momentumPhase.contains(.changed) { momentum = true }
+        if e.momentumPhase.contains(.ended) || e.momentumPhase.contains(.cancelled) { momentum = false }
+    }
+}
 
 /// 스와이프 스크럽 강도. 나중에 설정 화면에서 조절할 값 — 지금은 UserDefaults 키만 읽고 기본값을 쓴다.
 /// 기준: QuickTime Player 에서 스와이프 한 번(관성 포함 약 4500pt)이 약 3분(180초)을 움직인다는 관찰에서 0.04 로 잡았다가 0.05 초/pt 로 조정. 영상 길이와 무관.

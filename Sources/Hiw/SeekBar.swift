@@ -9,15 +9,18 @@ import SwiftUI
     @Published var scrubbing = false        // 스와이프 스크럽 중
     @Published var scrubFactor = 1.0        // 지금 적용 중인 총 이득(속도 곡선 × Shift). 작을수록 촘촘한 탐색
     @Published var scrubFloor = 1.0         // 이 영상에서 가장 느린 배율 (프레임레이트에 따라)
+    @Published var bulletTime = false       // 실제 재생보다 느린 정밀 탐색 중 (VideoModel.bulletTime)
 
     /// 손잡이 지름: 탐색이 촘촘해질수록 커진다. 이 영상의 가장 느린 배율(1pt = 1프레임)에서 +7pt, Shift 는 그 너머로 약간 더.
     static let knobBase: CGFloat = 13
-    var knobDiameter: CGFloat {
-        guard scrubbing else { return Self.knobBase }
+    /// bullet time 에서만 커진다 (최소 +3pt). 그 안에서는 탐색이 촘촘할수록 더 커진다.
+    var knobDiameter: CGFloat { bulletTime && scrubbing ? max(Self.knobBase + 3, intensity) : Self.knobBase }
+    private var intensity: CGFloat {
         guard scrubFloor < 0.999 else { return Self.knobBase + 3 * CGFloat(min(max(-log10(max(scrubFactor, 0.001)), 0), 1)) }
         let t = log(1 / max(scrubFactor, 0.001)) / log(1 / scrubFloor)           // 0(기준 속도) … 1(가장 느림) … 1 초과(Shift)
         return Self.knobBase + 7 * CGFloat(min(max(t, 0), 1.4))
     }
+    static let knobAnimation = Animation.easeOut(duration: 0.12)
 }
 
 func timeText(_ s: Double) -> String {
@@ -35,14 +38,43 @@ struct ControlBar: View {
         HStack(spacing: 10) {
             Button { m.toggle() } label: { Image(systemName: clock.playing ? "pause.fill" : "play.fill").frame(width: 18) }
                 .help("재생/일시정지 (space)")
+            VolumeControl(m: m)
             Text(timeText(clock.position)).monospacedDigit()
             SeekBar(m: m, clock: clock)
             Text(timeText(clock.duration)).monospacedDigit().foregroundStyle(.secondary)
             Button { m.loop.toggle() } label: { Image(systemName: "repeat") }
                 .foregroundStyle(m.loop ? Color.accentColor : Color.secondary)
-                .help("반복 재생 (L)  ·  ←/→ 키프레임  F/⇧F 프레임  R 회전  Z 채우기  S 좌우")
+                .help("반복 재생 (L)  ·  ←/→ 키프레임  F/⇧F 프레임  M 음소거  R 회전  Z 채우기  S 목록 반대쪽  G 목록 접기")
         }
         .buttonStyle(.plain).font(.caption)
+    }
+}
+
+/// 볼륨: 스피커 아이콘(누르면 음소거), 마우스를 올리면 슬라이더가 펼쳐진다 (관례: 재생 버튼 옆).
+struct VolumeControl: View {
+    @ObservedObject var m: VideoModel
+    @State private var hover = false
+    @State private var editing = false
+
+    private var icon: String {
+        if m.muted || m.volume <= 0 { return "speaker.slash.fill" }
+        return m.volume < 0.34 ? "speaker.wave.1.fill" : m.volume < 0.67 ? "speaker.wave.2.fill" : "speaker.wave.3.fill"
+    }
+    var body: some View {
+        HStack(spacing: 6) {
+            Button { m.muted.toggle() } label: { Image(systemName: icon).frame(width: 20, alignment: .leading) }
+                .help(m.muted ? "음소거 해제 (M)" : "음소거 (M)")
+            if hover || editing {
+                Slider(value: Binding(get: { Double(m.muted ? 0 : m.volume) },
+                                      set: { m.volume = Float($0); if m.muted, $0 > 0 { m.muted = false } }),
+                       in: 0...1) { e in editing = e }
+                    .controlSize(.mini)
+                    .frame(width: 72)
+                    .transition(.opacity.combined(with: .move(edge: .leading)))
+            }
+        }
+        .contentShape(Rectangle())
+        .onHover { h in withAnimation(.easeOut(duration: 0.15)) { hover = h } }
     }
 }
 
