@@ -35,6 +35,7 @@ final class SoftFrameSource: @unchecked Sendable {
         var done = false          // 끝까지 디코딩 완료
         var urgent = false        // 지금 보려는 프레임이 있는 구간
         var engines: Set<Bool> = [] // 지금 이 구간을 디코딩 중인 엔진 (true = 하드웨어)
+        var waiting = true          // 엔진 자리가 나기를 기다리는 중 (아직 시작 안 함)
     }
     private let lock = NSLock()
     private var gops: [Int: GOP] = [:]
@@ -234,10 +235,7 @@ final class SoftFrameSource: @unchecked Sendable {
                 old.urgent = true
                 // 미리 받던 구간이 '지금 볼 구간'이 됐는데 느린 엔진이 처리 중이면, 빠른 엔진도 붙여 경쟁시킨다 (먼저 채운 쪽이 이김)
                 let hwFaster = swFPS == 0 || hwFPS >= swFPS
-                let fastBusy = hwFaster ? (hwBusy > 0 || hwBroken || !allowHardware) : swBusy > 0
-                if !old.done, !old.engines.isEmpty, !old.engines.contains(hwFaster), !fastBusy {
-                    Task.detached(priority: .userInitiated) { [weak self] in self?.decode(k, old, force: hwFaster) }
-                }
+                if !old.done, !old.engines.isEmpty, !old.engines.contains(hwFaster), free(hwFaster) { start(k, old, hw: hwFaster) }
             }
             return
         }
@@ -245,7 +243,39 @@ final class SoftFrameSource: @unchecked Sendable {
         g.urgent = urgent
         if let old = gops[k] { g.frames = old.frames }      // 취소됐던 GOP: 받아둔 프레임은 이어서 사용
         gops[k] = g
-        Task.detached(priority: .userInitiated) { [weak self] in self?.decode(k, g) }
+        schedule()
+    }
+
+    // MARK: 엔진 자리 (동시 디코딩 상한: 하드웨어 1, 소프트웨어 2)
+    // 빠르게 탐색해도 구간마다 디코더를 새로 띄우지 않는다. 자리가 없으면 기다리고, 기다리는 동안 필요 없어진 구간은 시작하지 않는다.
+    static let maxSoftware = 2
+    private var hwUsable: Bool { !hwBroken && allowHardware }
+    /// lock 안에서
+    private func free(_ hw: Bool) -> Bool { hw ? hwUsable && hwBusy == 0 : swBusy < Self.maxSoftware }
+    /// lock 안에서: 자리를 잡고 디코딩 시작
+    private func start(_ k: Int, _ g: GOP, hw: Bool) {
+        if hw { hwBusy += 1 } else { swBusy += 1 }
+        g.waiting = false
+        g.engines.insert(hw)
+        Task.detached(priority: .userInitiated) { [weak self] in self?.decode(k, g, hw: hw) }
+    }
+    /// lock 안에서: 기다리는 구간을 빈 자리에 배정 (지금 볼 구간 먼저, 그다음 최근에 요청된 순)
+    /// 지금 보려는 구간은 이 파일에서 더 빠른 엔진으로, 미리 받는 이웃 구간은 남는 엔진으로.
+    /// 엔진별 속도는 실제로 디코딩하며 잰다 (4K VP9 은 소프트웨어가, H.264 는 하드웨어가 빨랐음).
+    private func schedule() {
+        let order = gops.filter { $0.value.waiting && !$0.value.cancelled }
+            .sorted { a, b in
+                if a.value.urgent != b.value.urgent { return a.value.urgent }
+                return (lru.lastIndex(of: a.key) ?? -1) > (lru.lastIndex(of: b.key) ?? -1)
+            }
+        let hwFaster = swFPS == 0 || hwFPS >= swFPS
+        for (k, g) in order {
+            let first = hwFaster && hwUsable
+            if free(first) { start(k, g, hw: first) }
+            else if free(!first), !first || hwUsable { start(k, g, hw: !first) }
+            else if !hwUsable, free(false) { start(k, g, hw: false) }
+            if !free(true), !free(false) { break }
+        }
     }
 
     private func evict(keep: Set<Int>) {
@@ -258,37 +288,23 @@ final class SoftFrameSource: @unchecked Sendable {
     }
 
     // MARK: GOP 디코딩 (프로세스 없이 라이브러리로)
-    private func decode(_ k: Int, _ gop: GOP, force: Bool? = nil) {
-        // 하드웨어 디코더가 이미 다른 구간을 처리 중이면 이 구간은 소프트웨어로 — 두 엔진을 동시에 써서
-        // 뒤로 빠르게 탐색할 때도 따라잡는다 (하드웨어 하나만으로는 4K VP9 에서 뒤처짐을 측정함).
-        // 지금 보려는 구간(urgent)은 이 파일에서 더 빠른 엔진으로, 미리 받는 이웃 구간은 다른 엔진으로.
-        // 엔진별 속도는 실제로 디코딩하며 잰다 (4K VP9 은 소프트웨어가, H.264 는 하드웨어가 빨랐음).
-        lock.lock()
-        let hwFaster = swFPS == 0 || hwFPS >= swFPS
-        let canHW = !hwBroken && allowHardware && hwBusy == 0
-        // 빠른 엔진을 우선 쓰고, 그 엔진이 가득 찼을 때만 느린 엔진을 보탠다 (하드웨어 1개, 소프트웨어 2개까지 동시).
-        // 매끄러운 탐색이 CPU 절약보다 우선 (강건함 우선 원칙).
-        let hwFree = canHW, swFree = swBusy < 2
-        let tryHW = force ?? (hwFaster ? (hwFree || !swFree) && canHW : (!swFree && hwFree))
-        if tryHW { hwBusy += 1 } else { swBusy += 1 }
-        gop.engines.insert(tryHW)
-        lock.unlock()
-        defer { lock.lock(); gop.engines.remove(tryHW); lock.unlock() }
-        let t0 = Date()
+    /// 자리는 start() 에서 잡았다. 끝나면 자리를 돌려주고 기다리는 구간을 배정한다.
+    private func decode(_ k: Int, _ gop: GOP, hw: Bool) {
+        defer { lock.lock(); gop.engines.remove(hw); gop.engines.remove(false); schedule(); lock.unlock() }
         lock.lock(); let before = gop.frames.count; lock.unlock()
-        func made() -> Int { lock.lock(); defer { lock.unlock() }; return gop.frames.count - before }
-        if tryHW {
+        func made(since b: Int) -> Int { lock.lock(); defer { lock.unlock() }; return gop.frames.count - b }
+        if hw {
+            let t0 = Date()
             let ok = decodeHardware(k, gop)
             lock.lock(); hwBusy -= 1; lock.unlock()
-            if ok { record(&hwFPS, gop, since: t0, frames: made()); return }
-            lock.lock(); swBusy += 1; lock.unlock()
+            if ok { record(&hwFPS, gop, since: t0, frames: made(since: before)); return }
+            lock.lock(); swBusy += 1; gop.engines.insert(false); lock.unlock()      // 하드웨어 실패 → 같은 구간을 소프트웨어로 (강건함)
         }
         let t1 = Date()
         lock.lock(); let before2 = gop.frames.count; lock.unlock()
         decodeSoftware(k, gop)
         lock.lock(); swBusy -= 1; lock.unlock()
-        lock.lock(); let made2 = gop.frames.count - before2; lock.unlock()
-        record(&swFPS, gop, since: t1, frames: made2)
+        record(&swFPS, gop, since: t1, frames: made(since: before2))
     }
 
     /// 하드웨어(VideoToolbox 비동기 + Metal 축소). 실패하면 false → 소프트웨어로 다시.
