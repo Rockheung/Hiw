@@ -1095,13 +1095,40 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         let floor = ScrubSettings.slowFactor(frameDur: frameDur)             // 이 영상에서 가장 느린 배율 (1pt = 1프레임)
         let factor = ScrubSettings.gain(speed: scrubSpeed, floor: floor) / (shift ? ScrubSettings.shiftDivisor : 1)
         clock.scrubbing = true; clock.scrubFactor = factor; clock.scrubFloor = floor            // 탐색 바 손잡이 크기로 강도를 보여 준다
-        scrubTime += Double(dx) * ScrubSettings.secondsPerPoint * factor
+        // 위치는 손가락을 그대로 따른다 (속도·가속 감각 유지). CPU 보호는 요청 쪽에서: 화면 주사율 스로틀 + 디코더 자리 상한
+        // (자리가 없으면 기다리고, 기다리는 동안 지나쳐 필요 없어진 구간은 디코딩하지 않는다).
+        let step = Double(dx) * ScrubSettings.secondsPerPoint * factor
+        scrubTime += step
         scrubTime = min(max(scrubTime, 0), max(duration - 0.001, 0))
         current = -1
         let i = idx(at: scrubTime)
         if i == lastFrame { return }
         lastFrame = i
-        present(i, dir: dx > 0 ? 1 : (dx < 0 ? -1 : dir))
+        presentThrottled(i, dir: dx > 0 ? 1 : (dx < 0 ? -1 : dir))
+    }
+
+    /// 화면 주사율 기준 스로틀: 스와이프 이벤트가 더 자주 와도 프레임 요청은 화면 한 장면에 한 번 (마지막 목표만).
+    private var lastPresent = 0.0
+    private var queued: (Int, Int)?
+    private func presentThrottled(_ i: Int, dir d: Int) {
+        let fps = Double(NSScreen.main?.maximumFramesPerSecond ?? 60)
+        let interval = 1 / max(fps, 30)
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastPresent >= interval {
+            lastPresent = now; queued = nil
+            present(i, dir: d)
+            return
+        }
+        let first = queued == nil
+        queued = (i, d)
+        guard first else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + (interval - (now - lastPresent))) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, let (i, d) = self.queued else { return }
+                self.queued = nil; self.lastPresent = ProcessInfo.processInfo.systemUptime
+                self.present(i, dir: d)
+            }
+        }
     }
 }
 
