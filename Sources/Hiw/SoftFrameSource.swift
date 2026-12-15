@@ -205,20 +205,6 @@ final class SoftFrameSource: @unchecked Sendable {
         return best
     }
 
-    /// from(제외)과 to(포함) 사이에서 이미 디코딩된, to 에 가장 가까운 프레임 — 구간(GOP)과 무관 (빠른 탐색에서 진행 방향으로 대신 보여 줄 프레임)
-    func decoded(after from: Int, toward to: Int) -> (Int, CVPixelBuffer)? {
-        lock.lock(); defer { lock.unlock() }
-        var best: (Int, CVPixelBuffer)?
-        for g in gops.values {
-            for (j, pb) in g.frames {
-                let inRange = to >= from ? (j > from && j <= to) : (j < from && j >= to)
-                guard inRange else { continue }
-                if best == nil || abs(to - j) < abs(to - best!.0) { best = (j, pb) }
-            }
-        }
-        return best
-    }
-
     /// idx 가 속한 구간의 키프레임 (idx 이하에서 가장 가까운 키프레임)의 프레임 번호
     func keyframeIndex(atOrBefore idx: Int) -> Int? {
         let k = gopIndex(forFrame: idx); let kf = keyframes
@@ -366,10 +352,10 @@ final class SoftFrameSource: @unchecked Sendable {
             guard idx >= lo, idx < hi else { return }
             if tail, abs(self.time(of: idx) - t) > self.frameDur * 0.5 { return }      // 아직 색인되지 않은 프레임
             self.lock.lock()
-            if gop.frames[idx] == nil { gop.frames[idx] = pb; got += 1 }      // 취소됐더라도 디코딩한 프레임은 저장
+            if !gop.cancelled, gop.frames[idx] == nil { gop.frames[idx] = pb; got += 1 }
             let n = got
             self.lock.unlock()
-            if n == 1 || n % 6 == 0 { self.onFrames?() }
+            if n % 6 == 0 { self.onFrames?() }
         }
         lock.lock()
         let cancelled = gop.cancelled

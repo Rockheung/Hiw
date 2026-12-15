@@ -1127,9 +1127,9 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             display.show(pb)
             displayedIdx = wanted; ownMode = true
             updateShown(seconds: soft.time(of: wanted))
-        } else if dir != 0 {
-            // 목표 프레임은 아직 디코딩 중: 디코딩된 프레임 중 목표 프레임의 가장 가까운 이전 프레임, 또는 목표 프레임이 속한 구간의 키프레임
-            // (CPU 디코딩, 디코딩돼 있을 때) — 둘 중 목표 프레임에 더 가까운 것. 지금 보이는 프레임보다 목표 프레임에 더 가깝고
+        } else if dir != 0, soft.cpuDecoding {
+            // CPU 디코딩, 목표 프레임은 아직 디코딩 중: 디코딩된 프레임 중 목표 프레임의 가장 가까운 이전 프레임, 또는 목표 프레임이 속한 구간의
+            // 키프레임(디코딩돼 있을 때) — 둘 중 목표 프레임에 더 가까운 것. 지금 보이는 프레임보다 목표 프레임에 더 가깝고
             // 스와이프 방향 쪽일 때만 바꾼다 (반대 방향으로 되돌아가 보이지 않게).
             var cands: [(Int, CVPixelBuffer)] = []
             if let c = soft.decoded(atOrBefore: wanted) { cands.append(c) }
@@ -1142,6 +1142,12 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                 displayedIdx = j; ownMode = true
                 updateShown(seconds: soft.time(of: j))
             }
+        } else if dir != 0, let (j, pb) = soft.nearest(atOrBefore: wanted), j != displayedIdx,
+                  abs(wanted - j) <= 3, dir > 0 ? j > displayedIdx : j < displayedIdx {
+            // 하드웨어 디코딩: 목표 프레임이 아직 디코딩 중이면 바로 근처(3프레임 이내)만 대신 보여 준다 (이전 동작 그대로)
+            display.show(pb)
+            displayedIdx = j; ownMode = true
+            updateShown(seconds: soft.time(of: j))
         }
     }
     private func startPlayTimer() {
@@ -1251,7 +1257,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         // 빠른 탐색(bullet time 아님, FFmpeg CPU 디코딩): 목표 프레임은 그대로 두고, 디코딩이 끝날 때까지 목표 프레임의 바로 이전 키프레임
         // (목표가 속한 구간의 시작 — 디코딩이 가장 먼저 내놓는 프레임)을 띄워 둔다. 목표가 바뀌면 이전 디코딩은 취소되고 새 목표의 키프레임으로 간다.
         placeholderKey = nil
-        if let soft, !bulletTime, soft.cpuDecoding { placeholderKey = soft.keyframeIndex(atOrBefore: i) }
+        if let soft, !bulletTime { placeholderKey = soft.keyframeIndex(atOrBefore: i) }      // 쓰는 곳(softTick)이 CPU 디코딩일 때만
         if i == lastFrame { return }
         lastFrame = i
         swipeFrameChanged()
