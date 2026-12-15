@@ -27,4 +27,6 @@ sed -e "s/__VERSION__/$VERSION/" -e "s/__BUILD__/$BUILD/" packaging/Info.plist >
 for f in "$APP"/Contents/Frameworks/*.dylib; do codesign --force --sign - "$f"; done
 codesign --force --sign - "$APP"
 codesign --verify --strict "$APP"
+# 빌드 산출물은 '다음으로 열기' 목록에 올리지 않는다 (설치본 /Applications/Hiw.app 하나만 보이게)
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$PWD/$APP" 2>/dev/null || true
 echo "$APP  v$VERSION ($BUILD)"
