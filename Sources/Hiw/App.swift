@@ -77,40 +77,65 @@ struct MagnifyModifier: ViewModifier {
     @State private var on = HandlerBox<Bool>(true)
     @State private var box = HandlerBox<(CGFloat, NSEvent.Phase, NSPoint, NSWindow) -> Void>({ _, _, _, _ in })
     @State private var pan = PinchPan()
+    @State private var touchMonitor: Any?
     func body(content: Content) -> some View {
         on.f = enabled; box.f = handler
         return content
             .onAppear {
+                for w in NSApp.windows { w.contentView?.allowedTouchTypes.insert(.indirect) }      // 첫 핀치부터 손가락 위치를 받도록
+                // 손가락 위치는 핀치 이벤트가 아니라 함께 오는 제스처(터치) 이벤트에 실린다
+                touchMonitor = NSEvent.addLocalMonitorForEvents(matching: .gesture) { e in
+                    MainActor.assumeIsolated { if on.f { pan.touches(e) } }
+                    return e
+                }
                 monitor = NSEvent.addLocalMonitorForEvents(matching: .magnify) { e in
                     guard on.f, let w = e.window else { return e }
                     box.f(e.magnification, e.phase, e.locationInWindow, w)
-                    MainActor.assumeIsolated { TrackpadContact.observeMagnify(e); pan.track(e, in: w) }
+                    MainActor.assumeIsolated { TrackpadContact.observeMagnify(e); pan.pinch(e) }
                     return nil
                 }
             }
-            .onDisappear { if let m = monitor { NSEvent.removeMonitor(m); monitor = nil } }
+            .onDisappear {
+                if let m = monitor { NSEvent.removeMonitor(m); monitor = nil }
+                if let m = touchMonitor { NSEvent.removeMonitor(m); touchMonitor = nil }
+            }
     }
 }
-/// 핀치를 이어 가며 손가락을 옆으로 옮기는 동작. macOS 는 손을 뗄 때까지 제스처 전체를 핀치로 보고 스크롤 이벤트를 보내지 않는다
-/// → 핀치 이벤트의 손가락 위치(두 손가락 중심)를 직접 읽어, 옆으로 움직인 만큼을 스와이프 탐색으로 보낸다 (.hiwPinchPan).
+/// 핀치를 이어 가며 손가락을 옮기는 동작 → 확대된 화면을 옮긴다 (지도·사진 앱처럼).
+/// macOS 는 손을 뗄 때까지 제스처 전체를 핀치로 보고 스크롤 이벤트를 보내지 않으며, 핀치 이벤트에는 손가락 위치도 없다
+/// → 함께 오는 제스처(터치) 이벤트에서 두 손가락 중심의 이동을 읽어 보낸다 (.hiwPinchPan, 트랙패드 크기 대비 비율).
 @MainActor final class PinchPan {
-    static let start: CGFloat = 8          // 중심이 이만큼(pt) 옆으로 움직이면 탐색으로 본다 (핀치 중 흔들림과 구분)
-    private var last: CGFloat?
+    static let start: CGFloat = 8          // 중심이 이만큼(트랙패드 pt) 움직이면 이동으로 본다 (핀치 중 흔들림과 구분)
+    private var last: CGPoint?
     private var moved: CGFloat = 0
     private var panning = false
 
-    func track(_ e: NSEvent, in w: NSWindow) {
-        if e.phase.contains(.began) || e.phase.contains(.mayBegin) { last = nil; moved = 0; panning = false }
-        if e.phase.contains(.ended) || e.phase.contains(.cancelled) { last = nil; moved = 0; panning = false; return }
-        let ts = e.touches(matching: .touching, in: w.contentView)
+    private var pinching = false
+
+    /// 핀치 시작·끝 (핀치 중일 때만 손가락 움직임을 탐색으로 본다)
+    func pinch(_ e: NSEvent) {
+        if e.phase.contains(.began) || e.phase.contains(.mayBegin) { pinching = true; last = nil; moved = 0; panning = false }
+        if e.phase.contains(.changed) { pinching = true }
+        if e.phase.contains(.ended) || e.phase.contains(.cancelled) { pinching = false; last = nil; moved = 0; panning = false }
+    }
+
+    /// 제스처(터치) 이벤트: 두 손가락 중심의 이동
+    func touches(_ e: NSEvent) {
+        guard pinching else { return }
+        let ts = e.touches(matching: .touching, in: nil)
         guard ts.count >= 2 else { last = nil; return }
-        let width = ts.first!.deviceSize.width        // 트랙패드 폭 (pt)
-        let cx = ts.reduce(0) { $0 + $1.normalizedPosition.x } / CGFloat(ts.count) * width
-        defer { last = cx }
+        let n = CGFloat(ts.count)
+        let c = CGPoint(x: ts.reduce(0) { $0 + $1.normalizedPosition.x } / n, y: ts.reduce(0) { $0 + $1.normalizedPosition.y } / n)
+        defer { last = c }
         guard let l = last else { return }
-        let dx = cx - l                                // 손가락이 실제로 움직인 양 (오른쪽 +)
-        if !panning { moved += dx; if abs(moved) < Self.start { return }; panning = true }
-        NotificationCenter.default.post(name: .hiwPinchPan, object: nil, userInfo: ["dx": dx, "t": e.timestamp])
+        let d = CGVector(dx: c.x - l.x, dy: c.y - l.y)        // 트랙패드 크기 대비 (오른쪽·위가 +)
+        if !panning {
+            let size = ts.first!.deviceSize
+            moved += hypot(d.dx * size.width, d.dy * size.height)
+            if moved < Self.start { return }
+            panning = true
+        }
+        NotificationCenter.default.post(name: .hiwPinchPan, object: nil, userInfo: ["dx": d.dx, "dy": d.dy])
     }
 }
 extension Notification.Name { static let hiwPinchPan = Notification.Name("hiw.pinchPan") }

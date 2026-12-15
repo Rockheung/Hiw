@@ -648,6 +648,14 @@ struct PlayerPane: View {
         }
         .onSwipe(enabled: !item.isVideo && over) { d in go(d) }
         .onMagnify(enabled: over) { m, phase, loc, w in pinch(m, phase: phase, at: loc, window: w) }
+        // 핀치를 이어 가며 손가락을 옮기면 확대된 화면을 옮긴다 (확대돼 있을 때만). 트랙패드에서 움직인 비율만큼 영상 영역에서 움직인다.
+        .onReceive(NotificationCenter.default.publisher(for: .hiwPinchPan)) { n in
+            guard over, zoom.scale > 1, let v = probe.view,
+                  let dx = n.userInfo?["dx"] as? CGFloat, let dy = n.userInfo?["dy"] as? CGFloat else { return }
+            zoom.offset.width += dx * v.bounds.width
+            zoom.offset.height -= dy * v.bounds.height          // 트랙패드는 위가 +, 화면은 아래가 +
+            zoom.clamp(area: v.bounds.size)
+        }
         .onKey { code, mods in
             guard mods.isEmpty, code == 29 else { return false }        // 0: 확대 초기화
             zoom = ZoomState(); return true
@@ -732,7 +740,6 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     let clock = PlaybackClock()
     private var timeObserver: Any?
     private var gestureObserver: NSObjectProtocol?
-    private var pinchPanObserver: NSObjectProtocol?
     private var resumeAfterDrag = false
     private var gestureResume = false
     private var gestureTimer: Timer?
@@ -846,11 +853,6 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         player.volume = volume; player.isMuted = muted
         gestureObserver = NotificationCenter.default.addObserver(forName: .hiwGesture, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.gestureActivity() }
-        }
-        // 핀치를 이어 가며 옆으로 움직임 → 스와이프 탐색과 같게
-        pinchPanObserver = NotificationCenter.default.addObserver(forName: .hiwPinchPan, object: nil, queue: .main) { [weak self] n in
-            guard let dx = n.userInfo?["dx"] as? CGFloat, let t = n.userInfo?["t"] as? TimeInterval else { return }
-            MainActor.assumeIsolated { self?.scrub(dx: dx, shift: NSEvent.modifierFlags.contains(.shift), time: t) }
         }
         // AVFoundation 재생 중의 위치 갱신 (소프트 경로는 playTick 에서)
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 20), queue: .main) { [weak self] t in
@@ -971,7 +973,6 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         if let o = endObserver { NotificationCenter.default.removeObserver(o) }
         if let t = timeObserver { player.removeTimeObserver(t) }
         if let g = gestureObserver { NotificationCenter.default.removeObserver(g) }
-        if let g = pinchPanObserver { NotificationCenter.default.removeObserver(g) }
     }
 
     /// 재생이 끝에 닿았을 때: 반복이 켜져 있으면 처음부터 다시 재생, 아니면 끝에서 정지.
