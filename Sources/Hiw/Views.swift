@@ -432,16 +432,16 @@ struct ZoomState: Equatable {
     var offset: CGSize = .zero
 
     /// 점 c(영역 중심 기준)가 가리키는 영상 위치를 고정한 채 k 배 확대
-    mutating func zoom(by k: CGFloat, around c: CGPoint, side: CGFloat) {
+    mutating func zoom(by k: CGFloat, around c: CGPoint, area: CGSize) {
         scale *= k
         offset = CGSize(width: c.x - (c.x - offset.width) * k, height: c.y - (c.y - offset.height) * k)
-        clamp(side: side)
+        clamp(area: area)
     }
-    /// 확대한 영상이 영역을 벗어나 빈 곳이 보이지 않게
-    mutating func clamp(side: CGFloat) {
-        let limit = max(0, (scale - 1) * side / 2)
-        offset.width = min(max(offset.width, -limit), limit)
-        offset.height = min(max(offset.height, -limit), limit)
+    /// 확대한 영역이 화면을 벗어나 빈 곳이 보이지 않게 (가로·세로 따로)
+    mutating func clamp(area: CGSize) {
+        let lx = max(0, (scale - 1) * area.width / 2), ly = max(0, (scale - 1) * area.height / 2)
+        offset.width = min(max(offset.width, -lx), lx)
+        offset.height = min(max(offset.height, -ly), ly)
         if scale <= 1.0001 { scale = 1; offset = .zero }
     }
 }
@@ -461,7 +461,7 @@ struct ZoomModifier: ViewModifier {
                     zoom.offset = CGSize(width: zoom.offset.width + v.location.x - v.startLocation.x - zoomDragBase.width,
                                          height: zoom.offset.height + v.location.y - v.startLocation.y - zoomDragBase.height)
                     zoomDragBase = CGSize(width: v.location.x - v.startLocation.x, height: v.location.y - v.startLocation.y)
-                    zoom.clamp(side: min(g.size.width, g.size.height))
+                    zoom.clamp(area: g.size)
                 }.onEnded { _ in zoomDragBase = .zero }, including: zoom.scale > 1 ? .all : .subviews)
         }
     }
@@ -495,7 +495,7 @@ struct PlayerPane: View {
         func contentZoom(_ k: CGFloat) -> CGFloat {                            // 실제 적용된 배율을 돌려준다
             let before = zoom.scale
             let after = min(max(before * k, 1), 16384 / side)
-            if after != before { zoom.zoom(by: after / before, around: c, side: side) }
+            if after != before { zoom.zoom(by: after / before, around: c, area: v.bounds.size) }
             return after / before
         }
         func click() { NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
@@ -614,8 +614,10 @@ struct ImageDetail: View {
 struct PlayerLayer: NSViewRepresentable {
     let player: AVPlayer
     let fill: Bool
+    /// 마우스 이벤트를 가져가지 않는다 (확대 중 끌어서 이동·탭 등은 SwiftUI 가 받는다)
+    final class PassThrough: AVPlayerView { override func hitTest(_ point: NSPoint) -> NSView? { nil } }
     func makeNSView(context: Context) -> AVPlayerView {
-        let v = AVPlayerView(); v.player = player; v.controlsStyle = .none; return v
+        let v = PassThrough(); v.player = player; v.controlsStyle = .none; return v
     }
     func updateNSView(_ v: AVPlayerView, context: Context) { v.videoGravity = fill ? .resizeAspectFill : .resizeAspect }
 }
