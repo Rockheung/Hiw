@@ -211,6 +211,12 @@ final class SoftFrameSource: @unchecked Sendable {
         return best
     }
 
+    /// idx 가 속한 구간의 키프레임 (idx 이하에서 가장 가까운 키프레임)의 프레임 번호
+    func keyframeIndex(atOrBefore idx: Int) -> Int? {
+        let k = gopIndex(forFrame: idx); let kf = keyframes
+        return kf.indices.contains(k) ? frameIndex(round: kf[k]) : nil
+    }
+
     /// idx 이하에서 같은 GOP 안에 이미 디코딩된 가장 가까운 프레임 (목표 프레임이 아직 없을 때의 대체 표시용)
     func nearest(atOrBefore idx: Int) -> (Int, CVPixelBuffer)? {
         let k = gopIndex(forFrame: idx)

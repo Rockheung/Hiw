@@ -1103,8 +1103,9 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             display.show(pb)
             displayedIdx = wanted; ownMode = true
             updateShown(seconds: soft.time(of: wanted))
-        } else if let k = placeholderKey, k != displayedIdx, let pb = soft.frame(k) {
-            // 목표 프레임 디코딩 대기 중: 가까운 키프레임을 띄워 둔다 (목표는 그대로, 끝나면 목표 프레임으로 바뀐다)
+        } else if let k = placeholderKey, k != displayedIdx, dir != 0, dir > 0 ? k > displayedIdx : k < displayedIdx, let pb = soft.frame(k) {
+            // 목표 프레임 디코딩 대기 중: 목표의 이전 키프레임을 띄워 둔다 (목표는 그대로, 끝나면 목표 프레임으로 바뀐다).
+            // 지금 보이는 프레임에서 스와이프 방향 쪽일 때만 — 반대 방향으로 되돌아가 보이지 않게.
             display.show(pb)
             displayedIdx = k; ownMode = true
             updateShown(seconds: soft.time(of: k))
@@ -1222,11 +1223,10 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         scrubTime = min(max(scrubTime, 0), max(duration - 0.001, 0))
         current = -1
         let i = idx(at: scrubTime)
-        // 빠른 탐색(bullet time 아님, FFmpeg CPU 디코딩): 목표 프레임은 그대로 두고, 이번 입력 한 번에 지나가는 프레임 수보다
-        // 가까이에 키프레임이 있으면 목표 프레임 디코딩이 끝날 때까지 그 키프레임을 대신 띄워 둔다 (softTick).
+        // 빠른 탐색(bullet time 아님, FFmpeg CPU 디코딩): 목표 프레임은 그대로 두고, 디코딩이 끝날 때까지 목표 프레임의 바로 이전 키프레임
+        // (목표가 속한 구간의 시작 — 디코딩이 가장 먼저 내놓는 프레임)을 띄워 둔다. 목표가 바뀌면 이전 디코딩은 취소되고 새 목표의 키프레임으로 간다.
         placeholderKey = nil
-        if let soft, !bulletTime, soft.cpuDecoding,
-           let k = nearestKeyframeIndex(soft, around: scrubTime), Double(abs(k - i)) <= abs(step) / max(frameDur, 1e-6) { placeholderKey = k }
+        if let soft, !bulletTime, soft.cpuDecoding { placeholderKey = soft.keyframeIndex(atOrBefore: i) }
         if i == lastFrame { return }
         lastFrame = i
         swipeFrameChanged()
@@ -1235,17 +1235,6 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
 
     /// 목표 프레임 디코딩을 기다리는 동안 띄워 둘 키프레임 (CPU 디코딩 빠른 탐색에서만)
     private var placeholderKey: Int?
-    /// t 에 가장 가까운 키프레임의 프레임 번호
-    private func nearestKeyframeIndex(_ soft: SoftFrameSource, around t: Double) -> Int? {
-        let kf = soft.keyframes
-        guard !kf.isEmpty else { return nil }
-        var lo = 0, hi = kf.count
-        while lo < hi { let m = (lo + hi) / 2; if kf[m] <= t { lo = m + 1 } else { hi = m } }
-        let cands = [lo - 1, lo].filter { kf.indices.contains($0) }
-        guard let best = cands.min(by: { abs(kf[$0] - t) < abs(kf[$1] - t) }) else { return nil }
-        return soft.frameIndex(round: kf[best])
-    }
-
     // MARK: 스와이프 중 가운데 키프레임 줄
     // 프레임이 계속 바뀌는 상태가 디바운스(gestureQuiet)보다 길어지면 그 시간에 걸쳐 흐려지고 (완전히 사라지지는 않음),
     // 손가락은 그대로인데 프레임 변화가 디바운스만큼 멈추면 같은 시간에 걸쳐 다시 보인다. 제스처가 끝나면 사라진다.
