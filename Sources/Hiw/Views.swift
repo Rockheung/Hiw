@@ -1268,8 +1268,8 @@ struct VideoDetail: View {
         _m = StateObject(wrappedValue: VideoModel(url: url)); self.rotation = rotation; self.fill = fill; _zoom = zoom; self.over = over
         self.onConverted = onConverted
     }
-    /// 아래쪽 판: 마우스가 아래쪽에 있거나 키로 탐색할 때. 스와이프 중에는 가운데 줄만 (마우스 위치와 무관)
-    private var controls: Bool { (navigating || nearBottom) && !m.swipeStrip }
+    /// 아래쪽 판(탐색 바): 마우스가 아래쪽에 있거나, 키로 탐색하거나, 스와이프하는 동안
+    private var controls: Bool { navigating || nearBottom || m.swipeStrip }
     private static let sheetHeight: CGFloat = 110
 
     /// 영상 아래에 뜨는 어두운 판: 안내/변환, 파일 이름, 재생 조작 (키프레임 줄은 스와이프할 때 가운데에)
