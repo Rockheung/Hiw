@@ -72,6 +72,7 @@ struct ContentView: View {
         }
         .frame(width: max(r.width, 0), height: max(r.height, 0))
         .clipped()
+        .onDrop(of: [.fileURL], isTargeted: nil) { dropped($0, play: true) }      // 영상 영역에 놓으면 바로 재생
         .position(x: r.midX, y: r.midY)
     }
 
@@ -226,18 +227,7 @@ struct ContentView: View {
             guard !urls.isEmpty else { return }
             openFiles(urls); requests.pending = []
         }
-        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
-            Task {
-                var urls: [URL] = []
-                for p in providers {
-                    if let d = try? await p.loadItem(forTypeIdentifier: "public.file-url") as? Data,
-                       let u = URL(dataRepresentation: d, relativeTo: nil) { urls.append(u) }
-                }
-                items = scan(urls); opened = nil
-                picked = !urls.contains { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
-            }
-            return true
-        }
+        .onDrop(of: [.fileURL], isTargeted: nil) { dropped($0, play: false) }
         .onCommand { c in
             switch c {
             case .open: open()
@@ -272,6 +262,24 @@ struct ContentView: View {
     }
 
     /// 파일 하나: 그 폴더를 목록으로 보여 주고 그 파일을 연다 (이전/다음으로 이웃 파일 탐색). 여러 개·폴더: 그것들을 목록으로.
+    /// 끌어다 놓은 항목으로 목록을 바꾼다. 파일만 놓았으면 '폴더의 파일 N개' 상태. play 면 첫 항목을 바로 연다 (영상 영역에 놓았을 때).
+    private func dropped(_ providers: [NSItemProvider], play: Bool) -> Bool {
+        Task {
+            var urls: [URL] = []
+            for p in providers {
+                if let d = try? await p.loadItem(forTypeIdentifier: "public.file-url") as? Data,
+                   let u = URL(dataRepresentation: d, relativeTo: nil) { urls.append(u) }
+            }
+            let found = scan(urls)
+            guard !found.isEmpty else { return }
+            remember(urls)
+            items = found
+            picked = !urls.contains { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+            opened = play ? found.first : nil
+        }
+        return true
+    }
+
     /// 폴더의 미디어 전체로 목록을 바꾼다 (하위 폴더 제외). 열려 있는 영상은 그대로 둔다.
     private func loadAll(_ folder: String) {
         let all = scan([URL(fileURLWithPath: folder)], deep: false)
