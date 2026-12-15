@@ -1210,11 +1210,9 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         let floor = ScrubSettings.slowFactor(frameDur: frameDur)             // 이 영상에서 가장 느린 배율 (1pt = 1프레임)
         let factor = ScrubSettings.gain(speed: scrubSpeed, floor: floor) / (shift ? ScrubSettings.shiftDivisor : 1)
         clock.scrubbing = true; clock.scrubFactor = factor; clock.scrubFloor = floor            // 탐색 바 손잡이 크기로 강도를 보여 준다
-        // 느린 스와이프(속도가 곡선 기준 속도 아래, 또는 Shift 정밀 탐색) — 탐색 바 손잡이를 키우는 바로 그 조건 —
-        // 에서는 가운데 키프레임 줄을 완전히 숨기고, 다시 빨라지면 보인다 (손잡이와 같은 애니메이션)
-        let slow = shift || scrubSpeed < ScrubSettings.curveSpeed
-        if slow != slowScrub { withAnimation(PlaybackClock.knobAnimation) { slowScrub = slow } }
-        scrubTime += Double(dx) * ScrubSettings.secondsPerPoint * factor
+        let step = Double(dx) * ScrubSettings.secondsPerPoint * factor
+        updateBulletTime(step: step, dt: dt, shift: shift, now: time)
+        scrubTime += step
         scrubTime = min(max(scrubTime, 0), max(duration - 0.001, 0))
         current = -1
         let i = idx(at: scrubTime)
@@ -1229,7 +1227,26 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     // 손가락은 그대로인데 프레임 변화가 디바운스만큼 멈추면 같은 시간에 걸쳐 다시 보인다. 제스처가 끝나면 사라진다.
     @Published var swipeStrip = false
     @Published var swipeStripFaded = false
-    @Published var slowScrub = false        // 느린 스와이프 (탐색 바 손잡이가 커지는 조건) → 가운데 줄 숨김
+    // MARK: bullet time — 손가락을 댄 채 실제 재생(1×)보다 느리게 탐색하는 상태. 탐색 바 손잡이가 커지고 가운데 키프레임 줄은 숨는다.
+    // 들어감: 손가락이 닿은 상태에서 탐색 속도 < 1× 가 디바운스(gestureQuiet) 동안 유지 (Shift 정밀 탐색은 바로)
+    // 나옴: 탐색 속도 > 1.25× (히스테리시스: 기준 근처에서 깜빡이지 않게), 또는 손을 뗌 (관성 구간은 bullet time 이 아니다)
+    static let bulletEnter = 1.0, bulletExit = 1.25
+    @Published var bulletTime = false
+    private var mediaRate = 0.0              // 탐색 속도: 영상 초 / 실제 초 (평활)
+    private var belowSince: Double?
+    private func updateBulletTime(step: Double, dt: Double, shift: Bool, now: Double) {
+        let inst = abs(step) / dt
+        mediaRate = mediaRate == 0 ? inst : mediaRate * 0.6 + inst * 0.4
+        var on = bulletTime
+        if !TrackpadContact.fingersDown { on = false; belowSince = nil }
+        else if shift { on = true }
+        else if on { if mediaRate > Self.bulletExit { on = false; belowSince = nil } }
+        else if mediaRate < Self.bulletEnter {
+            if belowSince == nil { belowSince = now }
+            if now - belowSince! >= Self.gestureQuiet { on = true }
+        } else { belowSince = nil }
+        if on != bulletTime { withAnimation(PlaybackClock.knobAnimation) { bulletTime = on; clock.bulletTime = on } }
+    }
     private var changeRunStart: Double?
     private var stillTimer: Timer?
     private func swipeFrameChanged() {
@@ -1251,7 +1268,8 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         stillTimer?.invalidate(); stillTimer = nil; changeRunStart = nil
         guard swipeStrip else { return }
         withAnimation(.easeOut(duration: Self.gestureQuiet)) { swipeStrip = false }
-        swipeStripFaded = false; slowScrub = false
+        swipeStripFaded = false
+        bulletTime = false; clock.bulletTime = false; mediaRate = 0; belowSince = nil
     }
 }
 
@@ -1318,7 +1336,7 @@ struct VideoDetail: View {
             .overlay(alignment: .bottom) { sheet.opacity(controls ? 1 : 0).allowsHitTesting(controls) }
             .overlay(alignment: .center) {      // 스와이프 중: 가운데 반투명 키프레임 줄
                 if m.swipeStrip {
-                    CenterKeyframeStrip(m: m).opacity(m.slowScrub ? 0 : m.swipeStripFaded ? CenterKeyframeStrip.fadedOpacity : 1).allowsHitTesting(false).transition(.opacity)
+                    CenterKeyframeStrip(m: m).opacity(m.bulletTime ? 0 : m.swipeStripFaded ? CenterKeyframeStrip.fadedOpacity : 1).allowsHitTesting(false).transition(.opacity)
                 }
             }
             .animation(.easeOut(duration: 0.18), value: controls)
@@ -1520,6 +1538,8 @@ extension Notification.Name { static let hiwGesture = Notification.Name("hiw.ges
     private static var monitor: Any?
     /// 끝 이벤트를 놓친 경우(창 밖으로 포커스가 넘어감 등) 대비: 이벤트가 이만큼 없으면 뗀 것으로 본다
     static let staleAfter = 30.0
+    /// 손가락이 실제로 패드에 닿아 있는가 (관성 스크롤은 제외)
+    static var fingersDown: Bool { holding && touching }
     static var holding: Bool {
         guard touching || momentum else { return false }
         if ProcessInfo.processInfo.systemUptime - lastEvent > staleAfter { touching = false; momentum = false; return false }
