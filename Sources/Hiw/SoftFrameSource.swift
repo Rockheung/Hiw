@@ -205,6 +205,19 @@ final class SoftFrameSource: @unchecked Sendable {
         return best
     }
 
+    /// from(제외)과 to(포함) 사이에서 이미 디코딩된, to 에 가장 가까운 프레임 — 구간과 무관
+    func decoded(after from: Int, toward to: Int) -> (Int, CVPixelBuffer)? {
+        lock.lock(); defer { lock.unlock() }
+        var best: (Int, CVPixelBuffer)?
+        for g in gops.values {
+            for (j, pb) in g.frames {
+                let inRange = to >= from ? (j > from && j <= to) : (j < from && j >= to)
+                if inRange, best == nil || abs(to - j) < abs(to - best!.0) { best = (j, pb) }
+            }
+        }
+        return best
+    }
+
     /// idx 가 속한 구간의 키프레임 (idx 이하에서 가장 가까운 키프레임)의 프레임 번호
     func keyframeIndex(atOrBefore idx: Int) -> Int? {
         let k = gopIndex(forFrame: idx); let kf = keyframes

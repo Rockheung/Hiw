@@ -1128,13 +1128,23 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             displayedIdx = wanted; ownMode = true
             updateShown(seconds: soft.time(of: wanted))
         } else if dir != 0, soft.cpuDecoding {
-            // CPU 디코딩, 목표 프레임은 아직 디코딩 중: 디코딩된 프레임 중 목표 프레임의 가장 가까운 이전 프레임, 또는 목표 프레임이 속한 구간의
-            // 키프레임(디코딩돼 있을 때) — 둘 중 목표 프레임에 더 가까운 것. 스와이프 방향 쪽일 때만 바꾼다 (반대 방향으로 되돌아가 보이지 않게).
+            // CPU 디코딩, 목표 프레임은 아직 디코딩 중. 후보: 지금 프레임과 목표 프레임 사이의 디코딩된 프레임, 디코딩된 프레임 중 목표 프레임의
+            // 가장 가까운 이전 프레임, 목표 프레임 구간의 키프레임(디코딩돼 있을 때). 그중 목표 프레임에 가장 가까운 것.
+            // 원칙: 스와이프 방향 쪽이고 목표 프레임을 넘지 않는다 — 디코딩은 키프레임부터 정방향이라, 넘어선 프레임을 띄우면 목표까지 손가락과
+            // 반대로 되돌아오는 게 보인다 (역방향 스와이프에서 키프레임·이전 프레임이 그렇다).
+            // 보완: 넘어서는 거리가 이번 입력 한 번에 움직인 프레임 수 이하면 허용 (빠른 스와이프에선 그 움직임에 묻힌다; 느려지면 자연히 꺼진다).
             var cands: [(Int, CVPixelBuffer)] = []
+            if displayedIdx >= 0, let c = soft.decoded(after: displayedIdx, toward: wanted) { cands.append(c) }
             if let c = soft.decoded(atOrBefore: wanted) { cands.append(c) }
             if let k = placeholderKey, let pb = soft.frame(k) { cands.append((k, pb)) }
-            if let (j, pb) = cands
-                .filter({ $0.0 != displayedIdx && (displayedIdx < 0 || (dir > 0 ? $0.0 > displayedIdx : $0.0 < displayedIdx)) })
+            let span = Int(lastSpan.rounded(.down))
+            if let (j, pb) = cands.filter({ c in
+                    let j = c.0
+                    guard j != displayedIdx else { return false }
+                    if displayedIdx >= 0, dir > 0 ? j < displayedIdx : j > displayedIdx { return false }      // 반대 방향
+                    let overshoot = dir > 0 ? j - wanted : wanted - j                                        // 목표를 넘어선 거리
+                    return overshoot <= 0 || overshoot <= span
+                })
                 .min(by: { abs(wanted - $0.0) < abs(wanted - $1.0) }) {
                 display.show(pb)
                 displayedIdx = j; ownMode = true
@@ -1255,7 +1265,8 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         // 빠른 탐색(bullet time 아님, FFmpeg CPU 디코딩): 목표 프레임은 그대로 두고, 디코딩이 끝날 때까지 목표 프레임의 바로 이전 키프레임
         // (목표가 속한 구간의 시작 — 디코딩이 가장 먼저 내놓는 프레임)을 띄워 둔다. 목표가 바뀌면 이전 디코딩은 취소되고 새 목표의 키프레임으로 간다.
         placeholderKey = nil
-        if let soft, !bulletTime { placeholderKey = soft.keyframeIndex(atOrBefore: i) }      // 쓰는 곳(softTick)이 CPU 디코딩일 때만
+        if let soft, !bulletTime { placeholderKey = soft.keyframeIndex(atOrBefore: i) }
+        lastSpan = abs(step) / max(frameDur, 1e-6)      // 쓰는 곳(softTick)이 CPU 디코딩일 때만
         if i == lastFrame { return }
         lastFrame = i
         swipeFrameChanged()
@@ -1264,6 +1275,8 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
 
     /// 목표 프레임 디코딩을 기다리는 동안 띄워 둘 키프레임 (CPU 디코딩 빠른 탐색에서만)
     private var placeholderKey: Int?
+    /// 이번 입력 한 번에 움직인 프레임 수 (대기 표시가 목표 프레임을 넘어서도 되는 거리)
+    private var lastSpan = 0.0
     // MARK: 스와이프 중 가운데 키프레임 줄
     // 프레임이 계속 바뀌는 상태가 디바운스(gestureQuiet)보다 길어지면 그 시간에 걸쳐 흐려지고 (완전히 사라지지는 않음),
     // 손가락은 그대로인데 프레임 변화가 디바운스만큼 멈추면 같은 시간에 걸쳐 다시 보인다. 제스처가 끝나면 사라진다.
