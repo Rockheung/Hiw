@@ -197,6 +197,14 @@ final class SoftFrameSource: @unchecked Sendable {
         return gops[k]?.frames[idx]
     }
 
+    /// idx 이하(시간상 이전)에서 이미 디코딩된, idx 에 가장 가까운 프레임 — 구간과 무관. 목표 프레임이 속한 구간의 키프레임이 디코딩돼 있으면 그것도 후보.
+    func decoded(atOrBefore idx: Int) -> (Int, CVPixelBuffer)? {
+        lock.lock(); defer { lock.unlock() }
+        var best: (Int, CVPixelBuffer)?
+        for g in gops.values { for (j, pb) in g.frames where j <= idx && (best == nil || j > best!.0) { best = (j, pb) } }
+        return best
+    }
+
     /// from(제외)과 to(포함) 사이에서 이미 디코딩된, to 에 가장 가까운 프레임 — 구간(GOP)과 무관 (빠른 탐색에서 진행 방향으로 대신 보여 줄 프레임)
     func decoded(after from: Int, toward to: Int) -> (Int, CVPixelBuffer)? {
         lock.lock(); defer { lock.unlock() }
