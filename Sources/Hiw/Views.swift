@@ -654,10 +654,15 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         autoplay = false
         if gestureTimer == nil { gestureResume = isPlaying }       // 제스처 시작 시점의 재생 여부
         if isPlaying { pausePlayback(); stopPlayTimer() }
+        armGestureTimer()
+    }
+    /// 입력이 잠시 끊기면 제스처가 끝난 것으로 본다. 단, 손가락이 패드에 닿아 있거나 관성 스크롤 중이면 (움직이지 않아도) 계속 기다린다.
+    private func armGestureTimer() {
         gestureTimer?.invalidate()
         gestureTimer = Timer.scheduledTimer(withTimeInterval: Self.gestureQuiet, repeats: false) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                if TrackpadContact.holding, !self.closed { self.armGestureTimer(); return }
                 self.gestureTimer = nil
                 self.clock.scrubbing = false; self.clock.scrubFactor = 1; self.clock.scrubFloor = 1
                 if self.gestureResume, !self.closed, !self.isPlaying { self.gestureResume = false; self.toggle() }
@@ -737,6 +742,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         item.add(output)
         player = AVPlayer(playerItem: item)
         observeEnd(item)
+        TrackpadContact.install()
         gestureObserver = NotificationCenter.default.addObserver(forName: .hiwGesture, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.gestureActivity() }
         }
@@ -1328,6 +1334,7 @@ struct ScrollModifier: ViewModifier {
                     guard abs(e.scrollingDeltaX) > abs(e.scrollingDeltaY) else { return e }
                     // 실제 손가락 이동량으로 정규화: 자연스러운 스크롤(inverted)이면 부호 그대로, 아니면 반전
                     let finger = e.isDirectionInvertedFromDevice ? e.scrollingDeltaX : -e.scrollingDeltaX
+                    MainActor.assumeIsolated { TrackpadContact.observe(e) }
                     box.f(finger, e.modifierFlags.contains(.shift), e.timestamp)
                     return nil
                 }
@@ -1343,6 +1350,36 @@ extension View { func onScrollX(enabled: Bool = true, _ h: @escaping (CGFloat, B
 
 
 extension Notification.Name { static let hiwGesture = Notification.Name("hiw.gesture") }
+
+/// 트랙패드에 손가락이 닿아 있는가 (가만히 있어도), 또는 뗀 뒤 관성 스크롤이 이어지는 중인가.
+/// 스크롤 이벤트의 단계(began/mayBegin … ended/cancelled, 관성 단계)로 판단한다. 메인 스레드에서만.
+@MainActor enum TrackpadContact {
+    private static var touching = false, momentum = false
+    private static var lastEvent = 0.0
+    private static var monitor: Any?
+    /// 끝 이벤트를 놓친 경우(창 밖으로 포커스가 넘어감 등) 대비: 이벤트가 이만큼 없으면 뗀 것으로 본다
+    static let staleAfter = 30.0
+    static var holding: Bool {
+        guard touching || momentum else { return false }
+        if ProcessInfo.processInfo.systemUptime - lastEvent > staleAfter { touching = false; momentum = false; return false }
+        return true
+    }
+    static func install() {
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { e in
+            MainActor.assumeIsolated { observe(e) }
+            return e
+        }
+    }
+    /// 이벤트를 소비하는 다른 모니터(스와이프 탐색)도 부른다 — 모니터 호출 순서와 무관하게 상태를 맞추기 위해
+    static func observe(_ e: NSEvent) {
+        if e.phase != [] || e.momentumPhase != [] { lastEvent = ProcessInfo.processInfo.systemUptime }
+        if e.phase.contains(.began) || e.phase.contains(.mayBegin) { touching = true; momentum = false }
+        if e.phase.contains(.ended) || e.phase.contains(.cancelled) { touching = false }
+        if e.momentumPhase.contains(.began) || e.momentumPhase.contains(.changed) { momentum = true }
+        if e.momentumPhase.contains(.ended) || e.momentumPhase.contains(.cancelled) { momentum = false }
+    }
+}
 
 /// 스와이프 스크럽 강도. 나중에 설정 화면에서 조절할 값 — 지금은 UserDefaults 키만 읽고 기본값을 쓴다.
 /// 기준: QuickTime Player 에서 스와이프 한 번(관성 포함 약 4500pt)이 약 3분(180초)을 움직인다는 관찰에서 0.04 로 잡았다가 0.05 초/pt 로 조정. 영상 길이와 무관.
