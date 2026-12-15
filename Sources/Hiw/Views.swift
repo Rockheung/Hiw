@@ -1221,7 +1221,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     }
 
     // MARK: 스와이프 중 가운데 키프레임 줄
-    // 프레임이 계속 바뀌는 상태가 디바운스(gestureQuiet)보다 길어지면 그 시간에 걸쳐 투명해지고,
+    // 프레임이 계속 바뀌는 상태가 디바운스(gestureQuiet)보다 길어지면 그 시간에 걸쳐 흐려지고 (완전히 사라지지는 않음),
     // 손가락은 그대로인데 프레임 변화가 디바운스만큼 멈추면 같은 시간에 걸쳐 다시 보인다. 제스처가 끝나면 사라진다.
     @Published var swipeStrip = false
     @Published var swipeStripFaded = false
@@ -1324,7 +1324,7 @@ struct VideoDetail: View {
             .overlay(alignment: .bottom) { sheet.opacity(controls ? 1 : 0).allowsHitTesting(controls) }
             .overlay(alignment: .center) {      // 스와이프 중: 가운데 반투명 키프레임 줄
                 if m.swipeStrip, !nearBottom {
-                    CenterKeyframeStrip(m: m).opacity(m.swipeStripFaded ? 0 : 1).allowsHitTesting(false).transition(.opacity)
+                    CenterKeyframeStrip(m: m).opacity(m.swipeStripFaded ? CenterKeyframeStrip.fadedOpacity : 1).allowsHitTesting(false).transition(.opacity)
                 }
             }
             .animation(.easeOut(duration: 0.18), value: controls)
@@ -1376,6 +1376,8 @@ struct VideoDetail: View {
 
 /// 스와이프 중 화면 가운데에 뜨는 키프레임 줄 (조작 불가, 지금 키프레임이 가운데)
 struct CenterKeyframeStrip: View {
+    /// 계속 탐색 중일 때의 불투명도: 영상을 가리지 않되 키프레임이 바뀌는 건 보이게
+    static let fadedOpacity = 0.3
     @ObservedObject var m: VideoModel
     var body: some View {
         ScrollViewReader { proxy in
