@@ -1103,10 +1103,11 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             display.show(pb)
             displayedIdx = wanted; ownMode = true
             updateShown(seconds: soft.time(of: wanted))
-        } else if dir != 0, let (j, pb) = soft.nearest(atOrBefore: wanted), j != displayedIdx,
-                  abs(wanted - j) <= 3, dir > 0 ? j > displayedIdx : j < displayedIdx {
-            // 목표 프레임은 아직 디코딩 중: 바로 근처(3프레임 이내)만 대신 보여 주고, 멀면 이전 프레임을 유지한다
-            // (먼 프레임을 보여 주면 GOP 경계에서 화면이 키프레임 쪽으로 튄다).
+        } else if dir != 0,
+                  let (j, pb) = displayedIdx >= 0 ? soft.decoded(after: displayedIdx, toward: wanted) : soft.nearest(atOrBefore: wanted),
+                  j != displayedIdx, dir > 0 ? j > displayedIdx : j < displayedIdx {
+            // 목표 프레임은 아직 디코딩 중: 진행 방향으로 이미 디코딩된 가장 가까운 프레임(없으면 키프레임)을 대신 보여 준다.
+            // 진행 방향으로만 바꾸므로 지나온 쪽으로 되돌아가 보이지는 않는다.
             display.show(pb)
             displayedIdx = j; ownMode = true
             updateShown(seconds: soft.time(of: j))
@@ -1215,11 +1216,28 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         scrubTime += step
         scrubTime = min(max(scrubTime, 0), max(duration - 0.001, 0))
         current = -1
-        let i = idx(at: scrubTime)
+        var i = idx(at: scrubTime)
+        // 빠른 탐색(bullet time 아님, FFmpeg CPU 디코딩): 이번 입력 한 번에 지나가는 프레임 수보다 가까이에 키프레임이 있으면 그 키프레임을 보여 준다.
+        // 키프레임은 혼자 디코딩되는 한 장이라 바로 나오고, 어차피 여러 프레임씩 건너뛰는 속도라 차이가 보이지 않는다. 위치(scrubTime)는 그대로 따른다.
+        if let soft, !bulletTime, soft.cpuDecoding {
+            let span = abs(step) / max(frameDur, 1e-6)
+            if let k = nearestKeyframeIndex(soft, around: scrubTime), Double(abs(k - i)) <= span { i = k }
+        }
         if i == lastFrame { return }
         lastFrame = i
         swipeFrameChanged()
         present(i, dir: dx > 0 ? 1 : (dx < 0 ? -1 : dir))
+    }
+
+    /// t 에 가장 가까운 키프레임의 프레임 번호
+    private func nearestKeyframeIndex(_ soft: SoftFrameSource, around t: Double) -> Int? {
+        let kf = soft.keyframes
+        guard !kf.isEmpty else { return nil }
+        var lo = 0, hi = kf.count
+        while lo < hi { let m = (lo + hi) / 2; if kf[m] <= t { lo = m + 1 } else { hi = m } }
+        let cands = [lo - 1, lo].filter { kf.indices.contains($0) }
+        guard let best = cands.min(by: { abs(kf[$0] - t) < abs(kf[$1] - t) }) else { return nil }
+        return soft.frameIndex(round: kf[best])
     }
 
     // MARK: 스와이프 중 가운데 키프레임 줄

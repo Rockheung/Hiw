@@ -197,6 +197,20 @@ final class SoftFrameSource: @unchecked Sendable {
         return gops[k]?.frames[idx]
     }
 
+    /// from(제외)과 to(포함) 사이에서 이미 디코딩된, to 에 가장 가까운 프레임 — 구간(GOP)과 무관 (빠른 탐색에서 진행 방향으로 대신 보여 줄 프레임)
+    func decoded(after from: Int, toward to: Int) -> (Int, CVPixelBuffer)? {
+        lock.lock(); defer { lock.unlock() }
+        var best: (Int, CVPixelBuffer)?
+        for g in gops.values {
+            for (j, pb) in g.frames {
+                let inRange = to >= from ? (j > from && j <= to) : (j < from && j >= to)
+                guard inRange else { continue }
+                if best == nil || abs(to - j) < abs(to - best!.0) { best = (j, pb) }
+            }
+        }
+        return best
+    }
+
     /// idx 이하에서 같은 GOP 안에 이미 디코딩된 가장 가까운 프레임 (목표 프레임이 아직 없을 때의 대체 표시용)
     func nearest(atOrBefore idx: Int) -> (Int, CVPixelBuffer)? {
         let k = gopIndex(forFrame: idx)
@@ -250,6 +264,11 @@ final class SoftFrameSource: @unchecked Sendable {
     // 빠르게 탐색해도 구간마다 디코더를 새로 띄우지 않는다. 자리가 없으면 기다리고, 기다리는 동안 필요 없어진 구간은 시작하지 않는다.
     static let maxSoftware = 2
     private var hwUsable: Bool { !hwBroken && allowHardware }
+    /// 지금 보려는 구간이 CPU(소프트웨어) 디코딩으로 가는가 — 하드웨어를 못 쓰거나, 이 파일에서 소프트웨어가 더 빠르다고 잰 경우
+    var cpuDecoding: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return !(hwUsable && (swFPS == 0 || hwFPS >= swFPS))
+    }
     /// lock 안에서
     private func free(_ hw: Bool) -> Bool { hw ? hwUsable && hwBusy == 0 : swBusy < Self.maxSoftware }
     /// lock 안에서: 자리를 잡고 디코딩 시작
@@ -333,10 +352,10 @@ final class SoftFrameSource: @unchecked Sendable {
             guard idx >= lo, idx < hi else { return }
             if tail, abs(self.time(of: idx) - t) > self.frameDur * 0.5 { return }      // 아직 색인되지 않은 프레임
             self.lock.lock()
-            if !gop.cancelled, gop.frames[idx] == nil { gop.frames[idx] = pb; got += 1 }
+            if gop.frames[idx] == nil { gop.frames[idx] = pb; got += 1 }      // 취소됐더라도 디코딩한 프레임은 저장
             let n = got
             self.lock.unlock()
-            if n % 6 == 0 { self.onFrames?() }
+            if n == 1 || n % 6 == 0 { self.onFrames?() }
         }
         lock.lock()
         let cancelled = gop.cancelled
@@ -367,12 +386,12 @@ final class SoftFrameSource: @unchecked Sendable {
             if idx >= hi { return false }
             if tail, t > time(of: count - 1) + frameDur * 0.5 { return false }      // 아직 색인되지 않은 프레임
             lock.lock(); let c = gop.cancelled || gop.done; let have = gop.frames[idx] != nil; lock.unlock()
-            if c { return false }
+            // 이미 디코딩한 프레임은 취소됐더라도 저장한다 (빠른 탐색에서는 키프레임 한 장이 나오기 전에 목표가 다음 구간으로 넘어가곤 한다)
             if idx >= lo, !have, let pb = reader.scaler.convert(f) {
                 lock.lock(); gop.frames[idx] = pb; lock.unlock()
-                n += 1; if n % 6 == 0 { onFrames?() }
+                n += 1; if n == 1 || n % 6 == 0 || c { onFrames?() }      // 첫 프레임은 바로 알린다
             }
-            return true
+            return !c
         }
         lock.lock(); if !gop.cancelled, !tail { gop.done = true }; lock.unlock()
         onFrames?()
