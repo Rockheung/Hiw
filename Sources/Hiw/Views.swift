@@ -732,6 +732,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     let clock = PlaybackClock()
     private var timeObserver: Any?
     private var gestureObserver: NSObjectProtocol?
+    private var pinchPanObserver: NSObjectProtocol?
     private var resumeAfterDrag = false
     private var gestureResume = false
     private var gestureTimer: Timer?
@@ -845,6 +846,11 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         player.volume = volume; player.isMuted = muted
         gestureObserver = NotificationCenter.default.addObserver(forName: .hiwGesture, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.gestureActivity() }
+        }
+        // 핀치를 이어 가며 옆으로 움직임 → 스와이프 탐색과 같게
+        pinchPanObserver = NotificationCenter.default.addObserver(forName: .hiwPinchPan, object: nil, queue: .main) { [weak self] n in
+            guard let dx = n.userInfo?["dx"] as? CGFloat, let t = n.userInfo?["t"] as? TimeInterval else { return }
+            MainActor.assumeIsolated { self?.scrub(dx: dx, shift: NSEvent.modifierFlags.contains(.shift), time: t) }
         }
         // AVFoundation 재생 중의 위치 갱신 (소프트 경로는 playTick 에서)
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 20), queue: .main) { [weak self] t in
@@ -965,6 +971,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         if let o = endObserver { NotificationCenter.default.removeObserver(o) }
         if let t = timeObserver { player.removeTimeObserver(t) }
         if let g = gestureObserver { NotificationCenter.default.removeObserver(g) }
+        if let g = pinchPanObserver { NotificationCenter.default.removeObserver(g) }
     }
 
     /// 재생이 끝에 닿았을 때: 반복이 켜져 있으면 처음부터 다시 재생, 아니면 끝에서 정지.
@@ -1471,6 +1478,12 @@ extension Notification.Name { static let hiwGesture = Notification.Name("hiw.ges
             MainActor.assumeIsolated { observe(e) }
             return e
         }
+    }
+    /// 핀치도 손가락 접촉이다 (핀치를 이어 가는 동안에는 스크롤 이벤트가 오지 않는다)
+    static func observeMagnify(_ e: NSEvent) {
+        lastEvent = ProcessInfo.processInfo.systemUptime
+        if e.phase.contains(.began) || e.phase.contains(.mayBegin) || e.phase.contains(.changed) { touching = true; momentum = false }
+        if e.phase.contains(.ended) || e.phase.contains(.cancelled) { touching = false }
     }
     /// 이벤트를 소비하는 다른 모니터(스와이프 탐색)도 부른다 — 모니터 호출 순서와 무관하게 상태를 맞추기 위해
     static func observe(_ e: NSEvent) {

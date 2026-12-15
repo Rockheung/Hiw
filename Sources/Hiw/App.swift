@@ -76,6 +76,7 @@ struct MagnifyModifier: ViewModifier {
     @State private var monitor: Any?
     @State private var on = HandlerBox<Bool>(true)
     @State private var box = HandlerBox<(CGFloat, NSEvent.Phase, NSPoint, NSWindow) -> Void>({ _, _, _, _ in })
+    @State private var pan = PinchPan()
     func body(content: Content) -> some View {
         on.f = enabled; box.f = handler
         return content
@@ -83,12 +84,37 @@ struct MagnifyModifier: ViewModifier {
                 monitor = NSEvent.addLocalMonitorForEvents(matching: .magnify) { e in
                     guard on.f, let w = e.window else { return e }
                     box.f(e.magnification, e.phase, e.locationInWindow, w)
+                    MainActor.assumeIsolated { TrackpadContact.observeMagnify(e); pan.track(e, in: w) }
                     return nil
                 }
             }
             .onDisappear { if let m = monitor { NSEvent.removeMonitor(m); monitor = nil } }
     }
 }
+/// 핀치를 이어 가며 손가락을 옆으로 옮기는 동작. macOS 는 손을 뗄 때까지 제스처 전체를 핀치로 보고 스크롤 이벤트를 보내지 않는다
+/// → 핀치 이벤트의 손가락 위치(두 손가락 중심)를 직접 읽어, 옆으로 움직인 만큼을 스와이프 탐색으로 보낸다 (.hiwPinchPan).
+@MainActor final class PinchPan {
+    static let start: CGFloat = 8          // 중심이 이만큼(pt) 옆으로 움직이면 탐색으로 본다 (핀치 중 흔들림과 구분)
+    private var last: CGFloat?
+    private var moved: CGFloat = 0
+    private var panning = false
+
+    func track(_ e: NSEvent, in w: NSWindow) {
+        if e.phase.contains(.began) || e.phase.contains(.mayBegin) { last = nil; moved = 0; panning = false }
+        if e.phase.contains(.ended) || e.phase.contains(.cancelled) { last = nil; moved = 0; panning = false; return }
+        let ts = e.touches(matching: .touching, in: w.contentView)
+        guard ts.count >= 2 else { last = nil; return }
+        let width = ts.first!.deviceSize.width        // 트랙패드 폭 (pt)
+        let cx = ts.reduce(0) { $0 + $1.normalizedPosition.x } / CGFloat(ts.count) * width
+        defer { last = cx }
+        guard let l = last else { return }
+        let dx = cx - l                                // 손가락이 실제로 움직인 양 (오른쪽 +)
+        if !panning { moved += dx; if abs(moved) < Self.start { return }; panning = true }
+        NotificationCenter.default.post(name: .hiwPinchPan, object: nil, userInfo: ["dx": dx, "t": e.timestamp])
+    }
+}
+extension Notification.Name { static let hiwPinchPan = Notification.Name("hiw.pinchPan") }
+
 extension View {
     func onMagnify(enabled: Bool = true, _ h: @escaping (CGFloat, NSEvent.Phase, NSPoint, NSWindow) -> Void) -> some View { modifier(MagnifyModifier(enabled: enabled, handler: h)) }
 }
