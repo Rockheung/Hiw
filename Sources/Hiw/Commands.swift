@@ -5,7 +5,7 @@ import SwiftUI
 enum HiwCommand: String {
     case open, openURI, closePlayer
     case togglePlay, nextKeyframe, prevKeyframe, nextFrame, prevFrame, toggleLoop
-    case rotateCW, rotateCCW, toggleFill, swapSide, resetZoom
+    case rotateCW, rotateCCW, toggleFill, swapSide, resetZoom, toggleGrid
 }
 
 extension Notification.Name { static let hiwCommand = Notification.Name("hiw.command") }
@@ -64,7 +64,8 @@ struct HiwCommands: Commands {
             Button("반시계 방향으로 회전") { send(.rotateCCW) }.keyboardShortcut("r", modifiers: .shift)
             Button("가득 채우기 / 전체 보기") { send(.toggleFill) }.keyboardShortcut("z", modifiers: [])
             Button("확대 초기화") { send(.resetZoom) }.keyboardShortcut("0", modifiers: [])
-            Button("재생 영역 좌우 바꾸기") { send(.swapSide) }.keyboardShortcut("s", modifiers: [])
+            Button("목록을 반대쪽으로") { send(.swapSide) }.keyboardShortcut("s", modifiers: [])
+            Button("목록 접기·펼치기") { send(.toggleGrid) }.keyboardShortcut("g", modifiers: [])
             Divider()
         }
     }

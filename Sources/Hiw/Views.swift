@@ -40,22 +40,59 @@ struct ContentView: View {
     @AppStorage("open.restoreLast") private var restoreLast = true
     @AppStorage("open.last") private var lastLocation = ""
 
-    @AppStorage("playerOnRight") private var playerOnRight = false
+    @AppStorage("playerOnRight") private var playerOnRight = false      // 이전 설정 (목록 위치의 기본값으로만 읽는다)
+    @AppStorage("grid.edge") private var gridEdgeRaw = ""
+    @AppStorage("grid.extent") private var gridExtent: Double = -1      // 가장자리 목록의 폭/높이. -1: 자동
+    @AppStorage("grid.collapsed") private var gridCollapsed = false
+    @AppStorage("grid.handleX") private var handleX: Double = 0.97      // 접힌 버튼 위치 (창 크기 대비 0…1)
+    @AppStorage("grid.handleY") private var handleY: Double = 0.5
+    @State private var panelOffset = CGSize.zero        // 가운데 패널을 끌어 옮긴 양
+    @State private var dragBase: CGFloat?                // 경계선 끌기 시작 시점의 목록 크기
+    @State private var panelBase: CGSize?
     @State private var fill = false
-    private static let minGrid: CGFloat = 172
+    private static let spring = Animation.spring(response: 0.38, dampingFraction: 0.86)
 
-    private func player(side: CGFloat) -> some View {
+    private var gridEdge: GridEdge { GridEdge(rawValue: gridEdgeRaw) ?? (playerOnRight ? .leading : .trailing) }
+    private func layout(_ size: CGSize) -> GridLayout {
+        GridLayout(size: size, edge: gridEdge, extent: gridExtent < 0 ? nil : gridExtent, collapsed: gridCollapsed, panelOffset: panelOffset)
+    }
+    /// 지금 보고 있는 위치 (목록 맨 위에 표시)
+    private var location: String? {
+        if !lastLocation.isEmpty, items.isEmpty || items.allSatisfy({ $0.url.path.hasPrefix(lastLocation + "/") }) { return lastLocation }
+        return commonFolder(items.map(\.url))
+    }
+
+    private func player(_ r: CGRect) -> some View {
         ZStack {
             Color.black
             if let m = opened {
-                PlayerPane(item: m, items: items, fill: fill, underTrafficLights: !playerOnRight, onNav: { opened = $0 })
+                PlayerPane(item: m, items: items, fill: fill, underTrafficLights: r.minX < 1 && r.minY < 1, onNav: { opened = $0 })
             }
         }
-        .frame(width: side).frame(maxHeight: .infinity)
+        .frame(width: max(r.width, 0), height: max(r.height, 0))
         .clipped()
+        .position(x: r.midX, y: r.midY)
     }
 
-    private var grid: some View {
+    private func grid(underLights: Bool, panel: Bool, size: CGSize) -> some View {
+        VStack(spacing: 0) {
+            LocationBar(path: location, leadingInset: underLights ? 78 : 10, onCollapse: opened != nil ? { collapseGrid(size) } : nil)
+                .background(panel ? Color.black.opacity(0.25) : .clear)
+                .gesture(panel ? DragGesture(coordinateSpace: .named("root"))      // 가운데 패널: 위쪽 막대를 끌어 옮긴다
+                    .onChanged { v in
+                        if panelBase == nil { panelBase = panelOffset }
+                        let l = layout(size), p = l.panelSize
+                        let mx = max(0, (size.width - p.width) / 2), my = max(0, (size.height - p.height) / 2)
+                        panelOffset = CGSize(width: min(max(panelBase!.width + v.translation.width, -mx), mx),
+                                             height: min(max(panelBase!.height + v.translation.height, -my), my))
+                    }
+                    .onEnded { _ in panelBase = nil } : nil)
+            Divider()
+            gridBody
+        }
+    }
+
+    private var gridBody: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 6)], spacing: 6) {
@@ -68,7 +105,7 @@ struct ContentView: View {
                             .onTapGesture { selected = it.url; opened = it }
                             .id(it.id)
                     }
-                }.padding(6).padding(.top, opened == nil || playerOnRight ? 24 : 0)      // 목록이 왼쪽 끝이면 창 버튼 자리를 비운다
+                }.padding(6)
             }
             .background(Color.black.opacity(hovered != nil ? 0.3 : 0))      // 칸 사이·바탕도 함께 어둡게
             .animation(.easeOut(duration: GridCell.zoomDuration), value: hovered)
@@ -76,7 +113,6 @@ struct ContentView: View {
             .onChange(of: selected) { _, s in if let s { withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(s) } } }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .windowBackgroundColor))
         .overlay {
             if items.isEmpty {
                 VStack(spacing: 12) {
@@ -87,17 +123,83 @@ struct ContentView: View {
         }
     }
 
+    // MARK: 목록 접기·펼치기
+    private func collapseGrid(_ size: CGSize) {
+        guard opened != nil else { return }
+        // 버튼은 목록이 있던 변의 가운데(가운데 패널이었으면 패널 자리)에 둔다
+        let e = gridEdge
+        let mid: CGPoint = switch e {
+        case .leading: CGPoint(x: 0, y: size.height / 2)
+        case .trailing: CGPoint(x: size.width, y: size.height / 2)
+        case .top: CGPoint(x: size.width / 2, y: 0)
+        case .bottom: CGPoint(x: size.width / 2, y: size.height)
+        case .center: CGPoint(x: size.width / 2, y: size.height / 2)
+        }
+        let p = GridLayout.snap(mid, to: e, in: size)
+        handleX = p.x / max(size.width, 1); handleY = p.y / max(size.height, 1)
+        withAnimation(Self.spring) { gridCollapsed = true }
+    }
+    private func expandGrid(at edge: GridEdge) {
+        // 붙을 곳을 먼저 정하고(접힌 상태로 그쪽 변·가운데에 놓임) 다음 틀에서 펼친다 → 그 자리에서 커지며 열린다
+        var t = Transaction(); t.disablesAnimations = true
+        withTransaction(t) { gridEdgeRaw = edge.rawValue; if edge == .center { panelOffset = .zero } }
+        DispatchQueue.main.async { withAnimation(Self.spring) { gridCollapsed = false } }
+    }
+    private func toggleGrid(_ size: CGSize) {
+        if gridCollapsed { expandGrid(at: gridEdge) } else { collapseGrid(size) }
+    }
+
     var body: some View {
         GeometryReader { g in
-            // 영상 영역은 창 높이만큼의 정사각형. 창이 좁으면 목록 한 칸 폭을 남기고 줄인다.
-            let side = max(0, min(g.size.height, g.size.width - Self.minGrid))
-            let _ = updateGridWidth(g.size.width - (opened != nil ? side : 0))
-            HStack(spacing: 0) {
+            let L = layout(g.size)
+            let full = opened == nil
+            let gr = full ? CGRect(origin: .zero, size: g.size) : L.grid
+            let panel = !full && gridEdge == .center
+            let _ = updateGridWidth(gr.width)
+            let _ = updateSize(g.size)
+            ZStack(alignment: .topLeading) {
                 // 처음엔 목록만. 항목을 클릭하면 영상 영역이 나타난다.
-                if opened != nil, !playerOnRight { player(side: side) }
-                grid
-                if opened != nil, playerOnRight { player(side: side) }
+                if !full { player(L.player) }
+                if !full, L.docked {
+                    let d = L.divider
+                    let sign: CGFloat = gridEdge == .leading || gridEdge == .top ? 1 : -1
+                    GridDivider(horizontal: gridEdge.horizontal,
+                                onDrag: { delta in
+                                    if dragBase == nil { dragBase = L.dockedExtent }
+                                    gridExtent = Double(dragBase! + delta * sign)
+                                },
+                                onEnd: { dragBase = nil; gridExtent = Double(layout(g.size).dockedExtent) },
+                                onCollapse: { collapseGrid(g.size) })
+                        .frame(width: d.width, height: d.height).position(x: d.midX, y: d.midY)
+                }
+                grid(underLights: !panel && gr.minX < 1 && gr.minY < 1, panel: panel, size: g.size)
+                    .frame(width: max(panel ? L.panelSize.width : gr.width, 0), height: max(panel ? L.panelSize.height : gr.height, 0))
+                    .background(Color(nsColor: .windowBackgroundColor))
+                    .clipShape(RoundedRectangle(cornerRadius: panel ? 12 : 0))
+                    .overlay { if panel { RoundedRectangle(cornerRadius: 12).stroke(.white.opacity(0.15)) } }
+                    .shadow(color: .black.opacity(panel ? 0.5 : 0), radius: 20, y: 6)
+                    // 가운데 패널은 크기를 고정한 채 배율로 작게↔크게 (내용이 다시 배치되지 않게)
+                    .scaleEffect(panel ? gr.width / max(L.panelSize.width, 1) : 1)
+                    .frame(width: max(gr.width, 0), height: max(gr.height, 0))
+                    .position(x: gr.midX, y: gr.midY)
+                    .opacity(!full && gridCollapsed ? 0 : 1)
+                    .allowsHitTesting(full || !gridCollapsed)
+                if !full, gridCollapsed {
+                    GridHandle(position: CGPoint(x: handleX * g.size.width, y: handleY * g.size.height), size: g.size,
+                               onMove: { p in handleX = p.x / g.size.width; handleY = p.y / g.size.height },
+                               onDrop: { p in
+                                   let z = GridLayout.zone(for: p, in: g.size)
+                                   let s = GridLayout.snap(p, to: z, in: g.size)
+                                   withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
+                                       handleX = s.x / g.size.width; handleY = s.y / g.size.height
+                                   }
+                                   var t = Transaction(); t.disablesAnimations = true
+                                   withTransaction(t) { gridEdgeRaw = z.rawValue; panelOffset = .zero }
+                               },
+                               onOpen: { expandGrid(at: GridLayout.zone(for: CGPoint(x: handleX * g.size.width, y: handleY * g.size.height), in: g.size)) })
+                }
             }
+            .coordinateSpace(name: "root")
         }
         .ignoresSafeArea()
         .frame(minWidth: 800, minHeight: 400)
@@ -137,7 +239,8 @@ struct ContentView: View {
             case .openURI: showURI = true
             case .closePlayer: opened = nil
             case .toggleFill: fill.toggle()
-            case .swapSide: playerOnRight.toggle()
+            case .swapSide: withAnimation(Self.spring) { gridEdgeRaw = gridEdge.opposite.rawValue }
+            case .toggleGrid: toggleGrid(windowSize)
             default: break
             }
         }
@@ -145,7 +248,8 @@ struct ContentView: View {
             guard mods.intersection([.command, .control, .option, .shift]).isEmpty else { return false }
             switch code {
             case 53 where opened != nil: opened = nil      // Esc: 영상 영역 닫기 (목록 전체 화면)
-            case 1: playerOnRight.toggle()      // S: 영상 영역 좌우 바꾸기
+            case 1: withAnimation(Self.spring) { gridEdgeRaw = gridEdge.opposite.rawValue }      // S: 목록을 반대쪽으로
+            case 5 where opened != nil: toggleGrid(windowSize)      // G: 목록 접기·펼치기
             case 6: fill.toggle()               // Z: 전체 보기 ↔ 가득 채우기
             // 목록만 보일 때: 방향키로 선택, Return·space 로 열기
             case 123, 124, 125, 126 where opened == nil && !items.isEmpty: moveSelection(code)
@@ -185,6 +289,10 @@ struct ContentView: View {
         lastLocation = (urls.count == 1 && !dir.boolValue ? u.deletingLastPathComponent() : u).path
     }
 
+    @State private var windowSize = CGSize(width: 800, height: 400)
+    private func updateSize(_ s: CGSize) {
+        if s != windowSize { DispatchQueue.main.async { windowSize = s } }
+    }
     private func updateGridWidth(_ w: CGFloat) {
         if abs(w - gridWidth) > 0.5 { DispatchQueue.main.async { gridWidth = w } }
     }
