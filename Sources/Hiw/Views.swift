@@ -1129,14 +1129,12 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             updateShown(seconds: soft.time(of: wanted))
         } else if dir != 0, soft.cpuDecoding {
             // CPU 디코딩, 목표 프레임은 아직 디코딩 중: 디코딩된 프레임 중 목표 프레임의 가장 가까운 이전 프레임, 또는 목표 프레임이 속한 구간의
-            // 키프레임(디코딩돼 있을 때) — 둘 중 목표 프레임에 더 가까운 것. 지금 보이는 프레임보다 목표 프레임에 더 가깝고
-            // 스와이프 방향 쪽일 때만 바꾼다 (반대 방향으로 되돌아가 보이지 않게).
+            // 키프레임(디코딩돼 있을 때) — 둘 중 목표 프레임에 더 가까운 것. 스와이프 방향 쪽일 때만 바꾼다 (반대 방향으로 되돌아가 보이지 않게).
             var cands: [(Int, CVPixelBuffer)] = []
             if let c = soft.decoded(atOrBefore: wanted) { cands.append(c) }
             if let k = placeholderKey, let pb = soft.frame(k) { cands.append((k, pb)) }
-            let gap = displayedIdx >= 0 ? abs(wanted - displayedIdx) : Int.max
             if let (j, pb) = cands
-                .filter({ $0.0 != displayedIdx && abs(wanted - $0.0) < gap && (displayedIdx < 0 || (dir > 0 ? $0.0 > displayedIdx : $0.0 < displayedIdx)) })
+                .filter({ $0.0 != displayedIdx && (displayedIdx < 0 || (dir > 0 ? $0.0 > displayedIdx : $0.0 < displayedIdx)) })
                 .min(by: { abs(wanted - $0.0) < abs(wanted - $1.0) }) {
                 display.show(pb)
                 displayedIdx = j; ownMode = true
