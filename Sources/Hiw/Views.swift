@@ -1272,7 +1272,7 @@ extension View { func onKey(_ h: @escaping (UInt16, NSEvent.ModifierFlags) -> Bo
 final class HandlerBox<F> { var f: F; init(_ f: F) { self.f = f } }
 
 /// 이미지용: 두 손가락 가로 스와이프(오른쪽 = 다음) → -1(이전)/+1(다음). 손가락(관성 포함)이 움직이는 동안
-/// 일정 거리마다 계속 넘기되, 초당 6장을 넘지 않는다 (스로틀 중에 쌓인 이동량은 버려 몰아서 넘어가지 않게).
+/// 일정 거리마다 계속 넘기되, 시스템 키 반복 속도보다 빠르지 않게 (스로틀 중에 쌓인 이동량은 버려 몰아서 넘어가지 않게).
 struct SwipeModifier: ViewModifier {
     let enabled: Bool
     let handler: (Int) -> Void
@@ -1284,7 +1284,8 @@ struct SwipeModifier: ViewModifier {
         return content
             .onAppear {
                 var accum: CGFloat = 0, last = Date.distantPast, lastFire = Date.distantPast
-                let stepDistance: CGFloat = 30, minInterval = 1.0 / 6
+                // 상한은 시스템 키 반복 속도 — 방향키를 누르고 있을 때와 같은 빠르기 (시스템 설정 > 키보드)
+                let stepDistance: CGFloat = 30, minInterval = max(NSEvent.keyRepeatInterval, 1.0 / 30)
                 monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { e in
                     guard on.f, e.phase != [] || e.momentumPhase != [] else { return e }
                     let now = Date()
