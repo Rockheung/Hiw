@@ -35,14 +35,43 @@ struct ControlBar: View {
         HStack(spacing: 10) {
             Button { m.toggle() } label: { Image(systemName: clock.playing ? "pause.fill" : "play.fill").frame(width: 18) }
                 .help("재생/일시정지 (space)")
+            VolumeControl(m: m)
             Text(timeText(clock.position)).monospacedDigit()
             SeekBar(m: m, clock: clock)
             Text(timeText(clock.duration)).monospacedDigit().foregroundStyle(.secondary)
             Button { m.loop.toggle() } label: { Image(systemName: "repeat") }
                 .foregroundStyle(m.loop ? Color.accentColor : Color.secondary)
-                .help("반복 재생 (L)  ·  ←/→ 키프레임  F/⇧F 프레임  R 회전  Z 채우기  S 좌우")
+                .help("반복 재생 (L)  ·  ←/→ 키프레임  F/⇧F 프레임  M 음소거  R 회전  Z 채우기  S 목록 반대쪽  G 목록 접기")
         }
         .buttonStyle(.plain).font(.caption)
+    }
+}
+
+/// 볼륨: 스피커 아이콘(누르면 음소거), 마우스를 올리면 슬라이더가 펼쳐진다 (관례: 재생 버튼 옆).
+struct VolumeControl: View {
+    @ObservedObject var m: VideoModel
+    @State private var hover = false
+    @State private var editing = false
+
+    private var icon: String {
+        if m.muted || m.volume <= 0 { return "speaker.slash.fill" }
+        return m.volume < 0.34 ? "speaker.wave.1.fill" : m.volume < 0.67 ? "speaker.wave.2.fill" : "speaker.wave.3.fill"
+    }
+    var body: some View {
+        HStack(spacing: 6) {
+            Button { m.muted.toggle() } label: { Image(systemName: icon).frame(width: 20, alignment: .leading) }
+                .help(m.muted ? "음소거 해제 (M)" : "음소거 (M)")
+            if hover || editing {
+                Slider(value: Binding(get: { Double(m.muted ? 0 : m.volume) },
+                                      set: { m.volume = Float($0); if m.muted, $0 > 0 { m.muted = false } }),
+                       in: 0...1) { e in editing = e }
+                    .controlSize(.mini)
+                    .frame(width: 72)
+                    .transition(.opacity.combined(with: .move(edge: .leading)))
+            }
+        }
+        .contentShape(Rectangle())
+        .onHover { h in withAnimation(.easeOut(duration: 0.15)) { hover = h } }
     }
 }
 

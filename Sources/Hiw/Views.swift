@@ -450,6 +450,7 @@ struct GridCell: View {
                 if !hover, let badge {
                     chip(badge.spec, side: s, alignment: .topTrailing)      // 해상도 · 비트레이트
                     chip(badge.type, side: s, alignment: .topLeading)       // 형식 · 코덱
+                    if let len = badge.length { chip(len, side: s, alignment: .bottomLeading) }      // 재생 시간
                 }
             }
             .frame(width: s, height: s, alignment: .center)
@@ -790,6 +791,17 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     @Published var slowOpen = false      // macOS 가 여는 데 너무 오래 걸려 FFmpeg 로 표시 중 (코덱은 문제없음)
     @Published var undecodable = false   // 이 Mac 이 디코딩하지 못하는 코덱 → 프록시 필요
     @Published var convertError: String?
+    /// 볼륨 0…1 과 음소거 (영상마다가 아니라 앱 전체에서 기억한다)
+    @Published var volume = UserDefaults.standard.object(forKey: "play.volume") as? Float ?? 1 {
+        didSet { UserDefaults.standard.set(volume, forKey: "play.volume"); applyVolume() }
+    }
+    @Published var muted = UserDefaults.standard.bool(forKey: "play.muted") {
+        didSet { UserDefaults.standard.set(muted, forKey: "play.muted"); applyVolume() }
+    }
+    private func applyVolume() {
+        player.volume = volume; player.isMuted = muted
+        audio?.setVolume(volume, muted: muted)
+    }
     @Published var loop = UserDefaults.standard.object(forKey: "play.loop") as? Bool ?? true      // 반복 재생 (끝에 닿으면 처음부터)
     @Published var ownMode = false     // true: 직접 그린 프레임 표시, false: AVPlayerView (재생 중)
     @Published var activity = 0        // 탐색 조작 횟수 — 키프레임 줄을 잠깐 띄운다
@@ -851,6 +863,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         player = AVPlayer(playerItem: item)
         observeEnd(item)
         TrackpadContact.install()
+        player.volume = volume; player.isMuted = muted
         gestureObserver = NotificationCenter.default.addObserver(forName: .hiwGesture, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.gestureActivity() }
         }
@@ -918,7 +931,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                             : foreign ? "이 형식은 macOS 가 열지 못해 FFmpeg 로 표시합니다 (최대 1600폭, 처음 지나가는 구간은 느릴 수 있음)"
                                       : "이 Mac 은 이 코덱을 디코딩하지 못해 FFmpeg 소프트웨어 디코딩으로 표시합니다 (최대 1600폭, 처음 지나가는 구간은 느릴 수 있음)"
                     present(0, dir: 0)
-                    audio = await audioOpen.value; trace("audio ready")      // 소리와 재생 시계
+                    audio = await audioOpen.value; applyVolume(); trace("audio ready")      // 소리와 재생 시계
                     await autoPlay()
                     return
                 } catch {
@@ -1317,6 +1330,7 @@ struct VideoDetail: View {
             case 125: m.jump(1)
             case 49: m.toggle()
             case 37: m.loop.toggle()                             // L: 반복 재생
+            case 46: m.muted.toggle()                            // M: 음소거
             default: return false
             }
             return true

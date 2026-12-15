@@ -29,6 +29,8 @@ final class FFAudioPlayer: @unchecked Sendable {
 
     var time: Double { sync.currentTime().seconds }
 
+    func setVolume(_ v: Float, muted: Bool) { renderer.volume = v; renderer.isMuted = muted }
+
     func play(from t: Double) {
         pause()
         isPlaying = true

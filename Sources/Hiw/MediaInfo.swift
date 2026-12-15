@@ -5,7 +5,7 @@ import CFFmpeg
 enum MediaInfo {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var cache: [URL: Badge] = [:]
-    struct Badge: Sendable { let type: String; let spec: String }   // type: 'webm · vp9', spec: '4K · 10.2 Mbps'
+    struct Badge: Sendable { let type: String; let spec: String; let length: String? }   // type: 'webm · vp9', spec: '4K · 10.2 Mbps', length: '01:02:03'
 
     private static func codecName(fourcc c: UInt32) -> String {
         let s = String(bytes: [UInt8((c >> 24) & 255), UInt8((c >> 16) & 255), UInt8((c >> 8) & 255), UInt8(c & 255)], encoding: .ascii) ?? "?"
@@ -20,22 +20,31 @@ enum MediaInfo {
         default: return s.trimmingCharacters(in: .whitespaces).lowercased() }
     }
 
+    /// HH:mm:ss
+    static func hms(_ t: Double) -> String {
+        let n = Int(t.rounded(.down))
+        return String(format: "%02d:%02d:%02d", n / 3600, n / 60 % 60, n % 60)
+    }
+
     static func badge(for url: URL) async -> Badge? {
         lock.lock(); let hit = cache[url]; lock.unlock()
         if let hit { return hit }
         var w = 0.0, h = 0.0, bps = 0.0
         var codec = ""
+        var dur = 0.0
         let asset = AVURLAsset(url: url)
         if let tr = try? await asset.loadTracks(withMediaType: .video).first,
            let size = try? await tr.load(.naturalSize), let t = try? await tr.load(.preferredTransform) {
             let d = size.applying(t); w = abs(d.width); h = abs(d.height)
             bps = Double((try? await tr.load(.estimatedDataRate)) ?? 0)
             if let fd = (try? await tr.load(.formatDescriptions))?.first { codec = codecName(fourcc: CMFormatDescriptionGetMediaSubType(fd)) }
+            if let d = try? await asset.load(.duration).seconds, d.isFinite { dur = d }
         } else if let src = try? openVideoSource(url) {
             // AVFoundation 이 못 여는 컨테이너
             codec = src.info.codecName
             w = Double(src.info.displayWidth); h = Double(src.info.displayHeight)
             bps = Double(src.info.bitRate)
+            dur = src.duration ?? 0
         }
         if bps <= 0, let dur = try? await asset.load(.duration).seconds, dur.isFinite, dur > 0,
            let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? Int {
@@ -48,7 +57,7 @@ enum MediaInfo {
         if bps > 0 { s += bps >= 1e6 ? String(format: " · %.1f Mbps", bps / 1e6) : String(format: " · %.0f kbps", bps / 1e3) }
         let ext = url.pathExtension.lowercased()
         let type = [ext, codec].filter { !$0.isEmpty }.reduce("") { $0.isEmpty ? $1 : ($0 == $1 ? $0 : "\($0) · \($1)") }
-        let b = Badge(type: type, spec: s)
+        let b = Badge(type: type, spec: s, length: dur > 0 ? hms(dur) : nil)
         lock.lock(); cache[url] = b; lock.unlock()
         return b
     }
