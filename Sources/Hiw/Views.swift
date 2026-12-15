@@ -1210,8 +1210,10 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         let floor = ScrubSettings.slowFactor(frameDur: frameDur)             // 이 영상에서 가장 느린 배율 (1pt = 1프레임)
         let factor = ScrubSettings.gain(speed: scrubSpeed, floor: floor) / (shift ? ScrubSettings.shiftDivisor : 1)
         clock.scrubbing = true; clock.scrubFactor = factor; clock.scrubFloor = floor            // 탐색 바 손잡이 크기로 강도를 보여 준다
-        // 손잡이가 커지면(느린 탐색) 가운데 키프레임 줄은 완전히 사라지고, 원래 크기로 돌아오면 다시 보인다 — 손잡이와 같은 시점·같은 애니메이션
-        if clock.knobEnlarged != slowScrub { withAnimation(PlaybackClock.knobAnimation) { slowScrub = clock.knobEnlarged } }
+        // 느린 스와이프(속도가 곡선 기준 속도 아래, 또는 Shift 정밀 탐색) — 탐색 바 손잡이를 키우는 바로 그 조건 —
+        // 에서는 가운데 키프레임 줄을 완전히 숨기고, 다시 빨라지면 보인다 (손잡이와 같은 애니메이션)
+        let slow = shift || scrubSpeed < ScrubSettings.curveSpeed
+        if slow != slowScrub { withAnimation(PlaybackClock.knobAnimation) { slowScrub = slow } }
         scrubTime += Double(dx) * ScrubSettings.secondsPerPoint * factor
         scrubTime = min(max(scrubTime, 0), max(duration - 0.001, 0))
         current = -1
@@ -1227,7 +1229,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     // 손가락은 그대로인데 프레임 변화가 디바운스만큼 멈추면 같은 시간에 걸쳐 다시 보인다. 제스처가 끝나면 사라진다.
     @Published var swipeStrip = false
     @Published var swipeStripFaded = false
-    @Published var slowScrub = false        // 탐색 바 손잡이가 커진 상태 (느린 탐색) → 가운데 줄 숨김
+    @Published var slowScrub = false        // 느린 스와이프 (탐색 바 손잡이가 커지는 조건) → 가운데 줄 숨김
     private var changeRunStart: Double?
     private var stillTimer: Timer?
     private func swipeFrameChanged() {
