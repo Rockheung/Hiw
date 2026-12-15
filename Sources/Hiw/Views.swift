@@ -1228,9 +1228,12 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     @Published var swipeStrip = false
     @Published var swipeStripFaded = false
     // MARK: bullet time — 손가락을 댄 채 실제 재생(1×)보다 느리게 탐색하는 상태. 탐색 바 손잡이가 커지고 가운데 키프레임 줄은 숨는다.
-    // 들어감: 손가락이 닿은 상태에서 탐색 속도 < 1× 가 디바운스(gestureQuiet) 동안 유지 (Shift 정밀 탐색은 바로)
-    // 나옴: 탐색 속도 > 1.25× (히스테리시스: 기준 근처에서 깜빡이지 않게), 또는 손을 뗌 (관성 구간은 bullet time 이 아니다)
-    static let bulletEnter = 1.0, bulletExit = 1.25
+    // 들어감: 손가락이 닿은 상태에서 탐색 속도 < bulletEnter 가 디바운스(gestureQuiet) 동안 유지 (Shift 정밀 탐색은 바로)
+    // 나옴: 탐색 속도 > bulletExit (히스테리시스: 기준 근처에서 깜빡이지 않게), 또는 손을 뗌 (관성 구간은 bullet time 이 아니다)
+    // 기준값: 1× 는 거의 멈춘 손가락(약 30pt/초)이라 너무 엄격했다. 스와이프 곡선이 눈에 띄게 촘촘해지는 구간(이득이 하위 25%)이
+    // 약 10× 라서 8× 로 들어가고 10× 로 나온다. 설정 키: scrub.bulletEnter / scrub.bulletExit
+    static var bulletEnter: Double { let v = UserDefaults.standard.double(forKey: "scrub.bulletEnter"); return v > 0 ? v : 8 }
+    static var bulletExit: Double { let v = UserDefaults.standard.double(forKey: "scrub.bulletExit"); return v > 0 ? v : 10 }
     @Published var bulletTime = false
     private var mediaRate = 0.0              // 탐색 속도: 영상 초 / 실제 초 (평활)
     private var belowSince: Double?
