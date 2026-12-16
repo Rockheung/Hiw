@@ -1,0 +1,155 @@
+import VideoToolbox
+import XCTest
+@testable import Hiw
+
+/// 불릿 모드 역방향 스텝 측정 (수동 실행). HIW_BENCH_FILE=영상 경로, HIW_BENCH_MODE=old|prefetch|proxy
+/// old: bullet·프록시 없음 (스케줄러 변경은 포함 — 변경 전 코드와 같지 않다) / prefetch: bullet 이웃 구간 미리 디코딩만 / proxy: 부분 인트라 프록시까지
+final class ProxyBench: XCTestCase {
+    func testBulletBackwardSteps() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let path = env["HIW_BENCH_FILE"] else { throw XCTSkip("HIW_BENCH_FILE 없음") }
+        let mode = env["HIW_BENCH_MODE"] ?? "proxy"
+        setenv("HIW_PROXY", mode == "proxy" ? "1" : "0", 1)
+        let s = try await SoftFrameSource.make(url: URL(fileURLWithPath: path))
+        s.allowHardware = env["HIW_BENCH_HW"] == "1"      // 기본은 CPU 전용, 1 이면 하드웨어 엔진도
+        while !s.indexed { try await Task.sleep(nanoseconds: 50_000_000) }
+        s.bullet = mode != "old"
+        let top = Int(env["HIW_BENCH_TOP"] ?? "") ?? 1210, bottom = Int(env["HIW_BENCH_BOTTOM"] ?? "") ?? 810
+        let interval = Double(env["HIW_BENCH_INTERVAL"] ?? "") ?? 0.05
+
+        func show(_ i: Int, dir: Int) async -> Double {
+            let t0 = Date()
+            s.request(i, dir: dir)
+            while s.frame(i) == nil, Date().timeIntervalSince(t0) < 60 { try? await Task.sleep(nanoseconds: 2_000_000) }
+            if s.frame(i) == nil { XCTFail("프레임 \(i) 가 60초 안에 나오지 않음") }
+            return Date().timeIntervalSince(t0)
+        }
+        if env["HIW_BENCH_PLAYFIRST"] == "1" {      // 먼저 재생하듯 정방향으로 지나간다 (bullet 아님): 지나간 프레임이 프록시에 남는가
+            s.bullet = false
+            var i = bottom
+            while i < top { i += 1; s.request(i, dir: 1); while s.frame(i) == nil { try? await Task.sleep(nanoseconds: 2_000_000) } }
+            try await Task.sleep(nanoseconds: 500_000_000)
+            print(String(format: "BENCH %@ play-first: proxyFrames=%d", mode, s.proxyFrames))
+            s.bullet = mode != "old"
+        }
+        _ = await show(top, dir: 0)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        func pass(_ name: String, from a: Int, to b: Int) async {
+            var waits: [Double] = []
+            let d = b > a ? 1 : -1
+            var i = a
+            while i != b {
+                i += d
+                let w = await show(i, dir: d)
+                waits.append(w)
+                if w > 0.05 { print(String(format: "LATE %@ idx=%d wait=%.3f", name, i, w)) }
+                if w < interval { try? await Task.sleep(nanoseconds: UInt64((interval - w) * 1e9)) }
+            }
+            let late = waits.filter { $0 > 0.05 }
+            print(String(format: "BENCH %@ %@ %@: steps=%d late(>50ms)=%d stall=%.2fs max=%.3fs proxyFrames=%d",
+                         mode, (path as NSString).lastPathComponent, name, waits.count, late.count, late.reduce(0, +), waits.max() ?? 0, s.proxyFrames))
+        }
+        await pass("back1", from: top, to: bottom)
+        await pass("fwd", from: bottom, to: top)
+        await pass("back2", from: top, to: bottom)
+    }
+
+    /// 프록시에서 풀어 보여 주던 프레임이 refine 뒤 원본으로 바뀌는가
+    func testRefineReplacesProxyFrame() async throws {
+        guard let path = ProcessInfo.processInfo.environment["HIW_BENCH_FILE"] else { throw XCTSkip("HIW_BENCH_FILE 없음") }
+        setenv("HIW_PROXY", "1", 1)
+        let s = try await SoftFrameSource.make(url: URL(fileURLWithPath: path))
+        s.allowHardware = false
+        while !s.indexed { try await Task.sleep(nanoseconds: 50_000_000) }
+        s.bullet = true
+        let kf = s.keyframes
+        let start = s.frameIndex(round: kf[2]) + 5
+        // 구간 2 를 거꾸로 지나 구간 1 까지: 지나온 프레임이 프록시에 들어간다
+        for i in stride(from: start, through: start - 20, by: -1) {
+            s.request(i, dir: -1)
+            while s.frame(i) == nil { try await Task.sleep(nanoseconds: 5_000_000) }
+        }
+        // 멀리 갔다가(원본 구간 캐시를 비우게) 돌아와서 프록시 프레임을 찾는다
+        let far = s.frameIndex(round: kf[0]) + 3
+        s.request(far, dir: -1)
+        while s.frame(far) == nil { try await Task.sleep(nanoseconds: 5_000_000) }
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        var target = -1
+        for i in stride(from: start, through: start - 20, by: -1) { if let r = s.lookup(i), !r.exact { target = i; break } }
+        guard target >= 0 else { throw XCTSkip("원본 캐시에서 빠진 프록시 프레임이 없음 (캐시가 넉넉함)") }
+        s.refine(target)
+        let t0 = Date()
+        while s.lookup(target)?.exact != true, Date().timeIntervalSince(t0) < 60 { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(s.lookup(target)?.exact, true)
+        print(String(format: "REFINE frame %d 원본까지 %.2fs", target, Date().timeIntervalSince(t0)))
+    }
+
+    /// 실제 디코딩한 프레임으로 형식별 압축·해제 시간과 크기
+    func testCodecCost() throws {
+        guard let path = ProcessInfo.processInfo.environment["HIW_BENCH_FILE"] else { throw XCTSkip("HIW_BENCH_FILE 없음") }
+        let reader = try SoftwareVideoReader(url: URL(fileURLWithPath: path), maxWidth: SoftFrameSource.maxWidth)
+        var frames: [CVPixelBuffer] = []
+        reader.decode(from: reader.source.startTime) { _, f in
+            if let pb = reader.scaler.convert(f) { frames.append(pb) }
+            return frames.count < 60
+        }
+        let w = CVPixelBufferGetWidth(frames[0]), h = CVPixelBufferGetHeight(frames[0])
+        for codec in IntraProxy.Codec.allCases {
+            guard let p = IntraProxy(width: w, height: h, budget: 1 << 31, prefer: codec) else { print("COST \(codec) 만들 수 없음"); continue }
+            let t0 = Date()
+            for (i, pb) in frames.enumerated() { p.add(i, pb) }
+            p.flush()
+            let enc = Date().timeIntervalSince(t0) / Double(frames.count)
+            _ = p.image(0)      // 세션 준비
+            let t1 = Date()
+            for i in 1..<frames.count { _ = p.image(i) }
+            let dec = Date().timeIntervalSince(t1) / Double(frames.count - 1)
+            print(String(format: "COST %@ %dx%d: 압축 %.2fms/장, 해제 %.2fms/장, %d KB/장", codec.rawValue, w, h, enc * 1000, dec * 1000, p.usedBytes / max(p.count, 1) / 1024))
+        }
+    }
+
+    /// 실제 프레임: 원본과 프록시의 평균 밝기(Y)·색(Cb, Cr)과 색 정보 비교
+    func testProxyMatchesOriginal() throws {
+        guard let path = ProcessInfo.processInfo.environment["HIW_BENCH_FILE"] else { throw XCTSkip("HIW_BENCH_FILE 없음") }
+        let reader = try SoftwareVideoReader(url: URL(fileURLWithPath: path), maxWidth: SoftFrameSource.maxWidth)
+        var src: CVPixelBuffer?
+        reader.decode(from: reader.source.startTime + 1) { _, f in src = reader.scaler.convert(f); return false }
+        let a = try XCTUnwrap(src)
+        func mean(_ pb: CVPixelBuffer) -> (Double, Double, Double) {
+            CVPixelBufferLockBaseAddress(pb, .readOnly); defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+            var sums = [0.0, 0.0, 0.0], n = [0.0, 0.0]
+            for plane in 0..<2 {
+                let w = CVPixelBufferGetWidthOfPlane(pb, plane), h = CVPixelBufferGetHeightOfPlane(pb, plane)
+                let b = CVPixelBufferGetBaseAddressOfPlane(pb, plane)!.assumingMemoryBound(to: UInt8.self)
+                let st = CVPixelBufferGetBytesPerRowOfPlane(pb, plane)
+                for r in 0..<h { for c in 0..<w {
+                    if plane == 0 { sums[0] += Double(b[r * st + c]) } else { sums[1] += Double(b[r * st + 2 * c]); sums[2] += Double(b[r * st + 2 * c + 1]) }
+                } }
+                n[plane] = Double(w * h)
+            }
+            return (sums[0] / n[0], sums[1] / n[1], sums[2] / n[1])
+        }
+        print("MATCH src fmt=\(CVPixelBufferGetPixelFormatType(a)) \(mean(a)) \(CVBufferCopyAttachments(a, .shouldPropagate) as? [String: Any] ?? [:])")
+        for codec in IntraProxy.Codec.allCases {
+            let p = try XCTUnwrap(IntraProxy(width: CVPixelBufferGetWidth(a), height: CVPixelBufferGetHeight(a), prefer: codec))
+            p.add(0, a); p.flush()
+            var b = try XCTUnwrap(p.image(0))
+            if CVPixelBufferGetPixelFormatType(b) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
+                var t: VTPixelTransferSession?; VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &t)
+                var o: CVPixelBuffer?; CVPixelBufferCreate(nil, CVPixelBufferGetWidth(b), CVPixelBufferGetHeight(b), kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, nil, &o)
+                VTPixelTransferSessionTransferImage(t!, from: b, to: o!); b = o!
+            }
+            CVPixelBufferLockBaseAddress(a, .readOnly); CVPixelBufferLockBaseAddress(b, .readOnly)
+            var bucket = [Double](repeating: 0, count: 8), cnt = [Double](repeating: 0, count: 8)
+            let ya = CVPixelBufferGetBaseAddressOfPlane(a, 0)!.assumingMemoryBound(to: UInt8.self), yb = CVPixelBufferGetBaseAddressOfPlane(b, 0)!.assumingMemoryBound(to: UInt8.self)
+            let sa = CVPixelBufferGetBytesPerRowOfPlane(a, 0), sb = CVPixelBufferGetBytesPerRowOfPlane(b, 0)
+            for r in 0..<CVPixelBufferGetHeight(a) { for c in 0..<CVPixelBufferGetWidth(a) {
+                let v = Int(ya[r * sa + c]); let k = min(v / 32, 7)
+                bucket[k] += Double(yb[r * sb + c]) - Double(v); cnt[k] += 1
+            } }
+            CVPixelBufferUnlockBaseAddress(a, .readOnly); CVPixelBufferUnlockBaseAddress(b, .readOnly)
+            print("BIAS \(codec) " + (0..<8).map { cnt[$0] > 100 ? String(format: "%d:%+.2f", $0 * 32, bucket[$0] / cnt[$0]) : "" }.joined(separator: " "))
+            print("MATCH \(codec) fmt=\(CVPixelBufferGetPixelFormatType(b)) \(mean(b)) \(CVBufferCopyAttachments(b, .shouldPropagate) as? [String: Any] ?? [:])")
+        }
+    }
+}

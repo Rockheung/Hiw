@@ -92,6 +92,18 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     private var seeking = false
     private var pending: CMTime?
     private(set) var displayedIdx = -1      // 지금 직접 그리고 있는 프레임
+    private var displayedExact = true       // 그 프레임이 목표 프레임의 원본 디코딩인가 (아니면 대신 띄운 키프레임·근처 프레임·프록시)
+    /// 지금 보이는 프레임이 대신 띄운 것: 화면 구석에 작은 로딩 표시 (잠깐 스치는 것은 표시하지 않는다)
+    @Published var standIn = false
+    @Published var standInProxied = false   // 그중 프록시에서 푼 프레임 (키프레임 등 다른 프레임을 대신 띄운 것과 구분)
+    /// 상단 칩: nil = 원본, "" = 대신 띄운 프레임(로딩만), 그 밖 = 프록시 프레임의 형식
+    var standInText: String? {
+        guard standIn else { return nil }
+        guard standInProxied, let soft else { return "" }
+        return "proxy · \(soft.proxyCodec ?? "?") \(soft.outW)×\(soft.outH)"
+    }
+    private var standInTimer: Timer?
+    private var refineTimer: Timer?
     private var wanted = -1            // 가장 최근에 요청한 프레임
     private var dir = 0                // 최근 스와이프/이동 방향
     private var soft: SoftFrameSource?        // AVFoundation 이 못 여는 영상용 ffmpeg 소프트웨어 디코더
@@ -198,9 +210,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                     soft = sfs
                     softIndexed()
                     loading = false
-                    problem = slowOpen ? "macOS 가 이 파일을 여는 데 오래 걸려 FFmpeg 로 표시합니다 (색인을 읽는 동안에는 먼 구간 탐색이 느릴 수 있음, 열화 없이 변환하면 빨라짐)"
-                            : foreign ? "이 형식은 macOS 가 열지 못해 FFmpeg 로 표시합니다 (최대 1600폭, 처음 지나가는 구간은 느릴 수 있음)"
-                                      : "이 Mac 은 이 코덱을 디코딩하지 못해 FFmpeg 소프트웨어 디코딩으로 표시합니다 (최대 1600폭, 처음 지나가는 구간은 느릴 수 있음)"
+                    problem = nil      // FFmpeg 로 보는 것은 안내하지 않는다 (느린 구간은 화면 구석의 로딩 표시가 알린다)
                     present(0, dir: 0)
                     audio = await audioOpen.value; applyVolume(); trace("audio ready")      // 소리와 재생 시계
                     await autoPlay()
@@ -298,8 +308,10 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         wanted = i; dir = d
         if let soft {                    // 소프트 경로: 조작 중에는 재생(소리)을 멈추고 캐시된 프레임만 그린다
             stopPlayTimer()
+            refineTimer?.invalidate(); refineTimer = nil      // 입력이 이어지는 동안에는 원본으로 바꾸지 않는다 (멈추면 markStandIn 이 다시 건다)
             soft.request(i, dir: d)
             softTick()
+            markStandIn()
             return
         }
         pending = midTime(i)
@@ -381,40 +393,43 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     // MARK: 소프트웨어 디코딩 경로
     /// 정지/스크럽 중: 요청한 프레임이 캐시에 있으면 그린다. 없으면 이전 프레임 유지(디코딩이 끝나면 다시 호출됨).
     private func softTick() {
-        guard let soft, wanted >= 0, !isPlaying, wanted != displayedIdx else { return }
-        if let pb = soft.frame(wanted) {
+        guard let soft, wanted >= 0, !isPlaying, !(wanted == displayedIdx && displayedExact) else { return }
+        defer { markStandIn() }
+        if let (pb, exact) = soft.lookup(wanted) {
+            if wanted == displayedIdx, !exact { return }      // 같은 프록시 프레임: 원본을 기다린다
             display.show(pb)
-            displayedIdx = wanted; ownMode = true
+            displayedIdx = wanted; displayedExact = exact; ownMode = true
+            standInProxied = !exact
             updateShown(seconds: soft.time(of: wanted))
-        } else if dir != 0, soft.cpuDecoding {
-            // CPU 디코딩, 목표 프레임은 아직 디코딩 중. 후보: 지금 프레임과 목표 프레임 사이의 디코딩된 프레임, 디코딩된 프레임 중 목표 프레임의
-            // 가장 가까운 이전 프레임, 목표 프레임 구간의 키프레임(디코딩돼 있을 때). 그중 목표 프레임에 가장 가까운 것.
-            // 원칙: 스와이프 방향 쪽이고 목표 프레임을 넘지 않는다 — 디코딩은 키프레임부터 정방향이라, 넘어선 프레임을 띄우면 목표까지 손가락과
-            // 반대로 되돌아오는 게 보인다 (역방향 스와이프에서 키프레임·이전 프레임이 그렇다).
-            // 보완: 넘어서는 거리가 이번 입력 한 번에 움직인 프레임 수 이하면 허용 (빠른 스와이프에선 그 움직임에 묻힌다; 느려지면 자연히 꺼진다).
-            var cands: [(Int, CVPixelBuffer)] = []
-            if displayedIdx >= 0, let c = soft.decoded(after: displayedIdx, toward: wanted) { cands.append(c) }
-            if let c = soft.decoded(atOrBefore: wanted) { cands.append(c) }
-            if let k = placeholderKey, let pb = soft.frame(k) { cands.append((k, pb)) }
-            let span = Int(lastSpan.rounded(.down))
-            if let (j, pb) = cands.filter({ c in
-                    let j = c.0
-                    guard j != displayedIdx else { return false }
-                    if displayedIdx >= 0, dir > 0 ? j < displayedIdx : j > displayedIdx { return false }      // 반대 방향
-                    let overshoot = dir > 0 ? j - wanted : wanted - j                                        // 목표를 넘어선 거리
-                    return overshoot <= 0 || overshoot <= span
-                })
-                .min(by: { abs(wanted - $0.0) < abs(wanted - $1.0) }) {
-                display.show(pb)
-                displayedIdx = j; ownMode = true
-                updateShown(seconds: soft.time(of: j))
+        }
+        // 목표 프레임이 아직이면 지금 프레임을 그대로 둔다 (다른 프레임을 대신 띄우지 않는다). 디코딩되면 onFrames 로 다시 불린다.
+    }
+
+    /// 대신 띄운 프레임이면: 0.15초 넘게 이어질 때 로딩 표시, 입력이 멈추면(gestureQuiet) 목표 프레임을 원본에서 디코딩하게 한다
+    /// (프록시 프레임은 그대로 두면 원본으로 바뀌지 않는다). 원본이 오면 softTick 이 바꿔 그리고 표시를 지운다.
+    private func markStandIn() {
+        let on = soft != nil && !isPlaying && displayedIdx >= 0 && (!displayedExact || displayedIdx != wanted)
+        guard on else {
+            standInTimer?.invalidate(); standInTimer = nil
+            refineTimer?.invalidate(); refineTimer = nil
+            if standIn { standIn = false }
+            return
+        }
+        // 디코딩 알림(onFrames)마다 불려도 미루지 않는다: 마지막 입력(present) 기준
+        if refineTimer == nil { refineTimer = Timer.scheduledTimer(withTimeInterval: Self.gestureQuiet, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let soft = self.soft, !self.isPlaying, self.wanted >= 0 else { return }
+                self.refineTimer = nil
+                soft.refine(self.wanted)
             }
-        } else if dir != 0, let (j, pb) = soft.nearest(atOrBefore: wanted), j != displayedIdx,
-                  abs(wanted - j) <= 3, dir > 0 ? j > displayedIdx : j < displayedIdx {
-            // 하드웨어 디코딩: 목표 프레임이 아직 디코딩 중이면 바로 근처(3프레임 이내)만 대신 보여 준다 (이전 동작 그대로)
-            display.show(pb)
-            displayedIdx = j; ownMode = true
-            updateShown(seconds: soft.time(of: j))
+        } }
+        guard !standIn, standInTimer == nil else { return }
+        standInTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.standInTimer = nil
+                if !self.isPlaying, !self.displayedExact || self.displayedIdx != self.wanted { self.standIn = true }
+            }
         }
     }
     private func startPlayTimer() {
@@ -437,9 +452,10 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         wanted = i
         soft.request(i, dir: 1)
         if i != displayedIdx, let pb = soft.frame(i) {
-            display.show(pb); displayedIdx = i; ownMode = true
+            display.show(pb); displayedIdx = i; displayedExact = true; ownMode = true      // 재생 중에는 원본으로 바꾸지 않는다
             updateShown(seconds: soft.time(of: i))
         }
+        if standIn || refineTimer != nil { markStandIn() }
     }
     func thumb(at t: CMTime) async -> NSImage? {
         if let soft { return await soft.thumbnail(at: t.seconds) }
@@ -521,21 +537,12 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         scrubTime = min(max(scrubTime, 0), max(duration - 0.001, 0))
         current = -1
         let i = idx(at: scrubTime)
-        // 빠른 탐색(bullet time 아님, FFmpeg CPU 디코딩): 목표 프레임은 그대로 두고, 디코딩이 끝날 때까지 목표 프레임의 바로 이전 키프레임
-        // (목표가 속한 구간의 시작 — 디코딩이 가장 먼저 내놓는 프레임)을 띄워 둔다. 목표가 바뀌면 이전 디코딩은 취소되고 새 목표의 키프레임으로 간다.
-        placeholderKey = nil
-        if let soft, !bulletTime { placeholderKey = soft.keyframeIndex(atOrBefore: i) }
-        lastSpan = abs(step) / max(frameDur, 1e-6)      // 쓰는 곳(softTick)이 CPU 디코딩일 때만
         if i == lastFrame { return }
         lastFrame = i
         swipeFrameChanged()
         present(i, dir: dx > 0 ? 1 : (dx < 0 ? -1 : dir))
     }
 
-    /// 목표 프레임 디코딩을 기다리는 동안 띄워 둘 키프레임 (CPU 디코딩 빠른 탐색에서만)
-    private var placeholderKey: Int?
-    /// 이번 입력 한 번에 움직인 프레임 수 (대기 표시가 목표 프레임을 넘어서도 되는 거리)
-    private var lastSpan = 0.0
     // MARK: 스와이프 중 가운데 키프레임 줄
     // 프레임이 계속 바뀌는 상태가 디바운스(gestureQuiet)보다 길어지면 그 시간에 걸쳐 흐려지고 (완전히 사라지지는 않음),
     // 손가락은 그대로인데 프레임 변화가 디바운스만큼 멈추면 같은 시간에 걸쳐 다시 보인다. 제스처가 끝나면 사라진다.
@@ -572,7 +579,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             if belowSince == nil { belowSince = now }
             if now - belowSince! >= Self.gestureQuiet { on = true }
         } else { belowSince = nil }
-        if on != bulletTime { withAnimation(PlaybackClock.knobAnimation) { bulletTime = on; clock.bulletTime = on } }
+        if on != bulletTime { withAnimation(PlaybackClock.knobAnimation) { bulletTime = on; clock.bulletTime = on }; soft?.bullet = on }
     }
     private var changeRunStart: Double?
     private var stillTimer: Timer?
@@ -596,6 +603,6 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         guard swipeStrip else { return }
         withAnimation(.easeOut(duration: Self.gestureQuiet)) { swipeStrip = false }
         swipeStripFaded = false
-        bulletTime = false; clock.bulletTime = false; mediaRate = 0; belowSince = nil
+        bulletTime = false; clock.bulletTime = false; soft?.bullet = false; mediaRate = 0; belowSince = nil
     }
 }

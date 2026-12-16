@@ -604,6 +604,7 @@ struct PlayerPane: View {
     @State private var probe = HoverProbe.Box()
     @State private var cycle = PinchCycle()
     @State private var rotation = 0     // 시계 방향 90° 단위 (0...3), 보기 전용 — 파일은 바꾸지 않는다
+    @State private var standIn: String?  // 영상이 대신 띄운 프레임을 보여 주는 중: "" 이면 로딩만, 아니면 프록시 형식
 
     func rotate(_ d: Int) { rotation = (rotation + d + 4) % 4 }
 
@@ -649,13 +650,28 @@ struct PlayerPane: View {
     var body: some View {
         ZStack {
             if item.isVideo {
-                VideoDetail(url: item.url, rotation: rotation, fill: fill, zoom: $zoom, over: over,
+                VideoDetail(url: item.url, rotation: rotation, fill: fill, zoom: $zoom, over: over, standIn: $standIn,
                             onConverted: { onNav(MediaItem(url: $0, isVideo: true)) }).id(item.url)
             } else { ImageDetail(url: item.url, rotation: rotation, fill: fill, zoom: $zoom).id(item.url) }
         }
         .overlay(alignment: .top) {      // 그리드와 같은 요소·크기: 좌상단 형식·코덱, 우상단 해상도·비트레이트
             if item.isVideo, let badge {
-                HStack { BadgeChip(text: badge.type); Spacer(); BadgeChip(text: badge.spec) }
+                HStack(spacing: 4) {
+                    BadgeChip(text: badge.type)
+                    // 지금 보이는 프레임이 원본이 아니다: 프록시면 그 형식, 그리고 원본을 기다리는 로딩
+                    if let s = standIn {
+                        HStack(spacing: 3) {
+                            if !s.isEmpty { Text(s) }
+                            ProgressView().controlSize(.mini).scaleEffect(0.6).frame(width: 9, height: 9)
+                        }
+                        .font(.system(size: 9, weight: .medium, design: .monospaced)).foregroundStyle(.white)
+                        .padding(.horizontal, 4).padding(.vertical, 1).background(.black.opacity(0.55), in: Capsule())
+                        .environment(\.colorScheme, .dark).transition(.opacity)
+                    }
+                    Spacer()
+                    BadgeChip(text: badge.spec)
+                }
+                .animation(.easeOut(duration: 0.15), value: standIn)
                     .padding(8).padding(.top, underTrafficLights ? 22 : 0).allowsHitTesting(false)
             }
         }
@@ -749,11 +765,13 @@ struct VideoDetail: View {
     let fill: Bool
     @Binding var zoom: ZoomState
     let over: Bool          // 커서가 영상 영역 위에 있는가
+    @Binding var standIn: String?     // 대신 띄운 프레임 표시 (상단 형식 칩 옆, MediaDetail 이 그린다)
     let onConverted: (URL) -> Void
     @State private var navigating = false       // 방금 탐색함
     @State private var nearBottom = false       // 커서가 아래쪽에 있음
-    init(url: URL, rotation: Int, fill: Bool, zoom: Binding<ZoomState>, over: Bool, onConverted: @escaping (URL) -> Void) {
+    init(url: URL, rotation: Int, fill: Bool, zoom: Binding<ZoomState>, over: Bool, standIn: Binding<String?>, onConverted: @escaping (URL) -> Void) {
         _m = StateObject(wrappedValue: VideoModel(url: url)); self.rotation = rotation; self.fill = fill; _zoom = zoom; self.over = over
+        _standIn = standIn
         self.onConverted = onConverted
     }
     /// 아래쪽 판(탐색 바): 마우스가 아래쪽에 있거나, 키로 탐색하거나, 스와이프하는 동안
@@ -770,15 +788,17 @@ struct VideoDetail: View {
                     if let e = m.convertError { Text(e).font(.caption2).foregroundStyle(.red).lineLimit(2) }
                     Spacer()
                     if m.converting { ProgressView().controlSize(.small) }
-                    Button(m.undecodable ? "프록시 만들기 (손실)" : "열화 없이 변환") {
-                        m.converting = true; m.convertError = nil
-                        let proxy = m.undecodable
-                        Task {
-                            do { onConverted(try await (proxy ? Converter.previewProxy(m.url) : Converter.losslessRemux(m.url))) }
-                            catch { m.convertError = error.localizedDescription }
-                            m.converting = false
-                        }
-                    }.controlSize(.small).disabled(m.converting)
+                    // 디코딩하지 못하는 코덱은 변환 없이 FFmpeg 로 보고, bullet time 의 프록시는 저절로 만든다 (SoftFrameSource)
+                    if !m.undecodable {
+                        Button("열화 없이 변환") {
+                            m.converting = true; m.convertError = nil
+                            Task {
+                                do { onConverted(try await Converter.losslessRemux(m.url)) }
+                                catch { m.convertError = error.localizedDescription }
+                                m.converting = false
+                            }
+                        }.controlSize(.small).disabled(m.converting)
+                    }
                 }.padding(.horizontal, 8)
             }
             HStack {
@@ -822,7 +842,8 @@ struct VideoDetail: View {
             if !Task.isCancelled { navigating = false }
         }
         .overlay(alignment: .center) { if m.loading { ProgressView().controlSize(.small) } }
-        .onDisappear { m.close() }
+        .onChange(of: m.standInText, initial: true) { _, v in standIn = v }
+        .onDisappear { m.close(); standIn = nil }
         .onKey { code, mods in
             guard mods.intersection([.command, .control, .option]).isEmpty else { return false }
             let shift = mods.contains(.shift)
