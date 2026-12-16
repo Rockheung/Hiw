@@ -1,0 +1,601 @@
+import SwiftUI
+import AVKit
+
+/// op 가 sec 초 안에 끝나면 그 결과, 아니면 nil (op 는 뒤에서 계속 돈다 — 취소를 따르지 않는 API 대비)
+private final class Once: @unchecked Sendable {
+    private let lock = NSLock(); private var done = false
+    func first() -> Bool { lock.lock(); defer { lock.unlock() }; if done { return false }; done = true; return true }
+}
+func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async -> T) async -> T? {
+    let once = Once()
+    return await withCheckedContinuation { (c: CheckedContinuation<T?, Never>) in
+        Task.detached { let v = await op(); if once.first() { c.resume(returning: v) } }
+        Task.detached { try? await Task.sleep(nanoseconds: UInt64(sec * 1e9)); if once.first() { c.resume(returning: nil) } }
+    }
+}
+
+@MainActor final class VideoModel: ObservableObject {
+    let url: URL
+    let asset: AVURLAsset
+    let player: AVPlayer
+    let output: AVPlayerItemVideoOutput
+    let display = FrameDisplay()
+    let clock = PlaybackClock()
+    private var timeObserver: Any?
+    private var gestureObserver: NSObjectProtocol?
+    private var resumeAfterDrag = false
+    private var gestureResume = false
+    private var gestureTimer: Timer?
+    static let gestureQuiet = 0.25          // 마지막 입력 후 이 시간 동안 입력이 없으면 제스처가 끝난 것으로 본다 (관성 스크롤 포함)
+
+    /// 스와이프·핀치 같은 제스처 입력: 재생 중이었으면 멈추고, 입력이 잠시(디바운스) 끊기면 다시 재생한다.
+    func gestureActivity() {
+        autoplay = false
+        if gestureTimer == nil { gestureResume = isPlaying }       // 제스처 시작 시점의 재생 여부
+        if isPlaying { pausePlayback(); stopPlayTimer() }
+        armGestureTimer()
+    }
+    /// 입력이 잠시 끊기면 제스처가 끝난 것으로 본다. 단, 손가락이 패드에 닿아 있거나 관성 스크롤 중이면 (움직이지 않아도) 계속 기다린다.
+    private func armGestureTimer() {
+        gestureTimer?.invalidate()
+        gestureTimer = Timer.scheduledTimer(withTimeInterval: Self.gestureQuiet, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if TrackpadContact.holding, !self.closed { self.armGestureTimer(); return }
+                self.gestureTimer = nil
+                self.endSwipeStrip()
+                self.clock.scrubbing = false; self.clock.scrubFactor = 1; self.clock.scrubFloor = 1
+                if self.gestureResume, !self.closed, !self.isPlaying { self.gestureResume = false; self.toggle() }
+                self.gestureResume = false
+            }
+        }
+    }
+    @Published var keyframes: [CMTime] = []
+    @Published var current = -1
+    @Published var shown = -1          // 필름스트립 강조/스크롤 대상 (현재 시각 이하의 가장 가까운 키프레임)
+    @Published var loading = true
+    @Published var scanning = false    // 키프레임 색인을 뒤에서 모으는 중 (재생은 막지 않는다)
+    private var scanTask: Task<Void, Never>?
+    @Published var problem: String?
+    @Published var aspect: CGFloat = 16.0 / 9.0
+    @Published var converting = false
+    @Published var slowOpen = false      // macOS 가 여는 데 너무 오래 걸려 FFmpeg 로 표시 중 (코덱은 문제없음)
+    @Published var undecodable = false   // 이 Mac 이 디코딩하지 못하는 코덱 → 프록시 필요
+    @Published var convertError: String?
+    /// 볼륨 0…1 과 음소거 (영상마다가 아니라 앱 전체에서 기억한다)
+    @Published var volume = UserDefaults.standard.object(forKey: "play.volume") as? Float ?? 1 {
+        didSet { UserDefaults.standard.set(volume, forKey: "play.volume"); applyVolume() }
+    }
+    @Published var muted = UserDefaults.standard.bool(forKey: "play.muted") {
+        didSet { UserDefaults.standard.set(muted, forKey: "play.muted"); applyVolume() }
+    }
+    private func applyVolume() {
+        player.volume = volume; player.isMuted = muted
+        audio?.setVolume(volume, muted: muted)
+    }
+    @Published var loop = UserDefaults.standard.object(forKey: "play.loop") as? Bool ?? true      // 반복 재생 (끝에 닿으면 처음부터)
+    @Published var ownMode = false     // true: 직접 그린 프레임 표시, false: AVPlayerView (재생 중)
+    @Published var activity = 0        // 탐색 조작 횟수 — 키프레임 줄을 잠깐 띄운다
+    @Published var natural = CGSize(width: 16, height: 9)
+    @Published var xf = CGAffineTransform.identity
+
+    private var scrubTime = 0.0
+    private var lastScrub = Date.distantPast
+    private var scrubSpeed = 0.0            // 최근 스와이프 속도 (pt/초, 평활)
+    private var lastScrubEvent = 0.0
+    private var duration = 0.0
+    private var frameDur = 1.0 / 30
+    var debugFrameDur: Double { frameDur }       // 시험용
+    private var origin = 0.0
+    private var tick: Int32 = 600
+    private var lastFrame = -1
+    private var seeking = false
+    private var pending: CMTime?
+    private(set) var displayedIdx = -1      // 지금 직접 그리고 있는 프레임
+    private var wanted = -1            // 가장 최근에 요청한 프레임
+    private var dir = 0                // 최근 스와이프/이동 방향
+    private var soft: SoftFrameSource?        // AVFoundation 이 못 여는 영상용 ffmpeg 소프트웨어 디코더
+    private var playTimer: Timer?
+    private var endObserver: NSObjectProtocol?
+    private var foreign = false            // AVFoundation 이 컨테이너를 못 여는 파일 (webm/mkv…)
+    private var audio: FFAudioPlayer?      // 소프트 경로의 소리·시계 (AVFoundation 경로는 player)
+    private var isPlaying: Bool { soft != nil ? audio?.isPlaying == true : player.timeControlStatus != .paused }
+    private var autoplay = UserDefaults.standard.object(forKey: "play.autoplay") as? Bool ?? true      // 열면 자동 재생 — 사용자가 먼저 조작하면 취소
+    private var closed = false
+
+    /// 준비가 되면 재생 시작. ffmpeg 경로는 앞부분(약 1초)이 디코딩될 때까지 기다린다.
+    private func autoPlay() async {
+        if let soft {
+            let ahead = min(Int(1 / soft.frameDur), soft.frameCount - 1)
+            for _ in 0..<300 where autoplay && !closed {          // 최대 30초
+                if soft.frame(ahead) != nil { break }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+        }
+        guard autoplay, !closed, !isPlaying else { return }
+        autoplay = false
+        toggle()
+    }
+
+    /// 화면을 떠날 때: 대기 중인 자동 재생을 취소하고 소리를 멈춘다.
+    func close() { closed = true; stillTimer?.invalidate(); scanTask?.cancel(); soft?.stopIndexing(); gestureTimer?.invalidate(); gestureTimer = nil; gestureResume = false; pausePlayback(); stopPlayTimer() }
+    private func pausePlayback() { player.pause(); audio?.pause(); clock.playing = false }
+    private var poller: Timer?
+    private var pollDeadline = Date.distantPast
+
+    private let t0 = Date()
+    func trace(_ m: String) { if ProcessInfo.processInfo.environment["HIW_TRACE"] != nil { FileHandle.standardError.write(String(format: "TRACE %.3f %@\n", Date().timeIntervalSince(t0), m).data(using: .utf8)!) } }
+    init(url: URL) {
+        self.url = url
+        asset = AVURLAsset(url: url)
+        let item = AVPlayerItem(asset: asset)
+        output = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+        item.add(output)
+        player = AVPlayer(playerItem: item)
+        observeEnd(item)
+        TrackpadContact.install()
+        player.volume = volume; player.isMuted = muted
+        gestureObserver = NotificationCenter.default.addObserver(forName: .hiwGesture, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.gestureActivity() }
+        }
+        // AVFoundation 재생 중의 위치 갱신 (소프트 경로는 playTick 에서)
+        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 20), queue: .main) { [weak self] t in
+            MainActor.assumeIsolated {
+                guard let self, self.soft == nil else { return }
+                self.clock.playing = self.player.timeControlStatus != .paused
+                if self.clock.playing, !self.ownMode { self.updateShown(seconds: t.seconds) }
+            }
+        }
+        Task {
+            var useSoft = false
+            var skipped = false          // 인덱스가 없어 분석을 건너뜀
+            // AVFoundation 은 조각난 mp4 를 열 때 조각 색인을 끝까지 훑는다 (네트워크 저장소에서는 수십 초~수 분).
+            // 1.5초 안에 못 열면 기다리지 않고 FFmpeg 경로로 (FFmpeg 도 느리면 색인 없이 빠르게 연다).
+            let asset = self.asset
+            let tracks = await withTimeout(SoftFrameSource.quickOpen) { try? await asset.loadTracks(withMediaType: .video) }
+            trace("tracks \(tracks == nil ? "timeout" : "ok")")
+            if tracks == nil {
+                asset.cancelLoading(); player.replaceCurrentItem(with: nil)
+                useSoft = true; slowOpen = true
+                SlowOpen.warm(url) {}      // FFmpeg 도 일반으로 열면 느릴 것 → 곧바로 색인 없이 연다
+            } else if let tr = tracks??.first {
+                if let size = try? await tr.load(.naturalSize), let t = try? await tr.load(.preferredTransform) {
+                    natural = size; xf = t
+                    let d = size.applying(t)
+                    if abs(d.height) > 0 { aspect = max(0.3, min(abs(d.width / d.height), 4)) }
+                }
+                if let fd = try? await tr.load(.minFrameDuration), fd.isNumeric, fd.seconds > 0 { frameDur = fd.seconds }
+                else if let r = try? await tr.load(.nominalFrameRate), r > 0 { frameDur = Double(1 / r) }
+                if let ts = try? await tr.load(.naturalTimeScale), ts > 0 { tick = ts }
+                if let dec = try? await tr.load(.isDecodable), dec == false {
+                    var codec = "알 수 없는"
+                    if let fd = (try? await tr.load(.formatDescriptions))?.first {
+                        let c = CMFormatDescriptionGetMediaSubType(fd)
+                        codec = String(bytes: [UInt8((c >> 24) & 255), UInt8((c >> 16) & 255), UInt8((c >> 8) & 255), UInt8(c & 255)], encoding: .ascii) ?? codec
+                    }
+                    undecodable = true; useSoft = true
+                    problem = "이 Mac 은 이 영상의 코덱(\(codec))을 디코딩하지 못해 재생·프레임 표시가 불가능합니다"
+                }
+            } else {
+                // AVFoundation 이 컨테이너 자체를 못 연다 (webm, mkv 등) → 전부 ffmpeg 로
+                useSoft = true; foreign = true; undecodable = true
+            }
+            if !slowOpen, let d = try? await asset.load(.duration).seconds, d.isFinite { duration = d }
+            clock.duration = duration
+            if useSoft {
+                // AVFoundation 으론 불가 → ffmpeg 소프트웨어 디코딩 (소리·시계는 AVPlayer 가 담당)
+                // 소리는 영상과 동시에, 메인 스레드 밖에서 연다 (느린 저장소에서는 몇 초 걸린다)
+                let url = self.url
+                let audioOpen = Task.detached { FFAudioPlayer(url: url) }
+                do {
+                    let sfs = try await SoftFrameSource.make(url: url)
+                    frameDur = sfs.frameDur
+                    natural = CGSize(width: sfs.outW, height: sfs.outH); xf = .identity
+                    aspect = max(0.3, min(CGFloat(sfs.outW) / CGFloat(sfs.outH), 4))
+                    sfs.onFrames = { [weak self] in DispatchQueue.main.async { self?.softTick() } }
+                    // 나머지 색인은 뒤에서: 늘어날 때마다 키프레임 줄·탐색 바 길이를 갱신
+                    sfs.onIndex = { [weak self] in DispatchQueue.main.async { self?.softIndexed() } }
+                    soft = sfs
+                    softIndexed()
+                    loading = false
+                    problem = slowOpen ? "macOS 가 이 파일을 여는 데 오래 걸려 FFmpeg 로 표시합니다 (색인을 읽는 동안에는 먼 구간 탐색이 느릴 수 있음, 열화 없이 변환하면 빨라짐)"
+                            : foreign ? "이 형식은 macOS 가 열지 못해 FFmpeg 로 표시합니다 (최대 1600폭, 처음 지나가는 구간은 느릴 수 있음)"
+                                      : "이 Mac 은 이 코덱을 디코딩하지 못해 FFmpeg 소프트웨어 디코딩으로 표시합니다 (최대 1600폭, 처음 지나가는 구간은 느릴 수 있음)"
+                    present(0, dir: 0)
+                    audio = await audioOpen.value; applyVolume(); trace("audio ready")      // 소리와 재생 시계
+                    await autoPlay()
+                    return
+                } catch {
+                    skipped = error is FFSkip
+                    problem = error is FFSkip ? "파일을 여는 데 너무 오래 걸려 건너뛰었습니다"
+                                              : "소프트웨어 디코딩도 실패했습니다: \(error.localizedDescription)"
+                }
+            }
+            loading = false
+            if skipped || undecodable || slowOpen { return }
+            // 재생은 AVPlayer 가 하므로 키프레임을 기다리지 않는다. 색인은 뒤에서 모으며 조금씩 반영.
+            scanning = true
+            scanTask = Task { [weak self, asset] in
+                let r = try? await Keyframes.times(of: asset) { times in
+                    await MainActor.run { self?.setKeyframes(times) }
+                }
+                guard let self, !Task.isCancelled else { return }
+                self.scanning = false
+                if let r { self.setKeyframes(r.times) }
+                if r == nil { if self.keyframes.isEmpty { self.problem = "키프레임을 읽지 못했습니다 (재생은 가능)" } }
+                else if self.keyframes.isEmpty { self.problem = "키프레임을 찾지 못했습니다" }
+                else if r!.invalid > 0 { self.problem = "타임스탬프가 깨진 키프레임 \(r!.invalid)개 제외됨" }
+            }
+            await autoPlay()
+        }
+    }
+
+    private func setKeyframes(_ times: [CMTime]) {
+        guard times.count >= keyframes.count, !closed else { return }
+        if keyframes.isEmpty { origin = (times.first?.seconds ?? 0).truncatingRemainder(dividingBy: frameDur) }
+        keyframes = times; trace("kf avf \(times.count)")
+        if clock.playing, !ownMode { updateShown(seconds: player.currentTime().seconds) }
+    }
+
+    /// 소프트 경로의 색인이 늘어남: 키프레임·길이 갱신
+    private func softIndexed() {
+        guard let soft, !closed else { return }
+        let kf = soft.keyframes
+        if kf.count != keyframes.count { keyframes = kf.map { CMTime(seconds: $0, preferredTimescale: 90000) } }
+        duration = soft.duration; clock.duration = soft.duration
+        scanning = !soft.indexed; trace("kf soft \(keyframes.count) dur=\(Int(duration)) indexed=\(soft.indexed)")
+    }
+
+    private func observeEnd(_ item: AVPlayerItem) {
+        if let o = endObserver { NotificationCenter.default.removeObserver(o) }
+        endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.didPlayToEnd() }
+        }
+    }
+
+    deinit {
+        if let o = endObserver { NotificationCenter.default.removeObserver(o) }
+        if let t = timeObserver { player.removeTimeObserver(t) }
+        if let g = gestureObserver { NotificationCenter.default.removeObserver(g) }
+    }
+
+    /// 재생이 끝에 닿았을 때: 반복이 켜져 있으면 처음부터 다시 재생, 아니면 끝에서 정지.
+    private func didPlayToEnd() {
+        guard loop else { stopPlayTimer(); return }
+        player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.loop else { return }
+                self.player.play()
+            }
+        }
+    }
+
+    // MARK: 프레임 격자
+    private func idx(at t: Double) -> Int {
+        if let soft { return max(soft.index(at: t), 0) }
+        return Int(floor((t - origin) / frameDur + 1e-6))
+    }
+    private func midTime(_ i: Int) -> CMTime {
+        let mid = origin + (Double(i) + 0.5) * frameDur       // CMTime(seconds:) 는 내림 → 프레임 중앙을 정확한 틱으로
+        return CMTime(value: Int64((mid * Double(tick)).rounded()), timescale: tick)
+    }
+    private var maxIdx: Int {
+        if let soft { return max(0, soft.frameCount - 1) }
+        return maxIdxGrid
+    }
+    private var maxIdxGrid: Int { max(0, Int(((duration - origin) / frameDur + 1e-6).rounded(.down)) - 1) }
+    /// 지금 보이는(또는 가장 최근에 요청한) 시각
+    private func currentSeconds() -> Double {
+        if let soft, ownMode, wanted >= 0 { return soft.time(of: wanted) }
+        if ownMode, wanted >= 0 { return origin + (Double(wanted) + 0.5) * frameDur }
+        return player.currentTime().seconds
+    }
+
+    // MARK: 표시: 요청 → 시크 → 출력 폴링 → 방향 필터 → 직접 그리기
+    private func present(_ i0: Int, dir d: Int) {
+        let i = min(max(i0, 0), maxIdx)
+        pausePlayback()
+        wanted = i; dir = d
+        if let soft {                    // 소프트 경로: 조작 중에는 재생(소리)을 멈추고 캐시된 프레임만 그린다
+            stopPlayTimer()
+            soft.request(i, dir: d)
+            softTick()
+            return
+        }
+        pending = midTime(i)
+        if !seeking { drain() }
+        pollDeadline = Date().addingTimeInterval(1.5)
+        if poller == nil {
+            poller = Timer.scheduledTimer(withTimeInterval: 1.0 / 120, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.poll() }
+            }
+        }
+    }
+
+    private func poll() {
+        var disp = CMTime.zero
+        if let pb = output.copyPixelBuffer(forItemTime: player.currentTime(), itemTimeForDisplay: &disp), disp.isNumeric {
+            let i = idx(at: disp.seconds)
+            // 방향을 고려해 '지나온 프레임으로의 역행'이나 목표 너머의 프레임은 그리지 않고 이전 프레임을 유지한다.
+            let ok: Bool
+            if displayedIdx < 0 || dir == 0 { ok = (i == wanted) }
+            else if dir > 0 { ok = i >= displayedIdx && i <= wanted }
+            else { ok = i <= displayedIdx && i >= wanted }
+            if ok {
+                display.show(pb)
+                displayedIdx = i
+                ownMode = true
+                updateShown(seconds: disp.seconds)
+            }
+        }
+        if Date() > pollDeadline || (displayedIdx == wanted && !seeking) { poller?.invalidate(); poller = nil }
+    }
+
+    private func updateShown(seconds t: Double) {
+        if t.isFinite, t != clock.position { clock.position = max(t, 0) }
+        var lo = 0, hi = keyframes.count
+        while lo < hi { let m = (lo + hi) / 2; if keyframes[m].seconds <= t + 0.001 { lo = m + 1 } else { hi = m } }
+        if lo - 1 >= 0, lo - 1 != shown { shown = lo - 1 }
+    }
+
+    /// 시크는 한 번에 하나만. 진행 중에 들어온 목표는 마지막 것만 남겨 이어서 수행.
+    private func drain() {
+        guard let t = pending else { seeking = false; return }
+        pending = nil; seeking = true
+        player.seek(to: t, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in self?.drain() }
+        }
+    }
+
+    // MARK: 입력
+    func seek(toKeyframe i: Int) {
+        guard keyframes.indices.contains(i) else { return }
+        autoplay = false
+        activity += 1
+        current = i; shown = i; lastFrame = -1
+        if let soft { present(soft.frameIndex(round: keyframes[i].seconds), dir: 0); return }
+        present(Int(((keyframes[i].seconds - origin) / frameDur).rounded()), dir: 0)
+    }
+    /// 현재 키프레임 인덱스: 기억한 값 우선, 없으면(프레임 스텝/스크럽 후) 시각으로 ≤ 1ms 허용해 계산.
+    private func currentIndex() -> Int {
+        if current >= 0 { return current }
+        let now = currentSeconds() + 0.001
+        var lo = 0, hi = keyframes.count
+        while lo < hi { let m = (lo + hi) / 2; if keyframes[m].seconds <= now { lo = m + 1 } else { hi = m } }
+        return lo - 1   // -1 이면 첫 키프레임 이전
+    }
+    func jump(_ d: Int) {
+        guard !keyframes.isEmpty else { return }
+        let i = currentIndex()
+        var target = i + d
+        if current < 0, d < 0, i >= 0 { target = i }   // 키프레임 사이에 있을 때 '이전' = 바로 앞 키프레임
+        seek(toKeyframe: min(max(target, 0), keyframes.count - 1))
+    }
+    func step(_ n: Int) {
+        autoplay = false
+        activity += 1
+        let base = ownMode && wanted >= 0 ? wanted : idx(at: player.currentTime().seconds)
+        current = -1; lastFrame = -1
+        present(base + n, dir: n > 0 ? 1 : -1)
+    }
+    // MARK: 소프트웨어 디코딩 경로
+    /// 정지/스크럽 중: 요청한 프레임이 캐시에 있으면 그린다. 없으면 이전 프레임 유지(디코딩이 끝나면 다시 호출됨).
+    private func softTick() {
+        guard let soft, wanted >= 0, !isPlaying, wanted != displayedIdx else { return }
+        if let pb = soft.frame(wanted) {
+            display.show(pb)
+            displayedIdx = wanted; ownMode = true
+            updateShown(seconds: soft.time(of: wanted))
+        } else if dir != 0, soft.cpuDecoding {
+            // CPU 디코딩, 목표 프레임은 아직 디코딩 중. 후보: 지금 프레임과 목표 프레임 사이의 디코딩된 프레임, 디코딩된 프레임 중 목표 프레임의
+            // 가장 가까운 이전 프레임, 목표 프레임 구간의 키프레임(디코딩돼 있을 때). 그중 목표 프레임에 가장 가까운 것.
+            // 원칙: 스와이프 방향 쪽이고 목표 프레임을 넘지 않는다 — 디코딩은 키프레임부터 정방향이라, 넘어선 프레임을 띄우면 목표까지 손가락과
+            // 반대로 되돌아오는 게 보인다 (역방향 스와이프에서 키프레임·이전 프레임이 그렇다).
+            // 보완: 넘어서는 거리가 이번 입력 한 번에 움직인 프레임 수 이하면 허용 (빠른 스와이프에선 그 움직임에 묻힌다; 느려지면 자연히 꺼진다).
+            var cands: [(Int, CVPixelBuffer)] = []
+            if displayedIdx >= 0, let c = soft.decoded(after: displayedIdx, toward: wanted) { cands.append(c) }
+            if let c = soft.decoded(atOrBefore: wanted) { cands.append(c) }
+            if let k = placeholderKey, let pb = soft.frame(k) { cands.append((k, pb)) }
+            let span = Int(lastSpan.rounded(.down))
+            if let (j, pb) = cands.filter({ c in
+                    let j = c.0
+                    guard j != displayedIdx else { return false }
+                    if displayedIdx >= 0, dir > 0 ? j < displayedIdx : j > displayedIdx { return false }      // 반대 방향
+                    let overshoot = dir > 0 ? j - wanted : wanted - j                                        // 목표를 넘어선 거리
+                    return overshoot <= 0 || overshoot <= span
+                })
+                .min(by: { abs(wanted - $0.0) < abs(wanted - $1.0) }) {
+                display.show(pb)
+                displayedIdx = j; ownMode = true
+                updateShown(seconds: soft.time(of: j))
+            }
+        } else if dir != 0, let (j, pb) = soft.nearest(atOrBefore: wanted), j != displayedIdx,
+                  abs(wanted - j) <= 3, dir > 0 ? j > displayedIdx : j < displayedIdx {
+            // 하드웨어 디코딩: 목표 프레임이 아직 디코딩 중이면 바로 근처(3프레임 이내)만 대신 보여 준다 (이전 동작 그대로)
+            display.show(pb)
+            displayedIdx = j; ownMode = true
+            updateShown(seconds: soft.time(of: j))
+        }
+    }
+    private func startPlayTimer() {
+        guard playTimer == nil else { return }
+        playTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 120, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.playTick() }
+        }
+    }
+    private func stopPlayTimer() { playTimer?.invalidate(); playTimer = nil }
+    /// 재생 중: AVPlayer(오디오) 시계에 맞는 프레임을 그린다. 디코딩이 늦으면 이전 프레임 유지.
+    private func playTick() {
+        guard let soft, let audio else { return }
+        if !audio.isPlaying { stopPlayTimer(); return }
+        let t = audio.time
+        if t >= soft.duration, soft.indexed {      // 끝: 반복이면 처음부터 (색인 중에는 길이가 아직 늘어나는 중)
+            if loop { audio.play(from: soft.time(of: 0)); displayedIdx = -1 } else { audio.pause(); stopPlayTimer(); clock.playing = false }
+            return
+        }
+        let i = min(max(idx(at: t), 0), maxIdx)
+        wanted = i
+        soft.request(i, dir: 1)
+        if i != displayedIdx, let pb = soft.frame(i) {
+            display.show(pb); displayedIdx = i; ownMode = true
+            updateShown(seconds: soft.time(of: i))
+        }
+    }
+    func thumb(at t: CMTime) async -> NSImage? {
+        if let soft { return await soft.thumbnail(at: t.seconds) }
+        return await Keyframes.thumb(url: url, asset: asset, at: t)
+    }
+
+    func toggle() {
+        autoplay = false
+        if let soft, let audio {
+            if !audio.isPlaying {
+                // 소리는 조작하지 않는 이 시점에만: 보이는 프레임 위치부터 재생 (끝이면 처음부터)
+                let i = wanted >= soft.frameCount - 1 ? 0 : max(wanted, 0)
+                current = -1
+                audio.play(from: soft.time(of: i))
+                startPlayTimer()
+                clock.playing = true; trace("play soft frames=\(soft.frameCount)")
+            } else {
+                let t = audio.time
+                audio.pause(); stopPlayTimer(); clock.playing = false
+                present(idx(at: t), dir: 0)
+            }
+            return
+        }
+        if player.timeControlStatus == .paused {
+            poller?.invalidate(); poller = nil     // 남은 탐색 폴링이 재생 화면을 덮지 않게
+            ownMode = false            // 재생 중에는 AVPlayerView
+            player.play(); clock.playing = true; trace("play avf")
+        } else {
+            player.pause(); clock.playing = false
+            displayedIdx = -1
+            present(idx(at: player.currentTime().seconds), dir: 0)
+        }
+    }
+
+    // MARK: 탐색 바
+    func keyframeIndex(atOrBefore t: Double) -> Int {
+        var lo = 0, hi = keyframes.count
+        while lo < hi { let m = (lo + hi) / 2; if keyframes[m].seconds <= t + 0.001 { lo = m + 1 } else { hi = m } }
+        return lo - 1
+    }
+    /// 클릭(첫 호출) 또는 끌기로 t 초 위치를 보여 준다. 끌기 시작 전에 재생 중이었으면 놓을 때 이어서 재생.
+    func drag(to t: Double, first: Bool) {
+        if first { resumeAfterDrag = isPlaying; lastFrame = -1 }
+        autoplay = false
+        activity += 1
+        pausePlayback(); stopPlayTimer()
+        current = -1
+        let i = min(max(idx(at: min(t, max(duration - 0.001, 0))), 0), maxIdx)
+        clock.position = t
+        if i == lastFrame { return }
+        let d = first || lastFrame < 0 ? 0 : (i > lastFrame ? 1 : -1)
+        lastFrame = i
+        present(i, dir: d)
+    }
+    func endDrag() {
+        activity += 1
+        lastFrame = -1
+        if resumeAfterDrag { resumeAfterDrag = false; toggle() }
+    }
+
+    /// 스와이프 스크럽(QuickTime 규약): 손가락을 오른쪽으로 밀면 앞으로, 왼쪽이면 뒤로. Shift = 1/6 속도.
+    func scrub(dx: CGFloat, shift: Bool, time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        gestureActivity()
+        if !swipeStrip { swipeStrip = true; swipeStripFaded = false }      // 스와이프 시작: 가운데 키프레임 줄 (아래쪽 판은 띄우지 않는다)
+        pausePlayback()
+        if Date().timeIntervalSince(lastScrub) > 0.4 { scrubTime = currentSeconds(); scrubSpeed = 0; lastScrubEvent = 0 }
+        lastScrub = Date()
+        // 입력 속도(pt/초): 이벤트 시각 간격으로 구하고 지수 평활. 느리게 움직일수록 이득을 낮춘다 (정밀 탐색).
+        let dt = lastScrubEvent > 0 ? min(max(time - lastScrubEvent, 1.0 / 240), 0.1) : 1.0 / 60
+        lastScrubEvent = time
+        let inst = Double(abs(dx)) / dt
+        scrubSpeed = scrubSpeed == 0 ? inst : scrubSpeed * 0.6 + inst * 0.4
+        let floor = ScrubSettings.slowFactor(frameDur: frameDur)             // 이 영상에서 가장 느린 배율 (1pt = 1프레임)
+        let factor = ScrubSettings.gain(speed: scrubSpeed, floor: floor) / (shift ? ScrubSettings.shiftDivisor : 1)
+        clock.scrubbing = true; clock.scrubFactor = factor; clock.scrubFloor = floor            // 탐색 바 손잡이 크기로 강도를 보여 준다
+        let step = Double(dx) * ScrubSettings.secondsPerPoint * factor
+        updateBulletTime(step: step, dt: dt, shift: shift, now: time)
+        scrubTime += step
+        scrubTime = min(max(scrubTime, 0), max(duration - 0.001, 0))
+        current = -1
+        let i = idx(at: scrubTime)
+        // 빠른 탐색(bullet time 아님, FFmpeg CPU 디코딩): 목표 프레임은 그대로 두고, 디코딩이 끝날 때까지 목표 프레임의 바로 이전 키프레임
+        // (목표가 속한 구간의 시작 — 디코딩이 가장 먼저 내놓는 프레임)을 띄워 둔다. 목표가 바뀌면 이전 디코딩은 취소되고 새 목표의 키프레임으로 간다.
+        placeholderKey = nil
+        if let soft, !bulletTime { placeholderKey = soft.keyframeIndex(atOrBefore: i) }
+        lastSpan = abs(step) / max(frameDur, 1e-6)      // 쓰는 곳(softTick)이 CPU 디코딩일 때만
+        if i == lastFrame { return }
+        lastFrame = i
+        swipeFrameChanged()
+        present(i, dir: dx > 0 ? 1 : (dx < 0 ? -1 : dir))
+    }
+
+    /// 목표 프레임 디코딩을 기다리는 동안 띄워 둘 키프레임 (CPU 디코딩 빠른 탐색에서만)
+    private var placeholderKey: Int?
+    /// 이번 입력 한 번에 움직인 프레임 수 (대기 표시가 목표 프레임을 넘어서도 되는 거리)
+    private var lastSpan = 0.0
+    // MARK: 스와이프 중 가운데 키프레임 줄
+    // 프레임이 계속 바뀌는 상태가 디바운스(gestureQuiet)보다 길어지면 그 시간에 걸쳐 흐려지고 (완전히 사라지지는 않음),
+    // 손가락은 그대로인데 프레임 변화가 디바운스만큼 멈추면 같은 시간에 걸쳐 다시 보인다. 제스처가 끝나면 사라진다.
+    @Published var swipeStrip = false
+    @Published var swipeStripFaded = false
+    // MARK: bullet time — 손가락을 댄 채 실제 재생(1×)보다 느리게 탐색하는 상태. 탐색 바 손잡이가 커지고 가운데 키프레임 줄은 숨는다.
+    // 들어감: 손가락이 닿은 상태에서 탐색 속도 < bulletEnter 가 디바운스(gestureQuiet) 동안 유지 (Shift 정밀 탐색은 바로)
+    // 나옴: 탐색 속도 > bulletExit (히스테리시스: 기준 근처에서 깜빡이지 않게), 또는 손을 뗌 (관성 구간은 bullet time 이 아니다)
+    // 기준은 영상마다 그 영상의 스와이프 곡선에서 구한다 (곡선의 하한이 프레임레이트로 정해지므로 고정 배속은 영상마다 의미가 달라진다):
+    // 이득이 가능한 범위의 하위 bulletEnterFraction(25%)이 되는 손가락 속도에서의 탐색 속도로 들어가고, 하위 35% 에서 나온다.
+    // 설정 키: scrub.bulletEnterFraction / scrub.bulletExitFraction
+    static var bulletEnterFraction: Double { let v = UserDefaults.standard.double(forKey: "scrub.bulletEnterFraction"); return v > 0 ? v : 0.25 }
+    static var bulletExitFraction: Double { let v = UserDefaults.standard.double(forKey: "scrub.bulletExitFraction"); return v > 0 ? v : 0.35 }
+    /// 곡선 위치 q(0 = 가장 느림 … 1 = 기준 이득)에 해당하는 탐색 속도 (영상 초 / 실제 초)
+    private func bulletRate(_ q: Double) -> Double {
+        let floor = ScrubSettings.slowFactor(frameDur: frameDur)
+        // 이득 = floor + (1 − floor)·(1 − e^−(v/v0)^p) → (1 − e^−x) = q 인 손가락 속도 v
+        let v = ScrubSettings.curveSpeed * pow(-log(1 - min(max(q, 0.001), 0.999)), 1 / ScrubSettings.curveExponent)
+        return v * ScrubSettings.secondsPerPoint * (floor + (1 - floor) * q)
+    }
+    var bulletEnter: Double { bulletRate(Self.bulletEnterFraction) }
+    var bulletExit: Double { bulletRate(Self.bulletExitFraction) }
+    @Published var bulletTime = false
+    private var mediaRate = 0.0              // 탐색 속도: 영상 초 / 실제 초 (평활)
+    private var belowSince: Double?
+    private func updateBulletTime(step: Double, dt: Double, shift: Bool, now: Double) {
+        let inst = abs(step) / dt
+        mediaRate = mediaRate == 0 ? inst : mediaRate * 0.6 + inst * 0.4
+        var on = bulletTime
+        if !TrackpadContact.fingersDown { on = false; belowSince = nil }
+        else if shift { on = true }
+        else if on { if mediaRate > bulletExit { on = false; belowSince = nil } }
+        else if mediaRate < bulletEnter {
+            if belowSince == nil { belowSince = now }
+            if now - belowSince! >= Self.gestureQuiet { on = true }
+        } else { belowSince = nil }
+        if on != bulletTime { withAnimation(PlaybackClock.knobAnimation) { bulletTime = on; clock.bulletTime = on } }
+    }
+    private var changeRunStart: Double?
+    private var stillTimer: Timer?
+    private func swipeFrameChanged() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if changeRunStart == nil { changeRunStart = now }
+        if !swipeStripFaded, now - changeRunStart! >= Self.gestureQuiet {
+            withAnimation(.linear(duration: Self.gestureQuiet)) { swipeStripFaded = true }
+        }
+        stillTimer?.invalidate()
+        stillTimer = Timer.scheduledTimer(withTimeInterval: Self.gestureQuiet, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.changeRunStart = nil
+                if self.swipeStripFaded { withAnimation(.linear(duration: Self.gestureQuiet)) { self.swipeStripFaded = false } }
+            }
+        }
+    }
+    private func endSwipeStrip() {
+        stillTimer?.invalidate(); stillTimer = nil; changeRunStart = nil
+        guard swipeStrip else { return }
+        withAnimation(.easeOut(duration: Self.gestureQuiet)) { swipeStrip = false }
+        swipeStripFaded = false
+        bulletTime = false; clock.bulletTime = false; mediaRate = 0; belowSince = nil
+    }
+}
