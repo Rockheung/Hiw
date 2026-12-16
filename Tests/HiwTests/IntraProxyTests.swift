@@ -21,6 +21,15 @@ final class IntraProxyTests: XCTestCase {
         return p
     }
 
+    private func meanY(_ p: CVPixelBuffer) -> Double {
+        CVPixelBufferLockBaseAddress(p, .readOnly); defer { CVPixelBufferUnlockBaseAddress(p, .readOnly) }
+        let w = CVPixelBufferGetWidth(p), h = CVPixelBufferGetHeight(p), st = CVPixelBufferGetBytesPerRowOfPlane(p, 0)
+        let y = CVPixelBufferGetBaseAddressOfPlane(p, 0)!.assumingMemoryBound(to: UInt8.self)
+        var sum = 0.0
+        for r in 0..<h { for c in 0..<w { sum += Double(y[r * st + c]) } }
+        return sum / Double(w * h)
+    }
+
     private func meanAbsDiff(_ a: CVPixelBuffer, _ b: CVPixelBuffer, plane: Int) -> Double {
         CVPixelBufferLockBaseAddress(a, .readOnly); CVPixelBufferLockBaseAddress(b, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(a, .readOnly); CVPixelBufferUnlockBaseAddress(b, .readOnly) }
@@ -49,6 +58,8 @@ final class IntraProxyTests: XCTestCase {
         XCTAssertEqual(CVPixelBufferGetWidth(out), 320)
         XCTAssertEqual(CVPixelBufferGetPixelFormatType(out), kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
         let dy = meanAbsDiff(src, out, plane: 0), duv = meanAbsDiff(src, out, plane: 1)
+        // 밝기 이득 오차 없음: 평균 Y 가 원본과 같아야 한다 (ProRes 를 4:2:0 으로 바로 풀면 밝은 쪽이 +0.8 밝아졌다)
+        XCTAssertEqual(meanY(out), meanY(src), accuracy: 0.15, "\(codec) 평균 밝기")
         print("roundtrip \(codec) mean abs diff Y=\(dy) UV=\(duv) bytes=\(proxy.usedBytes)")
         XCTAssertLessThan(dy, 3)
         XCTAssertLessThan(duv, 3)

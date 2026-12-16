@@ -1,3 +1,4 @@
+import VideoToolbox
 import XCTest
 @testable import Hiw
 
@@ -96,6 +97,51 @@ final class ProxyBench: XCTestCase {
             for i in 1..<frames.count { _ = p.image(i) }
             let dec = Date().timeIntervalSince(t1) / Double(frames.count - 1)
             print(String(format: "COST %@ %dx%d: 압축 %.2fms/장, 해제 %.2fms/장, %d KB/장", codec.rawValue, w, h, enc * 1000, dec * 1000, p.usedBytes / max(p.count, 1) / 1024))
+        }
+    }
+
+    /// 실제 프레임: 원본과 프록시의 평균 밝기(Y)·색(Cb, Cr)과 색 정보 비교
+    func testProxyMatchesOriginal() throws {
+        guard let path = ProcessInfo.processInfo.environment["HIW_BENCH_FILE"] else { throw XCTSkip("HIW_BENCH_FILE 없음") }
+        let reader = try SoftwareVideoReader(url: URL(fileURLWithPath: path), maxWidth: SoftFrameSource.maxWidth)
+        var src: CVPixelBuffer?
+        reader.decode(from: reader.source.startTime + 1) { _, f in src = reader.scaler.convert(f); return false }
+        let a = try XCTUnwrap(src)
+        func mean(_ pb: CVPixelBuffer) -> (Double, Double, Double) {
+            CVPixelBufferLockBaseAddress(pb, .readOnly); defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+            var sums = [0.0, 0.0, 0.0], n = [0.0, 0.0]
+            for plane in 0..<2 {
+                let w = CVPixelBufferGetWidthOfPlane(pb, plane), h = CVPixelBufferGetHeightOfPlane(pb, plane)
+                let b = CVPixelBufferGetBaseAddressOfPlane(pb, plane)!.assumingMemoryBound(to: UInt8.self)
+                let st = CVPixelBufferGetBytesPerRowOfPlane(pb, plane)
+                for r in 0..<h { for c in 0..<w {
+                    if plane == 0 { sums[0] += Double(b[r * st + c]) } else { sums[1] += Double(b[r * st + 2 * c]); sums[2] += Double(b[r * st + 2 * c + 1]) }
+                } }
+                n[plane] = Double(w * h)
+            }
+            return (sums[0] / n[0], sums[1] / n[1], sums[2] / n[1])
+        }
+        print("MATCH src fmt=\(CVPixelBufferGetPixelFormatType(a)) \(mean(a)) \(CVBufferCopyAttachments(a, .shouldPropagate) as? [String: Any] ?? [:])")
+        for codec in IntraProxy.Codec.allCases {
+            let p = try XCTUnwrap(IntraProxy(width: CVPixelBufferGetWidth(a), height: CVPixelBufferGetHeight(a), prefer: codec))
+            p.add(0, a); p.flush()
+            var b = try XCTUnwrap(p.image(0))
+            if CVPixelBufferGetPixelFormatType(b) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
+                var t: VTPixelTransferSession?; VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &t)
+                var o: CVPixelBuffer?; CVPixelBufferCreate(nil, CVPixelBufferGetWidth(b), CVPixelBufferGetHeight(b), kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, nil, &o)
+                VTPixelTransferSessionTransferImage(t!, from: b, to: o!); b = o!
+            }
+            CVPixelBufferLockBaseAddress(a, .readOnly); CVPixelBufferLockBaseAddress(b, .readOnly)
+            var bucket = [Double](repeating: 0, count: 8), cnt = [Double](repeating: 0, count: 8)
+            let ya = CVPixelBufferGetBaseAddressOfPlane(a, 0)!.assumingMemoryBound(to: UInt8.self), yb = CVPixelBufferGetBaseAddressOfPlane(b, 0)!.assumingMemoryBound(to: UInt8.self)
+            let sa = CVPixelBufferGetBytesPerRowOfPlane(a, 0), sb = CVPixelBufferGetBytesPerRowOfPlane(b, 0)
+            for r in 0..<CVPixelBufferGetHeight(a) { for c in 0..<CVPixelBufferGetWidth(a) {
+                let v = Int(ya[r * sa + c]); let k = min(v / 32, 7)
+                bucket[k] += Double(yb[r * sb + c]) - Double(v); cnt[k] += 1
+            } }
+            CVPixelBufferUnlockBaseAddress(a, .readOnly); CVPixelBufferUnlockBaseAddress(b, .readOnly)
+            print("BIAS \(codec) " + (0..<8).map { cnt[$0] > 100 ? String(format: "%d:%+.2f", $0 * 32, bucket[$0] / cnt[$0]) : "" }.joined(separator: " "))
+            print("MATCH \(codec) fmt=\(CVPixelBufferGetPixelFormatType(b)) \(mean(b)) \(CVBufferCopyAttachments(b, .shouldPropagate) as? [String: Any] ?? [:])")
         }
     }
 }

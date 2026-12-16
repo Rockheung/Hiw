@@ -73,6 +73,7 @@ final class IntraProxy: @unchecked Sendable {
     deinit {
         if let encoder { VTCompressionSessionInvalidate(encoder) }
         if let decoder { VTDecompressionSessionInvalidate(decoder) }
+        if let transfer { VTPixelTransferSessionInvalidate(transfer) }
     }
 
     var count: Int { lock.lock(); defer { lock.unlock() }; return store.count }
@@ -173,7 +174,13 @@ final class IntraProxy: @unchecked Sendable {
             if status == noErr { out = image }
         }
         VTDecompressionSessionWaitForAsynchronousFrames(decoder)
-        guard rc == noErr, let out else { drop(); return nil }
+        guard rc == noErr, var out else { drop(); return nil }
+        // ProRes 는 4:2:2 로 풀어 여기서 4:2:0 으로 바꾼다: 4:2:0 으로 바로 풀면 VideoToolbox 변환에 밝기 이득 오차가 있다
+        // (M1 Max 실측: 밝은 쪽 Y 192 에서 +0.8, 4:2:2 를 거치면 ±0.0)
+        if codec == .prores {
+            guard let converted = to420(out) else { drop(); return nil }
+            out = converted
+        }
         // VideoToolbox 가 풀며 추측해 붙인 색 정보(색 공간 Composite NTSC, 원색 SMPTE-C 등)를 지우고 원본 프레임의 것만:
         // 픽셀 값은 원본과 같은데 이 추측대로 색 변환되면 밝기·색이 달라 보인다
         CVBufferRemoveAllAttachments(out)
@@ -187,7 +194,8 @@ final class IntraProxy: @unchecked Sendable {
         if decoder == nil || decoderFormat.map({ !CMFormatDescriptionEqual($0, otherFormatDescription: fmt) }) ?? true {
             if let decoder { VTDecompressionSessionInvalidate(decoder) }
             decoder = nil
-            let dst: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            let pixel = codec == .prores ? kCVPixelFormatType_422YpCbCr8 : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            let dst: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: pixel,
                                       kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]]
             var d: VTDecompressionSession?
             guard VTDecompressionSessionCreate(allocator: nil, formatDescription: fmt, decoderSpecification: nil,
@@ -196,6 +204,18 @@ final class IntraProxy: @unchecked Sendable {
             decoder = d; decoderFormat = fmt
         }
         return decoder
+    }
+
+    private var transfer: VTPixelTransferSession?
+    /// decodeLock 안에서: 4:2:2 → 원본과 같은 4:2:0 (NV12, video range)
+    private func to420(_ pb: CVPixelBuffer) -> CVPixelBuffer? {
+        if transfer == nil { VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &transfer) }
+        guard let transfer else { return nil }
+        var o: CVPixelBuffer?
+        let attrs = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary
+        CVPixelBufferCreate(nil, CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb), kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, attrs, &o)
+        guard let o, VTPixelTransferSessionTransferImage(transfer, from: pb, to: o) == noErr else { return nil }
+        return o
     }
 
     /// 압축 중인 것을 모두 끝낸다 (시험용)
