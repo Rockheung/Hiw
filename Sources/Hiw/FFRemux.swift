@@ -51,12 +51,20 @@ enum FFRemux {
 
         var packet: UnsafeMutablePointer<AVPacket>? = av_packet_alloc()
         defer { av_packet_free(&packet) }
+        var nextDts = hiw_NOPTS
         while av_read_frame(input.fmt, packet) >= 0 {
             defer { av_packet_unref(packet) }
             let i = Int(packet!.pointee.stream_index)
             if i == a, let transcoder { try transcoder.feed(packet) ; continue }
             guard let target = i == v ? vout : (i == a ? aout : nil) else { continue }
             av_packet_rescale_ts(packet, input.stream(i).pointee.time_base, target.pointee.time_base)
+            if i == v, packet!.pointee.duration > 0, packet!.pointee.pts != hiw_NOPTS {
+                if packet!.pointee.dts == hiw_NOPTS {
+                    packet!.pointee.dts = nextDts != hiw_NOPTS ? nextDts
+                        : packet!.pointee.pts - Int64(vpar.pointee.video_delay) * packet!.pointee.duration
+                }
+                nextDts = packet!.pointee.dts + packet!.pointee.duration
+            }
             packet!.pointee.stream_index = target.pointee.index
             packet!.pointee.pos = -1
             rc = av_interleaved_write_frame(out, packet)
