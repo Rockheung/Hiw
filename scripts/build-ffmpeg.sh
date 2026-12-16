@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"; SRC="$ROOT/vendor/src"; OUT="$ROOT/vendor/ffmpeg"; DEPS="$ROOT/vendor/deps"
-FFMPEG=7.1.1; DAV1D=1.5.1
+FFMPEG=9.1; DAV1D=1.5.1
 export MACOSX_DEPLOYMENT_TARGET=14.0
 # 일부 Command Line Tools 는 최신 SDK 로 C 링크가 실패한다 → 26 SDK 가 있으면 사용
 SDK26=$(ls -d /Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk 2>/dev/null || true)
@@ -21,7 +21,7 @@ export PATH="$ROOT/vendor/venv/bin:$PATH"
    -Denable_tools=false -Denable_tests=false >/dev/null && ninja -C build install >/dev/null)
 (cd ffmpeg-$FFMPEG && PKG_CONFIG_LIBDIR="$DEPS/lib/pkgconfig" ./configure --prefix="$OUT" --install-name-dir=@rpath \
    --arch=arm64 --cc="xcrun clang" --enable-shared --disable-static --disable-programs --disable-doc \
-   --disable-autodetect --disable-avdevice --disable-postproc --disable-network \
+   --disable-autodetect --disable-avdevice --disable-network \
    --enable-videotoolbox --enable-audiotoolbox --enable-zlib --enable-bzlib --disable-iconv \
    --enable-libdav1d --pkg-config-flags=--static >configure.log && make -j"$(sysctl -n hw.ncpu)" >make.log && make install >/dev/null)
 grep -E "^License:" ffmpeg-$FFMPEG/configure.log
