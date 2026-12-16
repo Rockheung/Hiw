@@ -808,10 +808,14 @@ struct VideoDetail: View {
             .overlay(alignment: .bottom) { sheet.opacity(controls ? 1 : 0).allowsHitTesting(controls) }
             .overlay(alignment: .topTrailing) {      // 지금 보이는 프레임이 대신 띄운 것(키프레임·프록시)이면: 원본이 나올 때까지 작은 로딩 표시
                 if m.standIn {
-                    ProgressView().controlSize(.small)
-                        .padding(5).background(.black.opacity(0.45), in: Circle())
-                        .padding(10).allowsHitTesting(false).transition(.opacity)
-                        .environment(\.colorScheme, .dark)
+                    HStack(spacing: 5) {
+                        if m.standInProxied { Text("proxied").font(.caption2.monospaced()).foregroundStyle(.white.opacity(0.85)) }
+                        ProgressView().controlSize(.small)
+                    }
+                    .padding(.vertical, 5).padding(.leading, m.standInProxied ? 9 : 5).padding(.trailing, 5)
+                    .background(.black.opacity(0.45), in: Capsule())
+                    .padding(10).allowsHitTesting(false).transition(.opacity)
+                    .environment(\.colorScheme, .dark)
                 }
             }
             .animation(.easeOut(duration: 0.15), value: m.standIn)

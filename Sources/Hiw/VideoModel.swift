@@ -95,6 +95,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     private var displayedExact = true       // 그 프레임이 목표 프레임의 원본 디코딩인가 (아니면 대신 띄운 키프레임·근처 프레임·프록시)
     /// 지금 보이는 프레임이 대신 띄운 것: 화면 구석에 작은 로딩 표시 (잠깐 스치는 것은 표시하지 않는다)
     @Published var standIn = false
+    @Published var standInProxied = false   // 그중 프록시에서 푼 프레임 (키프레임 등 다른 프레임을 대신 띄운 것과 구분)
     private var standInTimer: Timer?
     private var refineTimer: Timer?
     private var wanted = -1            // 가장 최근에 요청한 프레임
@@ -203,9 +204,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                     soft = sfs
                     softIndexed()
                     loading = false
-                    problem = slowOpen ? "macOS 가 이 파일을 여는 데 오래 걸려 FFmpeg 로 표시합니다 (색인을 읽는 동안에는 먼 구간 탐색이 느릴 수 있음, 열화 없이 변환하면 빨라짐)"
-                            : foreign ? "이 형식은 macOS 가 열지 못해 FFmpeg 로 표시합니다 (최대 1600폭, 처음 지나가는 구간은 느릴 수 있음)"
-                                      : "이 Mac 은 이 코덱을 디코딩하지 못해 FFmpeg 소프트웨어 디코딩으로 표시합니다 (최대 1600폭, 처음 지나가는 구간은 느릴 수 있음)"
+                    problem = nil      // FFmpeg 로 보는 것은 안내하지 않는다 (느린 구간은 화면 구석의 로딩 표시가 알린다)
                     present(0, dir: 0)
                     audio = await audioOpen.value; applyVolume(); trace("audio ready")      // 소리와 재생 시계
                     await autoPlay()
@@ -394,6 +393,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             if wanted == displayedIdx, !exact { return }      // 같은 프록시 프레임: 원본을 기다린다
             display.show(pb)
             displayedIdx = wanted; displayedExact = exact; ownMode = true
+            standInProxied = !exact
             updateShown(seconds: soft.time(of: wanted))
         } else if dir != 0, soft.cpuDecoding {
             // CPU 디코딩, 목표 프레임은 아직 디코딩 중. 후보: 지금 프레임과 목표 프레임 사이의 디코딩된 프레임, 디코딩된 프레임 중 목표 프레임의
@@ -415,14 +415,14 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                 })
                 .min(by: { abs(wanted - $0.0) < abs(wanted - $1.0) }) {
                 display.show(pb)
-                displayedIdx = j; displayedExact = false; ownMode = true
+                displayedIdx = j; displayedExact = false; ownMode = true; standInProxied = false
                 updateShown(seconds: soft.time(of: j))
             }
         } else if dir != 0, let (j, pb) = soft.nearest(atOrBefore: wanted), j != displayedIdx,
                   abs(wanted - j) <= 3, dir > 0 ? j > displayedIdx : j < displayedIdx {
             // 하드웨어 디코딩: 목표 프레임이 아직 디코딩 중이면 바로 근처(3프레임 이내)만 대신 보여 준다 (이전 동작 그대로)
             display.show(pb)
-            displayedIdx = j; displayedExact = false; ownMode = true
+            displayedIdx = j; displayedExact = false; ownMode = true; standInProxied = false
             updateShown(seconds: soft.time(of: j))
         }
     }
