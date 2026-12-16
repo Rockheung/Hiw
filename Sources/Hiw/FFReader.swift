@@ -159,7 +159,7 @@ final class FFDecoder {
 
 /// 디코딩한 프레임 → 축소·회전된 NV12 CVPixelBuffer
 final class FFScaler {
-    private var sws: OpaquePointer?
+    private var sws: UnsafeMutablePointer<SwsContext>?
     private var out: UnsafeMutablePointer<AVFrame>? = av_frame_alloc()
     private var key: (Int32, Int32, Int32) = (0, 0, 0)
     let width: Int, height: Int        // 회전 전 출력 크기
@@ -196,7 +196,7 @@ final class FFScaler {
             av_opt_set_int(p, "src_format", Int64(k.2), 0)
             av_opt_set_int(p, "dstw", Int64(width), 0); av_opt_set_int(p, "dsth", Int64(height), 0)
             av_opt_set_int(p, "dst_format", Int64(AV_PIX_FMT_NV12.rawValue), 0)
-            av_opt_set_int(p, "sws_flags", Int64(SWS_FAST_BILINEAR), 0)
+            av_opt_set_int(p, "sws_flags", Int64(SWS_FAST_BILINEAR.rawValue), 0)
             av_opt_set_int(p, "threads", 0, 0)          // 축소가 병목이 되지 않게 멀티 스레드
             guard sws_init_context(sws, nil, nil) >= 0 else { sws_freeContext(sws); sws = nil; return nil }
             key = k
