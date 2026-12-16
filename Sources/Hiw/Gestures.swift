@@ -1,6 +1,5 @@
 import SwiftUI
-import AVKit
-import UniformTypeIdentifiers
+import AppKit
 
 /// 포커스와 무관한 키 입력. handler 가 true 를 돌려주면 이벤트를 소비. 텍스트 입력 중에는 통과.
 struct KeyModifier: ViewModifier {

@@ -1,6 +1,5 @@
 import SwiftUI
 import AVKit
-import UniformTypeIdentifiers
 
 /// op 가 sec 초 안에 끝나면 그 결과, 아니면 nil (op 는 뒤에서 계속 돈다 — 취소를 따르지 않는 API 대비)
 private final class Once: @unchecked Sendable {
