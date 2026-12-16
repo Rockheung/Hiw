@@ -47,6 +47,10 @@ final class IntraProxyTests: XCTestCase {
         print("roundtrip mean abs diff Y=\(dy) UV=\(duv) bytes=\(proxy.usedBytes)")
         XCTAssertLessThan(dy, 3)
         XCTAssertLessThan(duv, 3)
+        // 색 정보는 원본 것만 (VideoToolbox 가 추측해 붙인 색 공간이 남으면 밝기가 달라 보인다)
+        let srcKeys = Set((CVBufferCopyAttachments(src, .shouldPropagate) as? [String: Any] ?? [:]).keys)
+        let outKeys = Set((CVBufferCopyAttachments(out, .shouldPropagate) as? [String: Any] ?? [:]).keys)
+        XCTAssertEqual(outKeys, srcKeys)
         let m = CVBufferCopyAttachment(out, kCVImageBufferYCbCrMatrixKey, nil) as? String
         XCTAssertEqual(m, kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String)
     }

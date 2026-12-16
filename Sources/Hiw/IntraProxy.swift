@@ -154,6 +154,9 @@ final class IntraProxy: @unchecked Sendable {
         }
         VTDecompressionSessionWaitForAsynchronousFrames(decoder)
         guard rc == noErr, let out else { drop(); return nil }
+        // VideoToolbox 가 JPEG 를 풀며 추측해 붙인 색 정보(색 공간 Composite NTSC, 원색 SMPTE-C 등)를 지우고 원본 프레임의 것만:
+        // 픽셀 값은 원본과 같은데 이 추측대로 색 변환되면 밝기·색이 달라 보인다
+        CVBufferRemoveAllAttachments(out)
         if let colors { CVBufferSetAttachments(out, colors as CFDictionary, .shouldPropagate) }
         lock.lock(); if store[idx] === sample { lastImage = (idx, out) }; lock.unlock()
         return out
