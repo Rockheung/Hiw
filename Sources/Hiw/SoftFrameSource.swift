@@ -264,33 +264,6 @@ final class SoftFrameSource: @unchecked Sendable {
         return nil
     }
 
-    /// idx 이하(시간상 이전)에서 이미 디코딩된, idx 에 가장 가까운 프레임 — 구간과 무관. 목표 프레임이 속한 구간의 키프레임이 디코딩돼 있으면 그것도 후보.
-    func decoded(atOrBefore idx: Int) -> (Int, CVPixelBuffer)? {
-        lock.lock(); defer { lock.unlock() }
-        var best: (Int, CVPixelBuffer)?
-        for g in gops.values { for (j, pb) in g.frames where j <= idx && (best == nil || j > best!.0) { best = (j, pb) } }
-        return best
-    }
-
-    /// from(제외)과 to(포함) 사이에서 이미 디코딩된, to 에 가장 가까운 프레임 — 구간과 무관
-    func decoded(after from: Int, toward to: Int) -> (Int, CVPixelBuffer)? {
-        lock.lock(); defer { lock.unlock() }
-        var best: (Int, CVPixelBuffer)?
-        for g in gops.values {
-            for (j, pb) in g.frames {
-                let inRange = to >= from ? (j > from && j <= to) : (j < from && j >= to)
-                if inRange, best == nil || abs(to - j) < abs(to - best!.0) { best = (j, pb) }
-            }
-        }
-        return best
-    }
-
-    /// idx 가 속한 구간의 키프레임 (idx 이하에서 가장 가까운 키프레임)의 프레임 번호
-    func keyframeIndex(atOrBefore idx: Int) -> Int? {
-        let k = gopIndex(forFrame: idx); let kf = keyframes
-        return kf.indices.contains(k) ? frameIndex(round: kf[k]) : nil
-    }
-
     /// idx 이하에서 같은 GOP 안에 이미 디코딩된 가장 가까운 프레임 (목표 프레임이 아직 없을 때의 대체 표시용)
     func nearest(atOrBefore idx: Int) -> (Int, CVPixelBuffer)? {
         let k = gopIndex(forFrame: idx)
@@ -433,11 +406,6 @@ final class SoftFrameSource: @unchecked Sendable {
     // 빠르게 탐색해도 구간마다 디코더를 새로 띄우지 않는다. 자리가 없으면 기다리고, 기다리는 동안 필요 없어진 구간은 시작하지 않는다.
     static let maxSoftware = 2
     private var hwUsable: Bool { !hwBroken && allowHardware }
-    /// 지금 보려는 구간이 CPU(소프트웨어) 디코딩으로 가는가 — 하드웨어를 못 쓰거나, 이 파일에서 소프트웨어가 더 빠르다고 잰 경우
-    var cpuDecoding: Bool {
-        lock.lock(); defer { lock.unlock() }
-        return !(hwUsable && (swFPS == 0 || hwFPS >= swFPS))
-    }
     /// lock 안에서
     private func free(_ hw: Bool) -> Bool { hw ? hwUsable && hwBusy == 0 : swBusy < Self.maxSoftware }
     /// lock 안에서: 자리를 잡고 디코딩 시작
