@@ -1,0 +1,182 @@
+import CoreMedia
+import CoreVideo
+import Foundation
+import VideoToolbox
+
+/// 인트라 프록시 (편집기의 프록시·최적화 미디어와 같은 생각): 디코딩한 프레임을 한 장씩 따로 풀 수 있는 JPEG 로 압축해 메모리에 둔다.
+/// 키프레임 간격이 긴 영상은 역방향으로 키프레임을 넘을 때 앞 구간 전체를 다시 디코딩해야 하는데, 프록시에 있는 프레임은 한 장만 풀면 된다.
+/// 압축·해제는 VideoToolbox (Apple Silicon 에서는 하드웨어). 프레임 번호로 찾고, 용량을 넘으면 지금 보는 위치에서 먼 것부터 버린다.
+final class IntraProxy: @unchecked Sendable {
+    private let lock = NSLock()
+    private var store: [Int: CMSampleBuffer] = [:]
+    private var pending: Set<Int> = []
+    private var bytes = 0
+    private(set) var budget: Int
+    private var _focus = 0
+    /// 버릴 때의 기준 위치 (지금 보는 프레임)
+    var focus: Int {
+        get { lock.lock(); defer { lock.unlock() }; return _focus }
+        set { lock.lock(); _focus = newValue; lock.unlock() }
+    }
+    /// 버릴 때마다 늘어난다: 그 전에 맡긴 압축 결과는 받지 않는다 (색인이 바뀌어 프레임 번호가 달라졌을 수 있다)
+    private var generation = 0
+    /// 한 장이 들어갈 때마다 (VideoToolbox 스레드). 그 프레임을 기다리던 화면을 깨운다.
+    var onStored: ((Int) -> Void)?
+    private var lastImage: (Int, CVPixelBuffer)?     // 같은 프레임을 거듭 물을 때 다시 풀지 않게
+    private var encoder: VTCompressionSession?
+    private let encodeQueue = DispatchQueue(label: "hiw.proxy.encode", qos: .utility)
+    /// 압축을 기다리는 장 수 상한: 넘치면 새 프레임은 받지 않는다 (디코딩이 압축보다 빠를 때 원본 프레임이 쌓이지 않게)
+    static let maxPending = 48
+    private var decoder: VTDecompressionSession?
+    private var decoderFormat: CMFormatDescription?
+    private let decodeLock = NSLock()
+    private var colors: [String: Any]?           // 원본 프레임의 색 정보 (해제한 프레임에 다시 붙인다)
+
+    /// 메모리 용량: 실제 메모리의 1/16, 256MB~1GB
+    static var defaultBudget: Int {
+        let m = Int(ProcessInfo.processInfo.physicalMemory / 16)
+        return min(max(m, 256 << 20), 1 << 30)
+    }
+
+    init?(width: Int, height: Int, budget: Int = IntraProxy.defaultBudget) {
+        self.budget = budget
+        var s: VTCompressionSession?
+        let src: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                  kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height]
+        guard VTCompressionSessionCreate(allocator: nil, width: Int32(width), height: Int32(height), codecType: kCMVideoCodecType_JPEG,
+                                         encoderSpecification: nil, imageBufferAttributes: src as CFDictionary, compressedDataAllocator: nil,
+                                         outputCallback: nil, refcon: nil, compressionSessionOut: &s) == noErr, let s else { return nil }
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_Quality, value: 0.8 as CFNumber)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanFalse)
+        encoder = s
+    }
+    deinit {
+        if let encoder { VTCompressionSessionInvalidate(encoder) }
+        if let decoder { VTDecompressionSessionInvalidate(decoder) }
+    }
+
+    var count: Int { lock.lock(); defer { lock.unlock() }; return store.count }
+    var usedBytes: Int { lock.lock(); defer { lock.unlock() }; return bytes }
+    /// 한 장의 평균 크기 (아직 없으면 추정)
+    func averageBytes(fallback: Int) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return store.isEmpty ? fallback : max(bytes / store.count, 1)
+    }
+    /// 들어 있거나 압축 중인가 (다시 맡기지 않으려고)
+    func contains(_ idx: Int) -> Bool { lock.lock(); defer { lock.unlock() }; return store[idx] != nil || pending.contains(idx) }
+    /// 압축이 끝나 바로 꺼낼 수 있는가
+    func has(_ idx: Int) -> Bool { lock.lock(); defer { lock.unlock() }; return store[idx] != nil }
+    /// [lo, hi) 의 모든 프레임을 바로 꺼낼 수 있는가 (압축 중인 것은 없는 것으로 친다: 실패하면 원본을 다시 디코딩해야 하므로)
+    func covers(_ lo: Int, _ hi: Int) -> Bool {
+        guard hi > lo else { return false }
+        lock.lock(); defer { lock.unlock() }
+        for i in lo..<hi where store[i] == nil { return false }
+        return true
+    }
+
+    /// 지금 세대. 프레임 번호를 정할 때 함께 읽어 add 에 넘기면, 그 사이에 버려졌을 때(색인 변경) 받지 않는다.
+    var currentGeneration: Int { lock.lock(); defer { lock.unlock() }; return generation }
+    private var inFlight = 0      // 압축 맡기기를 기다리며 원본을 붙잡고 있는 장 수 (세대와 무관하게 실제 보유량)
+
+    /// 압축해 넣는다 (비동기). 이미 있으면 무시. generation: 프레임 번호를 정할 때 읽은 세대 (다르면 무시)
+    func add(_ idx: Int, _ pb: CVPixelBuffer, generation gen0: Int? = nil) {
+        lock.lock()
+        if let gen0, gen0 != generation { lock.unlock(); return }
+        if store[idx] != nil || pending.contains(idx) || inFlight >= Self.maxPending { lock.unlock(); return }
+        pending.insert(idx)
+        inFlight += 1
+        if colors == nil { colors = CVBufferCopyAttachments(pb, .shouldPropagate) as? [String: Any] }
+        let gen = generation
+        lock.unlock()
+        // 디코딩 스레드를 붙잡지 않게 압축 맡기기는 따로 (VideoToolbox 가 바쁘면 맡기는 호출이 기다린다)
+        encodeQueue.async { [weak self] in self?.encode(idx, pb, gen) }
+    }
+
+    private func encode(_ idx: Int, _ pb: CVPixelBuffer, _ gen: Int) {
+        defer { lock.lock(); inFlight -= 1; lock.unlock() }
+        lock.lock(); let stale = gen != generation; lock.unlock()
+        guard !stale, let encoder else { lock.lock(); if gen == generation { pending.remove(idx) }; lock.unlock(); return }
+        let rc = VTCompressionSessionEncodeFrame(encoder, imageBuffer: pb, presentationTimeStamp: CMTime(value: Int64(idx), timescale: 1),
+                                                 duration: .invalid, frameProperties: nil, infoFlagsOut: nil) { [weak self] status, _, sample in
+            guard let self else { return }
+            self.lock.lock()
+            if gen == self.generation { self.pending.remove(idx) }
+            guard gen == self.generation, status == noErr, let sample, self.store[idx] == nil else { self.lock.unlock(); return }
+            if self.store.isEmpty, let fmt = CMSampleBufferGetFormatDescription(sample) {
+                DispatchQueue.global(qos: .utility).async { [weak self] in
+                    guard let self else { return }
+                    self.decodeLock.lock(); _ = self.session(for: fmt); self.decodeLock.unlock()
+                }
+            }
+            self.store[idx] = sample
+            self.bytes += CMSampleBufferGetTotalSampleSize(sample)
+            if self.bytes > self.budget { self.evict() }
+            let notify = self.onStored
+            self.lock.unlock()
+            notify?(idx)
+        }
+        if rc != noErr { lock.lock(); if gen == generation { pending.remove(idx) }; lock.unlock() }
+    }
+
+    /// lock 안에서: 지금 위치에서 먼 프레임부터 버려 용량의 90% 까지
+    private func evict() {
+        let f = _focus
+        for k in store.keys.sorted(by: { abs($0 - f) > abs($1 - f) }) {
+            if bytes <= budget * 9 / 10 { break }
+            if let s = store.removeValue(forKey: k) { bytes -= CMSampleBufferGetTotalSampleSize(s) }
+        }
+    }
+
+    /// 버리고 다시 (색인이 바뀌어 프레임 번호가 달라졌을 때)
+    /// 압축 중인 것도 버린다 (generation 으로 결과를 받지 않는다)
+    func removeAll() { lock.lock(); store.removeAll(); pending.removeAll(); bytes = 0; generation += 1; lastImage = nil; lock.unlock() }
+    func remove(_ lo: Int, _ hi: Int) {
+        lock.lock(); defer { lock.unlock() }
+        for k in store.keys where k >= lo && k < hi { if let s = store.removeValue(forKey: k) { bytes -= CMSampleBufferGetTotalSampleSize(s) } }
+        pending.removeAll()
+        generation += 1
+        lastImage = nil
+    }
+
+    /// 한 장을 풀어 돌려준다 (동기). 없으면 nil.
+    func image(_ idx: Int) -> CVPixelBuffer? {
+        lock.lock(); let sample = store[idx]; let colors = self.colors; let last = lastImage; lock.unlock()
+        guard let sample else { return nil }
+        if let last, last.0 == idx { return last.1 }
+        // 풀 수 없는 항목은 버린다: 남겨 두면 covers 가 원본 디코딩을 계속 막는다
+        func drop() { lock.lock(); if let s = store[idx], s === sample { store[idx] = nil; bytes -= CMSampleBufferGetTotalSampleSize(s) }; lock.unlock() }
+        guard let fmt = CMSampleBufferGetFormatDescription(sample) else { drop(); return nil }
+        decodeLock.lock(); defer { decodeLock.unlock() }
+        guard let decoder = session(for: fmt) else { drop(); return nil }
+        nonisolated(unsafe) var out: CVPixelBuffer?
+        let rc = VTDecompressionSessionDecodeFrame(decoder, sampleBuffer: sample, flags: [], infoFlagsOut: nil) { status, _, image, _, _ in
+            if status == noErr { out = image }
+        }
+        VTDecompressionSessionWaitForAsynchronousFrames(decoder)
+        guard rc == noErr, let out else { drop(); return nil }
+        if let colors { CVBufferSetAttachments(out, colors as CFDictionary, .shouldPropagate) }
+        lock.lock(); if store[idx] === sample { lastImage = (idx, out) }; lock.unlock()
+        return out
+    }
+
+    /// decodeLock 안에서: 이 형식의 해제 세션 (만드는 데 0.1초 남짓 걸려, 첫 장을 넣을 때 미리 만든다)
+    private func session(for fmt: CMFormatDescription) -> VTDecompressionSession? {
+        if decoder == nil || decoderFormat.map({ !CMFormatDescriptionEqual($0, otherFormatDescription: fmt) }) ?? true {
+            if let decoder { VTDecompressionSessionInvalidate(decoder) }
+            decoder = nil
+            let dst: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                      kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]]
+            var d: VTDecompressionSession?
+            guard VTDecompressionSessionCreate(allocator: nil, formatDescription: fmt, decoderSpecification: nil,
+                                               imageBufferAttributes: dst as CFDictionary, outputCallback: nil,
+                                               decompressionSessionOut: &d) == noErr, let d else { return nil }
+            decoder = d; decoderFormat = fmt
+        }
+        return decoder
+    }
+
+    /// 압축 중인 것을 모두 끝낸다 (시험용)
+    func flush() {
+        encodeQueue.sync { if let encoder { VTCompressionSessionCompleteFrames(encoder, untilPresentationTimeStamp: .invalid) } }
+    }
+}

@@ -572,7 +572,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             if belowSince == nil { belowSince = now }
             if now - belowSince! >= Self.gestureQuiet { on = true }
         } else { belowSince = nil }
-        if on != bulletTime { withAnimation(PlaybackClock.knobAnimation) { bulletTime = on; clock.bulletTime = on } }
+        if on != bulletTime { withAnimation(PlaybackClock.knobAnimation) { bulletTime = on; clock.bulletTime = on }; soft?.bullet = on }
     }
     private var changeRunStart: Double?
     private var stillTimer: Timer?
@@ -596,6 +596,6 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         guard swipeStrip else { return }
         withAnimation(.easeOut(duration: Self.gestureQuiet)) { swipeStrip = false }
         swipeStripFaded = false
-        bulletTime = false; clock.bulletTime = false; mediaRate = 0; belowSince = nil
+        bulletTime = false; clock.bulletTime = false; soft?.bullet = false; mediaRate = 0; belowSince = nil
     }
 }
