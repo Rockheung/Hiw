@@ -270,14 +270,15 @@ final class SoftFrameSource: @unchecked Sendable {
         return hwUsable && hwFaster && hwFPS > 0 ? hwFPS : swFPS
     }
     /// lock 안에서: 역방향으로 키프레임을 넘을 때 앞 구간 전체를 디코딩하는 시간이 체감될 만큼 긴가
-    /// CPU 디코딩일 때만 (하드웨어가 더 빠른 파일은 대상이 아니다). 속도를 재기 전에는 실시간의 4배로 디코딩한다고 보고 추정
-    /// (재고 나서 켜면 첫 구간 디코딩 동안 — 4K AV1 은 십수 초 — 지나간 프레임을 놓친다).
+    /// 엔진과 무관하게 (CPU·하드웨어), 지금 볼 구간을 맡는 엔진의 잰 속도로 판단한다. 재기 전에는 실시간의 4배로 디코딩한다고 보고 추정
+    /// (재고 나서 켜면 첫 구간 디코딩 동안 — 4K AV1 CPU 는 십수 초 — 지나간 프레임을 놓친다).
     private func needsProxy(_ kf: [Double]) -> Bool {
-        guard Self.proxyEnabled, !kf.isEmpty, !(hwUsable && (swFPS == 0 || hwFPS >= swFPS)) else { return false }
+        guard Self.proxyEnabled, !kf.isEmpty else { return false }
         let n = frameCount
         guard n > 0 else { return false }
         let gopFrames = Double(n) / Double(kf.count)
-        let cost = swFPS > 0 ? gopFrames / swFPS : gopFrames * frameDur / 4
+        let fps = decodeFPS
+        let cost = fps > 0 ? gopFrames / fps : gopFrames * frameDur / 4
         return cost > Self.proxyCost
     }
     /// [lo, hi) 프레임 범위

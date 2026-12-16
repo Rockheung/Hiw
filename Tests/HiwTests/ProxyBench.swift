@@ -11,7 +11,7 @@ final class ProxyBench: XCTestCase {
         let mode = env["HIW_BENCH_MODE"] ?? "proxy"
         setenv("HIW_PROXY", mode == "proxy" ? "1" : "0", 1)
         let s = try await SoftFrameSource.make(url: URL(fileURLWithPath: path))
-        s.allowHardware = false
+        s.allowHardware = env["HIW_BENCH_HW"] == "1"      // 기본은 CPU 전용, 1 이면 하드웨어 엔진도
         while !s.indexed { try await Task.sleep(nanoseconds: 50_000_000) }
         s.bullet = mode != "old"
         let top = Int(env["HIW_BENCH_TOP"] ?? "") ?? 1210, bottom = Int(env["HIW_BENCH_BOTTOM"] ?? "") ?? 810
