@@ -116,4 +116,31 @@ final class IntraProxyTests: XCTestCase {
         XCTAssertTrue(proxy.covers(0, 1))
         l.lock(); XCTAssertEqual(stored, [0]); l.unlock()
     }
+
+    func testDecodeCostIsDistanceFromOwnKeyframe() {
+        let keys = [0, 100, 200]
+        XCTAssertEqual(IntraProxy.decodeCost(99, keys: keys), 99)      // 다음 키프레임 바로 앞: 가장 비싸다
+        XCTAssertEqual(IntraProxy.decodeCost(101, keys: keys), 1)      // 키프레임 바로 뒤: 싸다
+        XCTAssertEqual(IntraProxy.decodeCost(100, keys: keys), 0)
+    }
+
+    /// 지금 위치에 가까운 구간부터 남기고, 같은 구간 안에서는 키프레임에서 먼(다시 디코딩하기 비싼) 프레임을 남긴다
+    func testEvictionKeepsNearGopsThenCostlyFrames() throws {
+        let one = try XCTUnwrap(IntraProxy(width: 320, height: 180, budget: 1 << 30))
+        one.add(0, frame(320, 180, seed: 0)); one.flush()
+        let size = one.usedBytes
+        // 용량 6.8장: 7장째에 넘쳐 90%(6.1장)까지 → 1장씩 버린다
+        let p = try XCTUnwrap(IntraProxy(width: 320, height: 180, budget: size * 6 + size * 8 / 10))
+        p.keyFrames = [0, 100, 200, 300]
+        p.focus = 150                                    // 구간 1
+        // 구간 1 의 3장, 구간 2 의 2장, 구간 3 의 2장 → 7장째에 넘쳐 1장을 버린다: 가장 먼 구간 3 중 싼 것(301)
+        for i in [101, 150, 199, 201, 298, 301, 399] { p.add(i, frame(320, 180, seed: 0)); p.flush() }
+        XCTAssertFalse(p.has(301))
+        XCTAssertTrue(p.has(399))
+        for i in [101, 150, 199, 201, 298] { XCTAssertTrue(p.has(i), "\(i)") }
+        // 한 장 더(구간 1): 구간 3 의 남은 1장이 버려진다
+        p.add(120, frame(320, 180, seed: 0)); p.flush()
+        XCTAssertFalse(p.has(399))
+        XCTAssertTrue(p.has(120))
+    }
 }

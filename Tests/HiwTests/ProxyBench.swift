@@ -24,6 +24,14 @@ final class ProxyBench: XCTestCase {
             if s.frame(i) == nil { XCTFail("프레임 \(i) 가 60초 안에 나오지 않음") }
             return Date().timeIntervalSince(t0)
         }
+        if env["HIW_BENCH_PLAYFIRST"] == "1" {      // 먼저 재생하듯 정방향으로 지나간다 (bullet 아님): 지나간 프레임이 프록시에 남는가
+            s.bullet = false
+            var i = bottom
+            while i < top { i += 1; s.request(i, dir: 1); while s.frame(i) == nil { try? await Task.sleep(nanoseconds: 2_000_000) } }
+            try await Task.sleep(nanoseconds: 500_000_000)
+            print(String(format: "BENCH %@ play-first: proxyFrames=%d", mode, s.proxyFrames))
+            s.bullet = mode != "old"
+        }
         _ = await show(top, dir: 0)
         try await Task.sleep(nanoseconds: 300_000_000)
         func pass(_ name: String, from a: Int, to b: Int) async {

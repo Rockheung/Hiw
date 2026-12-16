@@ -139,10 +139,39 @@ final class IntraProxy: @unchecked Sendable {
         if rc != noErr { lock.lock(); if gen == generation { pending.remove(idx) }; lock.unlock() }
     }
 
-    /// lock 안에서: 지금 위치에서 먼 프레임부터 버려 용량의 90% 까지
+    private var _keyFrames: [Int] = []
+    /// 키프레임의 프레임 번호 (정렬). 버릴 순서를 정하는 데 쓴다.
+    var keyFrames: [Int] {
+        get { lock.lock(); defer { lock.unlock() }; return _keyFrames }
+        set { lock.lock(); _keyFrames = newValue; lock.unlock() }
+    }
+
+    /// 원본에서 다시 디코딩하는 비용 (프레임 수): 자기 구간의 키프레임부터 이 프레임까지. 클수록 오래 걸리므로 오래 남긴다.
+    static func decodeCost(_ i: Int, keys: [Int]) -> Int {
+        guard !keys.isEmpty else { return 0 }
+        var lo = 0, hi = keys.count
+        while lo < hi { let m = (lo + hi) / 2; if keys[m] <= i { lo = m + 1 } else { hi = m } }
+        return lo > 0 ? i - keys[lo - 1] : i
+    }
+
+    /// 프레임이 속한 구간 번호 (키프레임 기준)
+    static func gop(_ i: Int, keys: [Int]) -> Int {
+        var lo = 0, hi = keys.count
+        while lo < hi { let m = (lo + hi) / 2; if keys[m] <= i { lo = m + 1 } else { hi = m } }
+        return lo - 1
+    }
+
+    /// lock 안에서: 용량의 90% 까지 버린다. 남기는 순서:
+    /// 1. 지금 위치(재생·보는 프레임)에 가까운 순 — 몇 구간 떨어졌는가로 잰다 (프레임 단위로 재면 2 가 쓰일 일이 없다)
+    /// 2. 같은 거리 안에서는 다시 디코딩하는 비용이 큰 순 (자기 구간 키프레임에서 먼 순: 역방향으로 넘을 때 가장 오래 걸린다)
     private func evict() {
+        let keys = _keyFrames, fg = Self.gop(_focus, keys: keys)
+        // 버릴 순서: 먼 구간부터, 같은 구간에서는 키프레임에 가까운(싼) 것부터
+        // 키프레임을 아직 모르면 프레임 거리로
         let f = _focus
-        for k in store.keys.sorted(by: { abs($0 - f) > abs($1 - f) }) {
+        let order = store.keys.map { i in (i, keys.isEmpty ? abs(i - f) : abs(Self.gop(i, keys: keys) - fg), Self.decodeCost(i, keys: keys)) }
+            .sorted { a, b in a.1 != b.1 ? a.1 > b.1 : a.2 < b.2 }
+        for (k, _, _) in order {
             if bytes <= budget * 9 / 10 { break }
             if let s = store.removeValue(forKey: k) { bytes -= CMSampleBufferGetTotalSampleSize(s) }
         }

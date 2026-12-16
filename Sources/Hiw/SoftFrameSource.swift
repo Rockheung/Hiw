@@ -189,6 +189,7 @@ final class SoftFrameSource: @unchecked Sendable {
             let px = proxy, again = current == oldTail ? lastRequest : nil
             lock.unlock()
             px?.remove(frameIndex(round: kf[oldTail]), Int.max)
+            px?.keyFrames = kf.map { frameIndex(round: $0) }
             if let (i, d) = again { request(i, dir: d) }      // 지금 보던 구간을 버렸다: 새 범위로 다시
         }
         if grow || (complete && !wasIndexed) { onIndex?() }
@@ -319,7 +320,9 @@ final class SoftFrameSource: @unchecked Sendable {
         let k = gopIndex(forFrame: idx)
         let keyframes = self.keyframes
         lock.lock(); defer { lock.unlock() }
-        if proxy == nil, _bullet, needsProxy(keyframes), let p = IntraProxy(width: outW, height: outH) {
+        // 재생·탐색을 시작하면 바로 (bullet time 이 아니어도): 지나가며 디코딩한 프레임을 모두 넣어 둔다
+        if proxy == nil, needsProxy(keyframes), let p = IntraProxy(width: outW, height: outH) {
+            p.keyFrames = keyframes.map { frameIndex(round: $0) }
             // 기다리던 프레임(지금 보는 위치 근처)이 프록시에 들어오면 화면을 깨운다
             p.onStored = { [weak self, weak p] i in
                 guard let self, let p, abs(i - p.focus) <= 1 else { return }
@@ -505,8 +508,7 @@ final class SoftFrameSource: @unchecked Sendable {
             guard idx >= lo, idx < hi else { return }
             if tail, abs(self.time(of: idx) - t) > self.frameDur * 0.5 { return }      // 아직 색인되지 않은 프레임
             self.lock.lock()
-            // 프록시에는 bullet time 이거나 미리 채우는 구간일 때만 (일반 재생·탐색에 압축 비용을 얹지 않는다), 취소된 구간은 넣지 않는다 (색인이 바뀌었을 수 있다)
-            let px = !gop.cancelled && (self._bullet || gop.background) ? self.proxy : nil
+            let px = !gop.cancelled ? self.proxy : nil      // 취소된 구간은 넣지 않는다 (색인이 바뀌었을 수 있다)
             let pgen = px?.currentGeneration
             if !gop.cancelled, gop.frames[idx] == nil {
                 if !gop.background { gop.frames[idx] = pb }
@@ -547,8 +549,7 @@ final class SoftFrameSource: @unchecked Sendable {
             if tail, t > time(of: count - 1) + frameDur * 0.5 { return false }      // 아직 색인되지 않은 프레임
             lock.lock()
             let c = gop.cancelled || gop.done, bg = gop.background
-            // 프록시에는 bullet time 이거나 미리 채우는 구간일 때만, 취소된 구간은 넣지 않는다 (색인이 바뀌었을 수 있다)
-            let px = !gop.cancelled && (_bullet || bg) ? proxy : nil
+            let px = !gop.cancelled ? proxy : nil      // 취소된 구간은 넣지 않는다 (색인이 바뀌었을 수 있다)
             let pgen = px?.currentGeneration
             let have = bg ? (px?.contains(idx) ?? true) : gop.frames[idx] != nil
             lock.unlock()
