@@ -24,8 +24,10 @@ enum ScrubSettings {
         let x = pow(max(v, 0) / curveSpeed, curveExponent)
         return slow + (1 - slow) * (1 - exp(-x))
     }
+    /// 설정을 읽는 저장소. 시험에서 빈 저장소로 바꿔 사용자 설정과 분리한다.
+    nonisolated(unsafe) static var defaults: UserDefaults = .standard
     private static func value(_ key: String, _ fallback: Double) -> Double {
-        let v = UserDefaults.standard.double(forKey: key)
+        let v = defaults.double(forKey: key)
         return v > 0 ? v : fallback
     }
 }
