@@ -96,6 +96,12 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     /// 지금 보이는 프레임이 대신 띄운 것: 화면 구석에 작은 로딩 표시 (잠깐 스치는 것은 표시하지 않는다)
     @Published var standIn = false
     @Published var standInProxied = false   // 그중 프록시에서 푼 프레임 (키프레임 등 다른 프레임을 대신 띄운 것과 구분)
+    /// 상단 칩: nil = 원본, "" = 대신 띄운 프레임(로딩만), 그 밖 = 프록시 프레임의 형식
+    var standInText: String? {
+        guard standIn else { return nil }
+        guard standInProxied, let soft else { return "" }
+        return "proxy · jpeg \(soft.outW)×\(soft.outH)"
+    }
     private var standInTimer: Timer?
     private var refineTimer: Timer?
     private var wanted = -1            // 가장 최근에 요청한 프레임
