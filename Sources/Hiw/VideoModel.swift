@@ -408,7 +408,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         else if dir != 0, !bulletTime, let key = soft.keyframeIndex(of: wanted), key != displayedIdx, let (pb, _) = soft.lookup(key) {
             display.show(pb)
             displayedIdx = key; displayedExact = false; ownMode = true; standInProxied = false
-            updateShown(seconds: soft.time(of: key))
+            updateShown(seconds: soft.time(of: wanted))      // 탐색 바·시간은 목표(손가락 위치)에 둔다: 대기 프레임으로 튀지 않게
         }
     }
 
