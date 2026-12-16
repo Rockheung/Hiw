@@ -770,15 +770,17 @@ struct VideoDetail: View {
                     if let e = m.convertError { Text(e).font(.caption2).foregroundStyle(.red).lineLimit(2) }
                     Spacer()
                     if m.converting { ProgressView().controlSize(.small) }
-                    Button(m.undecodable ? "프록시 만들기 (손실)" : "열화 없이 변환") {
-                        m.converting = true; m.convertError = nil
-                        let proxy = m.undecodable
-                        Task {
-                            do { onConverted(try await (proxy ? Converter.previewProxy(m.url) : Converter.losslessRemux(m.url))) }
-                            catch { m.convertError = error.localizedDescription }
-                            m.converting = false
-                        }
-                    }.controlSize(.small).disabled(m.converting)
+                    // 디코딩하지 못하는 코덱은 변환 없이 FFmpeg 로 보고, bullet time 의 프록시는 저절로 만든다 (SoftFrameSource)
+                    if !m.undecodable {
+                        Button("열화 없이 변환") {
+                            m.converting = true; m.convertError = nil
+                            Task {
+                                do { onConverted(try await Converter.losslessRemux(m.url)) }
+                                catch { m.convertError = error.localizedDescription }
+                                m.converting = false
+                            }
+                        }.controlSize(.small).disabled(m.converting)
+                    }
                 }.padding(.horizontal, 8)
             }
             HStack {
@@ -804,6 +806,15 @@ struct VideoDetail: View {
             .frame(width: g.size.width, height: g.size.height)
             .zoomable($zoom)
             .overlay(alignment: .bottom) { sheet.opacity(controls ? 1 : 0).allowsHitTesting(controls) }
+            .overlay(alignment: .topTrailing) {      // 지금 보이는 프레임이 대신 띄운 것(키프레임·프록시)이면: 원본이 나올 때까지 작은 로딩 표시
+                if m.standIn {
+                    ProgressView().controlSize(.small)
+                        .padding(5).background(.black.opacity(0.45), in: Circle())
+                        .padding(10).allowsHitTesting(false).transition(.opacity)
+                        .environment(\.colorScheme, .dark)
+                }
+            }
+            .animation(.easeOut(duration: 0.15), value: m.standIn)
             .overlay(alignment: .center) {      // 스와이프 중: 가운데 반투명 키프레임 줄
                 if m.swipeStrip {
                     CenterKeyframeStrip(m: m).opacity(m.bulletTime ? 0 : m.swipeStripFaded ? CenterKeyframeStrip.fadedOpacity : 1).allowsHitTesting(false).transition(.opacity)

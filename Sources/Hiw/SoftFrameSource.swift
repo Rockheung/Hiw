@@ -224,6 +224,33 @@ final class SoftFrameSource: @unchecked Sendable {
         return max(lo - 1, 0)
     }
 
+    /// 원본 디코딩이면 exact = true, 프록시에서 풀었으면 false
+    func lookup(_ idx: Int) -> (CVPixelBuffer, exact: Bool)? {
+        let k = gopIndex(forFrame: idx)
+        lock.lock(); let pb = gops[k]?.frames[idx]; lock.unlock()
+        if let pb { return (pb, true) }
+        return frame(idx).map { ($0, false) }
+    }
+
+    /// 목표 프레임을 원본에서 디코딩한다 (입력이 멈췄는데 프록시 프레임을 보고 있을 때). 이미 원본을 디코딩 중이면 그대로 둔다.
+    func refine(_ idx: Int) {
+        let k = gopIndex(forFrame: idx)
+        lock.lock(); defer { lock.unlock() }
+        if gops[k]?.frames[idx] != nil { return }
+        current = k
+        for (gk, g) in gops where gk != k { g.urgent = false }
+        if let g = gops[k], !g.background, !g.cancelled, !g.done {      // 원본으로 디코딩 중: 목표 프레임도 곧 온다
+            g.urgent = true; schedule(); return
+        }
+        // 미리 채우던 구간(프레임을 프록시에만 넣는다)이나 프레임이 빠진 채 끝난 구간은 새로
+        let g = GOP()
+        g.urgent = true
+        if let old = gops[k] { old.cancelled = true; g.frames = old.frames }
+        gops[k] = g
+        lru.removeAll { $0 == k }; lru.append(k)
+        schedule()
+    }
+
     func frame(_ idx: Int) -> CVPixelBuffer? {
         let k = gopIndex(forFrame: idx)
         lock.lock(); let pb = gops[k]?.frames[idx]; let px = proxy; lock.unlock()

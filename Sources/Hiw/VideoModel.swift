@@ -92,6 +92,11 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     private var seeking = false
     private var pending: CMTime?
     private(set) var displayedIdx = -1      // 지금 직접 그리고 있는 프레임
+    private var displayedExact = true       // 그 프레임이 목표 프레임의 원본 디코딩인가 (아니면 대신 띄운 키프레임·근처 프레임·프록시)
+    /// 지금 보이는 프레임이 대신 띄운 것: 화면 구석에 작은 로딩 표시 (잠깐 스치는 것은 표시하지 않는다)
+    @Published var standIn = false
+    private var standInTimer: Timer?
+    private var refineTimer: Timer?
     private var wanted = -1            // 가장 최근에 요청한 프레임
     private var dir = 0                // 최근 스와이프/이동 방향
     private var soft: SoftFrameSource?        // AVFoundation 이 못 여는 영상용 ffmpeg 소프트웨어 디코더
@@ -298,8 +303,10 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         wanted = i; dir = d
         if let soft {                    // 소프트 경로: 조작 중에는 재생(소리)을 멈추고 캐시된 프레임만 그린다
             stopPlayTimer()
+            refineTimer?.invalidate(); refineTimer = nil      // 입력이 이어지는 동안에는 원본으로 바꾸지 않는다 (멈추면 markStandIn 이 다시 건다)
             soft.request(i, dir: d)
             softTick()
+            markStandIn()
             return
         }
         pending = midTime(i)
@@ -381,10 +388,12 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     // MARK: 소프트웨어 디코딩 경로
     /// 정지/스크럽 중: 요청한 프레임이 캐시에 있으면 그린다. 없으면 이전 프레임 유지(디코딩이 끝나면 다시 호출됨).
     private func softTick() {
-        guard let soft, wanted >= 0, !isPlaying, wanted != displayedIdx else { return }
-        if let pb = soft.frame(wanted) {
+        guard let soft, wanted >= 0, !isPlaying, !(wanted == displayedIdx && displayedExact) else { return }
+        defer { markStandIn() }
+        if let (pb, exact) = soft.lookup(wanted) {
+            if wanted == displayedIdx, !exact { return }      // 같은 프록시 프레임: 원본을 기다린다
             display.show(pb)
-            displayedIdx = wanted; ownMode = true
+            displayedIdx = wanted; displayedExact = exact; ownMode = true
             updateShown(seconds: soft.time(of: wanted))
         } else if dir != 0, soft.cpuDecoding {
             // CPU 디코딩, 목표 프레임은 아직 디코딩 중. 후보: 지금 프레임과 목표 프레임 사이의 디코딩된 프레임, 디코딩된 프레임 중 목표 프레임의
@@ -406,15 +415,43 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                 })
                 .min(by: { abs(wanted - $0.0) < abs(wanted - $1.0) }) {
                 display.show(pb)
-                displayedIdx = j; ownMode = true
+                displayedIdx = j; displayedExact = false; ownMode = true
                 updateShown(seconds: soft.time(of: j))
             }
         } else if dir != 0, let (j, pb) = soft.nearest(atOrBefore: wanted), j != displayedIdx,
                   abs(wanted - j) <= 3, dir > 0 ? j > displayedIdx : j < displayedIdx {
             // 하드웨어 디코딩: 목표 프레임이 아직 디코딩 중이면 바로 근처(3프레임 이내)만 대신 보여 준다 (이전 동작 그대로)
             display.show(pb)
-            displayedIdx = j; ownMode = true
+            displayedIdx = j; displayedExact = false; ownMode = true
             updateShown(seconds: soft.time(of: j))
+        }
+    }
+
+    /// 대신 띄운 프레임이면: 0.15초 넘게 이어질 때 로딩 표시, 입력이 멈추면(gestureQuiet) 목표 프레임을 원본에서 디코딩하게 한다
+    /// (프록시 프레임은 그대로 두면 원본으로 바뀌지 않는다). 원본이 오면 softTick 이 바꿔 그리고 표시를 지운다.
+    private func markStandIn() {
+        let on = soft != nil && !isPlaying && displayedIdx >= 0 && (!displayedExact || displayedIdx != wanted)
+        guard on else {
+            standInTimer?.invalidate(); standInTimer = nil
+            refineTimer?.invalidate(); refineTimer = nil
+            if standIn { standIn = false }
+            return
+        }
+        // 디코딩 알림(onFrames)마다 불려도 미루지 않는다: 마지막 입력(present) 기준
+        if refineTimer == nil { refineTimer = Timer.scheduledTimer(withTimeInterval: Self.gestureQuiet, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let soft = self.soft, !self.isPlaying, self.wanted >= 0 else { return }
+                self.refineTimer = nil
+                soft.refine(self.wanted)
+            }
+        } }
+        guard !standIn, standInTimer == nil else { return }
+        standInTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.standInTimer = nil
+                if !self.isPlaying, !self.displayedExact || self.displayedIdx != self.wanted { self.standIn = true }
+            }
         }
     }
     private func startPlayTimer() {
@@ -437,9 +474,10 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         wanted = i
         soft.request(i, dir: 1)
         if i != displayedIdx, let pb = soft.frame(i) {
-            display.show(pb); displayedIdx = i; ownMode = true
+            display.show(pb); displayedIdx = i; displayedExact = true; ownMode = true      // 재생 중에는 원본으로 바꾸지 않는다
             updateShown(seconds: soft.time(of: i))
         }
+        if standIn || refineTimer != nil { markStandIn() }
     }
     func thumb(at t: CMTime) async -> NSImage? {
         if let soft { return await soft.thumbnail(at: t.seconds) }

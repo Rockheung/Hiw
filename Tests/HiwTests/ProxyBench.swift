@@ -44,4 +44,34 @@ final class ProxyBench: XCTestCase {
         await pass("fwd", from: bottom, to: top)
         await pass("back2", from: top, to: bottom)
     }
+
+    /// 프록시에서 풀어 보여 주던 프레임이 refine 뒤 원본으로 바뀌는가
+    func testRefineReplacesProxyFrame() async throws {
+        guard let path = ProcessInfo.processInfo.environment["HIW_BENCH_FILE"] else { throw XCTSkip("HIW_BENCH_FILE 없음") }
+        setenv("HIW_PROXY", "1", 1)
+        let s = try await SoftFrameSource.make(url: URL(fileURLWithPath: path))
+        s.allowHardware = false
+        while !s.indexed { try await Task.sleep(nanoseconds: 50_000_000) }
+        s.bullet = true
+        let kf = s.keyframes
+        let start = s.frameIndex(round: kf[2]) + 5
+        // 구간 2 를 거꾸로 지나 구간 1 까지: 지나온 프레임이 프록시에 들어간다
+        for i in stride(from: start, through: start - 20, by: -1) {
+            s.request(i, dir: -1)
+            while s.frame(i) == nil { try await Task.sleep(nanoseconds: 5_000_000) }
+        }
+        // 멀리 갔다가(원본 구간 캐시를 비우게) 돌아와서 프록시 프레임을 찾는다
+        let far = s.frameIndex(round: kf[0]) + 3
+        s.request(far, dir: -1)
+        while s.frame(far) == nil { try await Task.sleep(nanoseconds: 5_000_000) }
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        var target = -1
+        for i in stride(from: start, through: start - 20, by: -1) { if let r = s.lookup(i), !r.exact { target = i; break } }
+        guard target >= 0 else { throw XCTSkip("원본 캐시에서 빠진 프록시 프레임이 없음 (캐시가 넉넉함)") }
+        s.refine(target)
+        let t0 = Date()
+        while s.lookup(target)?.exact != true, Date().timeIntervalSince(t0) < 60 { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(s.lookup(target)?.exact, true)
+        print(String(format: "REFINE frame %d 원본까지 %.2fs", target, Date().timeIntervalSince(t0)))
+    }
 }
