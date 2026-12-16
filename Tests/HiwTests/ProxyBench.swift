@@ -152,4 +152,23 @@ final class ProxyBench: XCTestCase {
             print("MATCH \(codec) fmt=\(CVPixelBufferGetPixelFormatType(b)) \(mean(b)) \(CVBufferCopyAttachments(b, .shouldPropagate) as? [String: Any] ?? [:])")
         }
     }
+
+    /// 디코딩만 / 디코딩+축소 변환 속도 (프레임/초)
+    func testDecodeSpeed() throws {
+        guard let path = ProcessInfo.processInfo.environment["HIW_BENCH_FILE"] else { throw XCTSkip("HIW_BENCH_FILE 없음") }
+        let reader = try SoftwareVideoReader(url: URL(fileURLWithPath: path), maxWidth: SoftFrameSource.maxWidth)
+        let start = reader.source.startTime + 60
+        var n = 0
+        var t0 = Date()
+        reader.decode(from: start) { _, _ in n += 1; return n < 120 }
+        let dec = Double(n) / Date().timeIntervalSince(t0)
+        n = 0; t0 = Date()
+        var w = 0, h = 0
+        reader.decode(from: start) { _, f in
+            if let pb = reader.scaler.convert(f) { w = CVPixelBufferGetWidth(pb); h = CVPixelBufferGetHeight(pb) }
+            n += 1; return n < 120
+        }
+        let both = Double(n) / Date().timeIntervalSince(t0)
+        print(String(format: "SPEED decode %.1f fps, decode+convert(%dx%d) %.1f fps", dec, w, h, both))
+    }
 }
