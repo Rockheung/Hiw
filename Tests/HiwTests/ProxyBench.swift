@@ -74,4 +74,28 @@ final class ProxyBench: XCTestCase {
         XCTAssertEqual(s.lookup(target)?.exact, true)
         print(String(format: "REFINE frame %d 원본까지 %.2fs", target, Date().timeIntervalSince(t0)))
     }
+
+    /// 실제 디코딩한 프레임으로 형식별 압축·해제 시간과 크기
+    func testCodecCost() throws {
+        guard let path = ProcessInfo.processInfo.environment["HIW_BENCH_FILE"] else { throw XCTSkip("HIW_BENCH_FILE 없음") }
+        let reader = try SoftwareVideoReader(url: URL(fileURLWithPath: path), maxWidth: SoftFrameSource.maxWidth)
+        var frames: [CVPixelBuffer] = []
+        reader.decode(from: reader.source.startTime) { _, f in
+            if let pb = reader.scaler.convert(f) { frames.append(pb) }
+            return frames.count < 60
+        }
+        let w = CVPixelBufferGetWidth(frames[0]), h = CVPixelBufferGetHeight(frames[0])
+        for codec in IntraProxy.Codec.allCases {
+            guard let p = IntraProxy(width: w, height: h, budget: 1 << 31, prefer: codec) else { print("COST \(codec) 만들 수 없음"); continue }
+            let t0 = Date()
+            for (i, pb) in frames.enumerated() { p.add(i, pb) }
+            p.flush()
+            let enc = Date().timeIntervalSince(t0) / Double(frames.count)
+            _ = p.image(0)      // 세션 준비
+            let t1 = Date()
+            for i in 1..<frames.count { _ = p.image(i) }
+            let dec = Date().timeIntervalSince(t1) / Double(frames.count - 1)
+            print(String(format: "COST %@ %dx%d: 압축 %.2fms/장, 해제 %.2fms/장, %d KB/장", codec.rawValue, w, h, enc * 1000, dec * 1000, p.usedBytes / max(p.count, 1) / 1024))
+        }
+    }
 }

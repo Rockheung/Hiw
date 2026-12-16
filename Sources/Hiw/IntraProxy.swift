@@ -3,7 +3,7 @@ import CoreVideo
 import Foundation
 import VideoToolbox
 
-/// 인트라 프록시 (편집기의 프록시·최적화 미디어와 같은 생각): 디코딩한 프레임을 한 장씩 따로 풀 수 있는 JPEG 로 압축해 메모리에 둔다.
+/// 인트라 프록시 (편집기의 프록시·최적화 미디어와 같은 생각): 디코딩한 프레임을 한 장씩 따로 풀 수 있는 형식(ProRes 또는 JPEG)으로 압축해 메모리에 둔다.
 /// 키프레임 간격이 긴 영상은 역방향으로 키프레임을 넘을 때 앞 구간 전체를 다시 디코딩해야 하는데, 프록시에 있는 프레임은 한 장만 풀면 된다.
 /// 압축·해제는 VideoToolbox (Apple Silicon 에서는 하드웨어). 프레임 번호로 찾고, 용량을 넘으면 지금 보는 위치에서 먼 것부터 버린다.
 final class IntraProxy: @unchecked Sendable {
@@ -38,16 +38,36 @@ final class IntraProxy: @unchecked Sendable {
         return min(max(m, 256 << 20), 1 << 30)
     }
 
-    init?(width: Int, height: Int, budget: Int = IntraProxy.defaultBudget) {
+    enum Codec: String, CaseIterable { case prores, jpeg }
+    /// 압축 형식: ProRes 하드웨어(압축·해제 모두)가 있으면 ProRes 422 LT (편집기의 프록시 관례), 없으면 JPEG (모든 Apple Silicon 에 하드웨어).
+    let codec: Codec
+    /// 표시용 이름 (상단 칩)
+    var codecLabel: String { codec == .prores ? "prores lt" : "jpeg" }
+
+    /// prefer: 시험용으로 형식을 정한다 (없으면 하드웨어 유무로). HIW_PROXY_CODEC=jpeg|prores 로도 정할 수 있다.
+    init?(width: Int, height: Int, budget: Int = IntraProxy.defaultBudget, prefer: Codec? = nil) {
         self.budget = budget
-        var s: VTCompressionSession?
         let src: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                                   kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height]
-        guard VTCompressionSessionCreate(allocator: nil, width: Int32(width), height: Int32(height), codecType: kCMVideoCodecType_JPEG,
-                                         encoderSpecification: nil, imageBufferAttributes: src as CFDictionary, compressedDataAllocator: nil,
-                                         outputCallback: nil, refcon: nil, compressionSessionOut: &s) == noErr, let s else { return nil }
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_Quality, value: 0.8 as CFNumber)
+        func make(_ type: CMVideoCodecType, hardware: Bool) -> VTCompressionSession? {
+            var s: VTCompressionSession?
+            let spec: [String: Any]? = hardware ? [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true] : nil
+            guard VTCompressionSessionCreate(allocator: nil, width: Int32(width), height: Int32(height), codecType: type,
+                                             encoderSpecification: spec as CFDictionary?, imageBufferAttributes: src as CFDictionary,
+                                             compressedDataAllocator: nil, outputCallback: nil, refcon: nil, compressionSessionOut: &s) == noErr else { return nil }
+            return s
+        }
+        let want = prefer ?? Codec(rawValue: ProcessInfo.processInfo.environment["HIW_PROXY_CODEC"] ?? "")
+        let proresType = kCMVideoCodecType_AppleProRes422LT
+        var chosen: (Codec, VTCompressionSession)?
+        if want != .jpeg, VTIsHardwareDecodeSupported(proresType), let s = make(proresType, hardware: want != .prores) { chosen = (.prores, s) }
+        if chosen == nil, want != .prores, let s = make(kCMVideoCodecType_JPEG, hardware: false) {
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_Quality, value: 0.8 as CFNumber)
+            chosen = (.jpeg, s)
+        }
+        guard let (c, s) = chosen else { return nil }
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanFalse)
+        codec = c
         encoder = s
     }
     deinit {
@@ -154,7 +174,7 @@ final class IntraProxy: @unchecked Sendable {
         }
         VTDecompressionSessionWaitForAsynchronousFrames(decoder)
         guard rc == noErr, let out else { drop(); return nil }
-        // VideoToolbox 가 JPEG 를 풀며 추측해 붙인 색 정보(색 공간 Composite NTSC, 원색 SMPTE-C 등)를 지우고 원본 프레임의 것만:
+        // VideoToolbox 가 풀며 추측해 붙인 색 정보(색 공간 Composite NTSC, 원색 SMPTE-C 등)를 지우고 원본 프레임의 것만:
         // 픽셀 값은 원본과 같은데 이 추측대로 색 변환되면 밝기·색이 달라 보인다
         CVBufferRemoveAllAttachments(out)
         if let colors { CVBufferSetAttachments(out, colors as CFDictionary, .shouldPropagate) }

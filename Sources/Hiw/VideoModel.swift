@@ -100,7 +100,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     var standInText: String? {
         guard standIn else { return nil }
         guard standInProxied, let soft else { return "" }
-        return "proxy · jpeg \(soft.outW)×\(soft.outH)"
+        return "proxy · \(soft.proxyCodec ?? "?") \(soft.outW)×\(soft.outH)"
     }
     private var standInTimer: Timer?
     private var refineTimer: Timer?

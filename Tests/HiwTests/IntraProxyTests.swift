@@ -34,7 +34,12 @@ final class IntraProxyTests: XCTestCase {
     }
 
     func testRoundTripKeepsPixelsAndColorTags() throws {
-        let proxy = try XCTUnwrap(IntraProxy(width: 320, height: 180))
+        for codec in IntraProxy.Codec.allCases { try roundTrip(codec) }
+    }
+
+    private func roundTrip(_ codec: IntraProxy.Codec) throws {
+        let proxy = try XCTUnwrap(IntraProxy(width: 320, height: 180, prefer: codec))
+        XCTAssertEqual(proxy.codec, codec)
         let src = frame(320, 180, seed: 0)
         proxy.add(7, src)
         proxy.flush()
@@ -44,7 +49,7 @@ final class IntraProxyTests: XCTestCase {
         XCTAssertEqual(CVPixelBufferGetWidth(out), 320)
         XCTAssertEqual(CVPixelBufferGetPixelFormatType(out), kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
         let dy = meanAbsDiff(src, out, plane: 0), duv = meanAbsDiff(src, out, plane: 1)
-        print("roundtrip mean abs diff Y=\(dy) UV=\(duv) bytes=\(proxy.usedBytes)")
+        print("roundtrip \(codec) mean abs diff Y=\(dy) UV=\(duv) bytes=\(proxy.usedBytes)")
         XCTAssertLessThan(dy, 3)
         XCTAssertLessThan(duv, 3)
         // 색 정보는 원본 것만 (VideoToolbox 가 추측해 붙인 색 공간이 남으면 밝기가 달라 보인다)

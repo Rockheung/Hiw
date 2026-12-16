@@ -77,6 +77,8 @@ final class SoftFrameSource: @unchecked Sendable {
     /// 시험 비교용: HIW_PROXY=0 이면 프록시를 쓰지 않는다
     static var proxyEnabled: Bool { ProcessInfo.processInfo.environment["HIW_PROXY"] != "0" }
     var proxyFrames: Int { lock.lock(); let p = proxy; lock.unlock(); return p?.count ?? 0 }
+    /// 프록시 압축 형식 (표시용). 프록시가 아직 없으면 nil
+    var proxyCodec: String? { lock.lock(); let p = proxy; lock.unlock(); return p?.codecLabel }
 
     private func record(_ fps: inout Double, _ gop: GOP, since t: Date, frames n: Int) {
         lock.lock(); defer { lock.unlock() }
