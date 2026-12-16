@@ -402,7 +402,14 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             standInProxied = !exact
             updateShown(seconds: soft.time(of: wanted))
         }
-        // 목표 프레임이 아직이면 지금 프레임을 그대로 둔다 (다른 프레임을 대신 띄우지 않는다). 디코딩되면 onFrames 로 다시 불린다.
+        // 목표 프레임이 아직이면: 빠른 스와이프(bullet time 아님)에서는 목표 구간의 키프레임을 띄워 두고 기다린다.
+        // 목표는 그대로 (디코딩은 계속 목표를 향한다). 키프레임은 구간 디코딩이 가장 먼저 내놓는 프레임이라 바로 나온다.
+        // 다른 중간 프레임은 띄우지 않는다. bullet time 에서는 키프레임이 멀어 띄우지 않고 지금 프레임을 둔다.
+        else if dir != 0, !bulletTime, let key = soft.keyframeIndex(of: wanted), key != displayedIdx, let (pb, _) = soft.lookup(key) {
+            display.show(pb)
+            displayedIdx = key; displayedExact = false; ownMode = true; standInProxied = false
+            updateShown(seconds: soft.time(of: wanted))      // 탐색 바·시간은 목표(손가락 위치)에 둔다: 대기 프레임으로 튀지 않게
+        }
     }
 
     /// 대신 띄운 프레임이면: 0.15초 넘게 이어질 때 로딩 표시, 입력이 멈추면(gestureQuiet) 목표 프레임을 원본에서 디코딩하게 한다

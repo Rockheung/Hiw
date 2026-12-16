@@ -227,6 +227,12 @@ final class SoftFrameSource: @unchecked Sendable {
         return max(lo - 1, 0)
     }
 
+    /// idx 가 속한 구간의 키프레임 프레임 번호
+    func keyframeIndex(of idx: Int) -> Int? {
+        let k = gopIndex(forFrame: idx), kf = keyframes
+        return kf.indices.contains(k) ? frameIndex(round: kf[k]) : nil
+    }
+
     /// 원본 디코딩이면 exact = true, 프록시에서 풀었으면 false
     func lookup(_ idx: Int) -> (CVPixelBuffer, exact: Bool)? {
         let k = gopIndex(forFrame: idx)
