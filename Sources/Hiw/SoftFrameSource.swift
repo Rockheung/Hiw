@@ -264,19 +264,6 @@ final class SoftFrameSource: @unchecked Sendable {
         return nil
     }
 
-    /// idx 이하에서 같은 GOP 안에 이미 디코딩된 가장 가까운 프레임 (목표 프레임이 아직 없을 때의 대체 표시용)
-    func nearest(atOrBefore idx: Int) -> (Int, CVPixelBuffer)? {
-        let k = gopIndex(forFrame: idx)
-        let keyframes = self.keyframes
-        guard keyframes.indices.contains(k) else { return nil }
-        let lo = frameIndex(round: keyframes[k])
-        lock.lock(); defer { lock.unlock() }
-        guard let g = gops[k] else { return nil }
-        var j = idx
-        while j >= lo { if let pb = g.frames[j] { return (j, pb) }; j -= 1 }
-        return nil
-    }
-
     /// lock 안에서: 이 파일에서 지금 디코딩에 쓰는 엔진의 속도 (아직 재지 않았으면 0)
     private var decodeFPS: Double {
         let hwFaster = swFPS == 0 || hwFPS >= swFPS

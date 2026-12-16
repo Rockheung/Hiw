@@ -401,14 +401,8 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             displayedIdx = wanted; displayedExact = exact; ownMode = true
             standInProxied = !exact
             updateShown(seconds: soft.time(of: wanted))
-        } else if dir != 0, let (j, pb) = soft.nearest(atOrBefore: wanted), j != displayedIdx,
-                  abs(wanted - j) <= 3, dir > 0 ? j > displayedIdx : j < displayedIdx {
-            // 목표 프레임이 아직 디코딩 중이면 바로 근처(3프레임 이내, 진행 방향 쪽)만 대신 보여 주고, 아니면 지금 프레임을 유지한다.
-            // CPU·하드웨어 디코딩 같은 규칙 (먼 키프레임 등을 대신 띄우면 목표를 뒤따라가는 관성처럼 보여 없앴다 — 역방향은 프록시가 맡는다)
-            display.show(pb)
-            displayedIdx = j; displayedExact = false; ownMode = true; standInProxied = false
-            updateShown(seconds: soft.time(of: j))
         }
+        // 목표 프레임이 아직이면 지금 프레임을 그대로 둔다 (다른 프레임을 대신 띄우지 않는다). 디코딩되면 onFrames 로 다시 불린다.
     }
 
     /// 대신 띄운 프레임이면: 0.15초 넘게 이어질 때 로딩 표시, 입력이 멈추면(gestureQuiet) 목표 프레임을 원본에서 디코딩하게 한다
