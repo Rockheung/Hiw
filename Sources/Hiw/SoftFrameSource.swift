@@ -362,6 +362,13 @@ final class SoftFrameSource: @unchecked Sendable {
         current = k
         schedule()      // 모두 등록한 뒤 한 번에 배정 (등록하자마자 배정하면 먼저 등록한 이웃이 자리를 차지한다)
         evict(keep: Set(want))
+        // 프록시에만 있는 프레임을 진행 방향으로 미리 풀어 둔다 (화면에 띄울 때 꺼내기만 하게). 멈춰 있으면 양쪽 몇 장.
+        if let px = proxy {
+            let ahead = dir == 0 ? [1, -1, 2, -2] : (1...8).map { $0 * (dir > 0 ? 1 : -1) }
+            px.prefetch(([0] + ahead).map { idx + $0 }.filter { i in
+                i >= 0 && gops[gopIndex(forFrame: i)]?.frames[i] == nil
+            })
+        }
     }
 
     private func touch(_ k: Int, urgent: Bool = false, background: Bool = false, rank: Int = 0, _ kf: [Double]) {
