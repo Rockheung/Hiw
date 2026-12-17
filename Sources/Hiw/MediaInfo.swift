@@ -5,7 +5,7 @@ import CFFmpeg
 enum MediaInfo {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var cache: [URL: Badge] = [:]
-    struct Badge: Sendable { let type: String; let spec: String; let length: String? }   // type: 'webm · vp9', spec: '4K · 10.2 Mbps', length: '01:02:03'
+    struct Badge: Sendable { let type: String; let spec: String; let length: String?; var codec: String = "" }   // type: 'webm · vp9', spec: '4K · 10.2 Mbps', length: '01:02:03'
 
     private static func codecName(fourcc c: UInt32) -> String {
         let s = String(bytes: [UInt8((c >> 24) & 255), UInt8((c >> 16) & 255), UInt8((c >> 8) & 255), UInt8(c & 255)], encoding: .ascii) ?? "?"
@@ -57,7 +57,7 @@ enum MediaInfo {
         if bps > 0 { s += bps >= 1e6 ? String(format: " · %.1f Mbps", bps / 1e6) : String(format: " · %.0f kbps", bps / 1e3) }
         let ext = url.pathExtension.lowercased()
         let type = [ext, codec].filter { !$0.isEmpty }.reduce("") { $0.isEmpty ? $1 : ($0 == $1 ? $0 : "\($0) · \($1)") }
-        let b = Badge(type: type, spec: s, length: dur > 0 ? hms(dur) : nil)
+        let b = Badge(type: type, spec: s, length: dur > 0 ? hms(dur) : nil, codec: codec)
         lock.lock(); cache[url] = b; lock.unlock()
         return b
     }

@@ -183,10 +183,28 @@ struct LocationBar: View {
     /// 이 폴더의 미디어 전체를 불러온다 (picked 일 때만 보인다)
     var onLoadAll: (() -> Void)? = nil
     let onCollapse: (() -> Void)?
+    /// 그리드가 붙은 곳 (닫기 아이콘 모양)
+    var edge: GridEdge = .leading
+    /// 경로와 닫기 사이에 둘 버튼들 (필터·정렬)
+    var accessories: AnyView = AnyView(EmptyView())
+
+    private var collapseIcon: String {
+        switch edge {
+        case .leading: "sidebar.left"
+        case .trailing: "sidebar.right"
+        case .top: "rectangle.topthird.inset.filled"
+        case .bottom: "rectangle.bottomthird.inset.filled"
+        case .center: "xmark"
+        }
+    }
 
     var body: some View {
         HStack(spacing: 6) {
-            Image(systemName: "folder").foregroundStyle(.secondary)
+            // 이 폴더의 미디어 모두 불러오기 (늘 여기)
+            Button { onLoadAll?() } label: { Image(systemName: "folder") }
+                .buttonStyle(.plain).foregroundStyle(.secondary)
+                .disabled(path == nil || onLoadAll == nil)
+                .help("이 폴더의 미디어 모두 불러오기")
             if let path {
                 Button { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path) } label: {
                     Text((path as NSString).abbreviatingWithTildeInPath)
@@ -201,13 +219,9 @@ struct LocationBar: View {
                 Text("열린 위치 없음").foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
-            if picked != nil, let onLoadAll {
-                Button(action: onLoadAll) { Image(systemName: "plus.rectangle.on.folder") }
-                    .buttonStyle(.plain).foregroundStyle(.secondary)
-                    .help("이 폴더의 미디어 모두 불러오기")
-            }
+            accessories
             if let onCollapse {
-                Button(action: onCollapse) { Image(systemName: "sidebar.squares.left") }
+                Button(action: onCollapse) { Image(systemName: collapseIcon) }
                     .buttonStyle(.plain).foregroundStyle(.secondary)
                     .help("목록 접기 (G)")
             }

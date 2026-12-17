@@ -19,19 +19,6 @@ enum SortKey: String, CaseIterable, Identifiable {
     var defaultAscending: Bool { self == .name || self == .kind }
 }
 
-/// 종류 필터
-enum KindFilter: String, CaseIterable, Identifiable {
-    case all, video, image
-    var id: String { rawValue }
-    var label: String {
-        switch self {
-        case .all: "전체"
-        case .video: "영상"
-        case .image: "이미지"
-        }
-    }
-}
-
 /// 파일 정보 (정렬용). 한 번 읽어 둔다.
 struct FileMeta {
     var size: Int64 = 0
@@ -46,19 +33,24 @@ struct FileMeta {
     }
 }
 
-/// 필터 → 정렬. 같으면 이름으로 (순서가 흔들리지 않게).
-func arrange(_ items: [MediaItem], key: SortKey, ascending: Bool, kind: KindFilter, query: String) -> [MediaItem] {
-    let q = query.trimmingCharacters(in: .whitespaces)
-    let filtered = items.filter { it in
-        switch kind {
-        case .all: break
-        case .video: if !it.isVideo { return false }
-        case .image: if it.isVideo { return false }
-        }
-        return q.isEmpty || it.url.lastPathComponent.localizedStandardContains(q)
+/// 필터 조건: 체크를 끈 확장자·코덱 (끈 것만 기억하므로 새로 생긴 값은 기본으로 보인다)
+struct ItemFilter: Equatable {
+    var hiddenExts: Set<String> = []
+    var hiddenCodecs: Set<String> = []
+    var active: Bool { !hiddenExts.isEmpty || !hiddenCodecs.isEmpty }
+    /// codec: 아직 모르거나 없으면(이미지) nil — 코덱 조건으로는 거르지 않는다
+    func passes(_ it: MediaItem, codec: String?) -> Bool {
+        if hiddenExts.contains(it.url.pathExtension.lowercased()) { return false }
+        if let c = codec, hiddenCodecs.contains(c) { return false }
+        return true
     }
+}
+
+/// 필터 → 정렬. 같으면 이름으로 (순서가 흔들리지 않게).
+func arrange(_ items: [MediaItem], key: SortKey, ascending: Bool, filter: ItemFilter = .init(), codecs: [URL: String] = [:]) -> [MediaItem] {
+    let filtered = filter.active ? items.filter { filter.passes($0, codec: codecs[$0.url]) } : items
     func byName(_ a: MediaItem, _ b: MediaItem) -> ComparisonResult { a.url.path.localizedStandardCompare(b.url.path) }
-    let sorted = filtered.sorted { a, b in
+    return filtered.sorted { a, b in
         let r: ComparisonResult
         switch key {
         case .name: r = byName(a, b)
@@ -71,63 +63,82 @@ func arrange(_ items: [MediaItem], key: SortKey, ascending: Bool, kind: KindFilt
         }
         return ascending ? r == .orderedAscending : r == .orderedDescending
     }
-    return sorted
 }
 
-/// 목록 위 막대: 이름 검색, 종류 필터, 정렬
-struct ArrangeBar: View {
-    @Binding var query: String
-    @Binding var kind: KindFilter
-    @Binding var key: SortKey
-    @Binding var ascending: Bool
-    let shown: Int
-    let total: Int
+/// 필터 버튼: 누르면 확장자·코덱 체크 목록 (개수와 함께)
+struct FilterButton: View {
+    @Binding var filter: ItemFilter
+    let items: [MediaItem]
+    let codecs: [URL: String]
+    @State private var open = false
+
+    private func counts(_ f: (MediaItem) -> String?) -> [(String, Int)] {
+        var d: [String: Int] = [:]
+        for it in items { if let k = f(it), !k.isEmpty { d[k, default: 0] += 1 } }
+        return d.sorted { $0.key < $1.key }.map { ($0.key, $0.value) }
+    }
 
     var body: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 4) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("이름 검색", text: $query).textFieldStyle(.plain)
-                if !query.isEmpty {
-                    Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.plain).foregroundStyle(.secondary)
-                }
-            }
-            .padding(.horizontal, 6).padding(.vertical, 3)
-            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
-            .frame(maxWidth: 220)
-
-            Picker("", selection: $kind) {
-                ForEach(KindFilter.allCases) { Text($0.label).tag($0) }
-            }
-            .pickerStyle(.segmented).labelsHidden().fixedSize()
-
-            Spacer(minLength: 0)
-            if shown != total {
-                Text("\(shown)/\(total)").foregroundStyle(.secondary).monospacedDigit()
-            }
-            Menu {
-                Picker("정렬", selection: Binding(get: { key }, set: { k in
-                    if k != key { key = k; ascending = k.defaultAscending }
-                })) {
-                    ForEach(SortKey.allCases) { Text($0.label).tag($0) }
-                }
-                .pickerStyle(.inline)
-                Divider()
-                Picker("순서", selection: $ascending) {
-                    Text(key.defaultAscending ? "오름차순" : "오래된·작은 것부터").tag(true)
-                    Text(key.defaultAscending ? "내림차순" : "최신·큰 것부터").tag(false)
-                }
-                .pickerStyle(.inline)
-            } label: {
-                Label(key.label, systemImage: ascending ? "arrow.up" : "arrow.down")
-            }
-            .menuStyle(.borderlessButton).fixedSize()
-            .help("정렬")
+        Button { open.toggle() } label: {
+            Image(systemName: filter.active ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                .foregroundStyle(filter.active ? Color.accentColor : .secondary)
         }
-        .font(.system(size: 12))
-        .padding(.horizontal, 10)
-        .frame(height: 30)
+        .buttonStyle(.plain).help("필터")
+        .popover(isPresented: $open, arrowEdge: .bottom) {
+            let exts = counts { $0.url.pathExtension.lowercased() }
+            let cods = counts { codecs[$0.url] }
+            let pending = items.filter(\.isVideo).count - items.filter { $0.isVideo && codecs[$0.url] != nil }.count
+            VStack(alignment: .leading, spacing: 10) {
+                section("확장자", exts, \.hiddenExts)
+                Divider()
+                section("코덱", cods, \.hiddenCodecs)
+                if pending > 0 { Text("코덱 확인 중… \(pending)개 남음").font(.caption).foregroundStyle(.secondary) }
+                if filter.active {
+                    Divider()
+                    Button("모두 보기") { filter = .init() }
+                }
+            }
+            .padding(12).frame(minWidth: 180)
+        }
+    }
+
+    @ViewBuilder private func section(_ title: String, _ values: [(String, Int)], _ path: WritableKeyPath<ItemFilter, Set<String>>) -> some View {
+        Text(title).font(.caption).foregroundStyle(.secondary)
+        if values.isEmpty { Text("없음").foregroundStyle(.tertiary) }
+        ForEach(values, id: \.0) { v, n in
+            Toggle(isOn: Binding(get: { !filter[keyPath: path].contains(v) },
+                                 set: { on in if on { filter[keyPath: path].remove(v) } else { filter[keyPath: path].insert(v) } })) {
+                HStack { Text(v).monospaced(); Spacer(); Text("\(n)").foregroundStyle(.secondary).monospacedDigit() }
+            }
+            .toggleStyle(.checkbox)
+        }
+    }
+}
+
+/// 정렬 버튼: 누르면 기준·순서 메뉴
+struct SortButton: View {
+    @Binding var key: SortKey
+    @Binding var ascending: Bool
+    var body: some View {
+        Menu {
+            Picker("정렬", selection: Binding(get: { key }, set: { k in
+                if k != key { key = k; ascending = k.defaultAscending }
+            })) {
+                ForEach(SortKey.allCases) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.inline)
+            Divider()
+            Picker("순서", selection: $ascending) {
+                Text(key.defaultAscending ? "오름차순" : "오래된·작은 것부터").tag(true)
+                Text(key.defaultAscending ? "내림차순" : "최신·큰 것부터").tag(false)
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Image(systemName: "arrow.up.arrow.down")
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .foregroundStyle(.secondary)
+        .help("정렬: \(key.label) \(ascending ? "↑" : "↓")")
     }
 }
 

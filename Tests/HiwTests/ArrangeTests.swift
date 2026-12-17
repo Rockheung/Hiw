@@ -22,16 +22,19 @@ final class ArrangeTests: XCTestCase {
         try make("b2.mov", bytes: 100, modified: 300)
         try make("a.jpg", bytes: 200, modified: 200)
         let items = scan([dir], deep: false)
-        func names(_ k: SortKey, _ asc: Bool, _ f: KindFilter = .all, _ q: String = "") -> [String] {
-            arrange(items, key: k, ascending: asc, kind: f, query: q).map(\.url.lastPathComponent)
+        func names(_ k: SortKey, _ asc: Bool, _ f: ItemFilter = .init(), _ c: [URL: String] = [:]) -> [String] {
+            arrange(items, key: k, ascending: asc, filter: f, codecs: c).map(\.url.lastPathComponent)
         }
         XCTAssertEqual(names(.name, true), ["a.jpg", "b2.mov", "b10.mp4"])          // 숫자는 Finder 처럼
         XCTAssertEqual(names(.name, false), ["b10.mp4", "b2.mov", "a.jpg"])
         XCTAssertEqual(names(.size, false), ["b10.mp4", "a.jpg", "b2.mov"])
         XCTAssertEqual(names(.modified, false), ["b2.mov", "a.jpg", "b10.mp4"])
         XCTAssertEqual(names(.kind, true), ["a.jpg", "b2.mov", "b10.mp4"])
-        XCTAssertEqual(names(.name, true, .video), ["b2.mov", "b10.mp4"])
-        XCTAssertEqual(names(.name, true, .image), ["a.jpg"])
-        XCTAssertEqual(names(.name, true, .all, "B1"), ["b10.mp4"])                // 대소문자 무시
+        XCTAssertEqual(names(.name, true, ItemFilter(hiddenExts: ["jpg"])), ["b2.mov", "b10.mp4"])
+        // 코덱: 아는 것만 거른다 (모르는 b10 은 남는다)
+        let codecs = [dir.appendingPathComponent("b2.mov"): "hevc"]
+        let byURL = Dictionary(uniqueKeysWithValues: items.map { ($0.url.lastPathComponent, $0.url) })
+        let c = Dictionary(uniqueKeysWithValues: codecs.map { (byURL[$0.key.lastPathComponent]!, $0.value) })
+        XCTAssertEqual(names(.name, true, ItemFilter(hiddenCodecs: ["hevc"]), c), ["a.jpg", "b10.mp4"])
     }
 }

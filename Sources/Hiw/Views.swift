@@ -46,11 +46,11 @@ struct ContentView: View {
     @AppStorage("open.last") private var lastLocation = ""
     @AppStorage("grid.sort") private var sortKey: SortKey = .name
     @AppStorage("grid.ascending") private var sortAscending = true
-    @AppStorage("grid.kind") private var kindFilter: KindFilter = .all
-    @State private var query = ""
+    @State private var filter = ItemFilter()
+    @State private var codecs: [URL: String] = [:]       // 필터용 코덱 (훑어 가며 채운다)
     /// 보이는 목록 (필터·정렬 후). 그리드·이전/다음·방향키 모두 이 순서를 따른다.
     @State private var shown: [MediaItem] = []
-    private func rearrange() { shown = arrange(items, key: sortKey, ascending: sortAscending, kind: kindFilter, query: query) }
+    private func rearrange() { shown = arrange(items, key: sortKey, ascending: sortAscending, filter: filter, codecs: codecs) }
 
     @AppStorage("playerOnRight") private var playerOnRight = false      // 이전 설정 (목록 위치의 기본값으로만 읽는다)
     @AppStorage("grid.edge") private var gridEdgeRaw = ""
@@ -92,7 +92,12 @@ struct ContentView: View {
             LocationBar(path: location, leadingInset: underLights ? 78 : 10,
                         picked: picked ? items.count : nil,
                         onLoadAll: { if let l = location { loadAll(l) } },
-                        onCollapse: opened != nil ? { collapseGrid(size) } : nil)
+                        onCollapse: opened != nil ? { collapseGrid(size) } : nil,
+                        edge: gridEdge,
+                        accessories: AnyView(HStack(spacing: 8) {
+                            FilterButton(filter: $filter, items: items, codecs: codecs)
+                            SortButton(key: $sortKey, ascending: $sortAscending)
+                        }))
                 .background(panel ? Color.black.opacity(0.25) : .clear)
                 .gesture(panel ? DragGesture(coordinateSpace: .named("root"))      // 가운데 패널: 위쪽 막대를 끌어 옮긴다
                     .onChanged { v in
@@ -103,9 +108,6 @@ struct ContentView: View {
                                              height: min(max(panelBase!.height + v.translation.height, -my), my))
                     }
                     .onEnded { _ in panelBase = nil } : nil)
-            Divider()
-            ArrangeBar(query: $query, kind: $kindFilter, key: $sortKey, ascending: $sortAscending,
-                       shown: shown.count, total: items.count)
             Divider()
             gridBody
         }
@@ -229,8 +231,14 @@ struct ContentView: View {
         .onChange(of: items, initial: true) { _, _ in hovered = nil; rearrange() }       // 드롭 등으로 목록이 바뀌면 호버 해제
         .onChange(of: sortKey) { _, _ in rearrange() }
         .onChange(of: sortAscending) { _, _ in rearrange() }
-        .onChange(of: kindFilter) { _, _ in rearrange() }
-        .onChange(of: query) { _, _ in rearrange() }
+        .onChange(of: filter) { _, _ in rearrange() }
+        .onChange(of: codecs) { _, _ in if filter.active { rearrange() } }
+        .task(id: items) {       // 필터용 코덱: 영상을 차례로 훑는다 (그리드 배지와 같은 캐시)
+            for it in items where it.isVideo && codecs[it.url] == nil {
+                if Task.isCancelled { return }
+                if let b = await MediaInfo.badge(for: it.url), !b.codec.isEmpty { codecs[it.url] = b.codec }
+            }
+        }
         .onChange(of: opened) { _, _ in hovered = nil }
         .onAppear {
             let args = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-") }.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
