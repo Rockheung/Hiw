@@ -5,7 +5,11 @@ import UniformTypeIdentifiers
 struct MediaItem: Identifiable, Hashable {
     let url: URL
     let isVideo: Bool
+    let meta: FileMeta          // 정렬용 크기·날짜 (만들 때 한 번 읽는다)
     var id: URL { url }
+    init(url: URL, isVideo: Bool) { self.url = url; self.isVideo = isVideo; meta = FileMeta(url) }
+    static func == (a: MediaItem, b: MediaItem) -> Bool { a.url == b.url && a.isVideo == b.isVideo }
+    func hash(into h: inout Hasher) { h.combine(url) }
 }
 
 func scan(_ urls: [URL], deep: Bool = true) -> [MediaItem] {
@@ -40,6 +44,13 @@ struct ContentView: View {
     @State private var gridWidth: CGFloat = 800
     @AppStorage("open.restoreLast") private var restoreLast = true
     @AppStorage("open.last") private var lastLocation = ""
+    @AppStorage("grid.sort") private var sortKey: SortKey = .name
+    @AppStorage("grid.ascending") private var sortAscending = true
+    @AppStorage("grid.kind") private var kindFilter: KindFilter = .all
+    @State private var query = ""
+    /// 보이는 목록 (필터·정렬 후). 그리드·이전/다음·방향키 모두 이 순서를 따른다.
+    @State private var shown: [MediaItem] = []
+    private func rearrange() { shown = arrange(items, key: sortKey, ascending: sortAscending, kind: kindFilter, query: query) }
 
     @AppStorage("playerOnRight") private var playerOnRight = false      // 이전 설정 (목록 위치의 기본값으로만 읽는다)
     @AppStorage("grid.edge") private var gridEdgeRaw = ""
@@ -67,7 +78,7 @@ struct ContentView: View {
         ZStack {
             Color.black
             if let m = opened {
-                PlayerPane(item: m, items: items, fill: fill, underTrafficLights: r.minX < 1 && r.minY < 1, onNav: { opened = $0 })
+                PlayerPane(item: m, items: shown, fill: fill, underTrafficLights: r.minX < 1 && r.minY < 1, onNav: { opened = $0 })
             }
         }
         .frame(width: max(r.width, 0), height: max(r.height, 0))
@@ -93,6 +104,9 @@ struct ContentView: View {
                     }
                     .onEnded { _ in panelBase = nil } : nil)
             Divider()
+            ArrangeBar(query: $query, kind: $kindFilter, key: $sortKey, ascending: $sortAscending,
+                       shown: shown.count, total: items.count)
+            Divider()
             gridBody
         }
     }
@@ -101,13 +115,14 @@ struct ContentView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 6)], spacing: 6) {
-                    ForEach(items) { it in
+                    ForEach(shown) { it in
                         GridCell(item: it, hoverEnabled: opened == nil, hovered: $hovered)
                             .overlay {
                                 if opened == it { Rectangle().stroke(Color.accentColor, lineWidth: 3).allowsHitTesting(false) }
                                 else if selected == it.url { Rectangle().stroke(Color.accentColor.opacity(0.6), style: StrokeStyle(lineWidth: 2, dash: [5, 3])).allowsHitTesting(false) }
                             }
                             .onTapGesture { selected = it.url; opened = it }
+                            .contextMenu { ItemContextMenu(item: it) }
                             .id(it.id)
                     }
                 }.padding(6)
@@ -119,7 +134,9 @@ struct ContentView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay {
-            if items.isEmpty {
+            if !items.isEmpty, shown.isEmpty {
+                Text("조건에 맞는 항목 없음").foregroundStyle(.secondary).allowsHitTesting(false)
+            } else if items.isEmpty {
                 VStack(spacing: 12) {
                     Image(systemName: "photo.on.rectangle.angled").font(.system(size: 48))
                     Text("폴더/파일을 드롭하거나 ⌘O")
@@ -209,7 +226,11 @@ struct ContentView: View {
         .ignoresSafeArea()
         .frame(minWidth: 800, minHeight: 400)
         .background(StartSize())
-        .onChange(of: items) { _, _ in hovered = nil }       // 드롭 등으로 목록이 바뀌면 호버 해제
+        .onChange(of: items, initial: true) { _, _ in hovered = nil; rearrange() }       // 드롭 등으로 목록이 바뀌면 호버 해제
+        .onChange(of: sortKey) { _, _ in rearrange() }
+        .onChange(of: sortAscending) { _, _ in rearrange() }
+        .onChange(of: kindFilter) { _, _ in rearrange() }
+        .onChange(of: query) { _, _ in rearrange() }
         .onChange(of: opened) { _, _ in hovered = nil }
         .onAppear {
             let args = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-") }.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
@@ -247,8 +268,8 @@ struct ContentView: View {
             case 5 where opened != nil: toggleGrid(windowSize)      // G: 목록 접기·펼치기
             case 6: fill.toggle()               // Z: 전체 보기 ↔ 가득 채우기
             // 목록만 보일 때: 방향키로 선택, Return·space 로 열기
-            case 123, 124, 125, 126 where opened == nil && !items.isEmpty: moveSelection(code)
-            case 36, 49 where opened == nil: if let s = selected, let it = items.first(where: { $0.url == s }) { opened = it } else { return false }
+            case 123, 124, 125, 126 where opened == nil && !shown.isEmpty: moveSelection(code)
+            case 36, 49 where opened == nil: if let s = selected, let it = shown.first(where: { $0.url == s }) { opened = it } else { return false }
             default: return false
             }
             return true
@@ -321,10 +342,11 @@ struct ContentView: View {
     /// 방향키로 선택 이동. 위·아래는 한 줄(열 수)만큼.
     private func moveSelection(_ key: UInt16) {
         let cols = max(1, Int((gridWidth - 12 + 6) / (160 + 6)))
-        let i = selected.flatMap { s in items.firstIndex { $0.url == s } } ?? -1
+        let list = shown
+        let i = selected.flatMap { s in list.firstIndex { $0.url == s } } ?? -1
         let step = key == 123 ? -1 : key == 124 ? 1 : key == 126 ? -cols : cols
-        let n = i < 0 ? 0 : min(max(i + step, 0), items.count - 1)
-        selected = items[n].url
+        let n = i < 0 ? 0 : min(max(i + step, 0), list.count - 1)
+        selected = list[n].url
     }
 
     func openURI() {
