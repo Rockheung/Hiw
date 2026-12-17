@@ -5,9 +5,9 @@ import UniformTypeIdentifiers
 struct MediaItem: Identifiable, Hashable {
     let url: URL
     let isVideo: Bool
-    let meta: FileMeta          // 정렬용 크기·날짜 (만들 때 한 번 읽는다)
     var id: URL { url }
-    init(url: URL, isVideo: Bool) { self.url = url; self.isVideo = isVideo; meta = FileMeta(url) }
+    /// 정렬용 크기·날짜: 필요할 때(이름 외 기준으로 정렬할 때) 처음 읽고 기억한다
+    var meta: FileMeta { FileMeta.cached(url) }
     static func == (a: MediaItem, b: MediaItem) -> Bool { a.url == b.url && a.isVideo == b.isVideo }
     func hash(into h: inout Hasher) { h.combine(url) }
 }
@@ -24,7 +24,7 @@ func scan(_ urls: [URL], deep: Bool = true) -> [MediaItem] {
         var isDir: ObjCBool = false
         FileManager.default.fileExists(atPath: u.path, isDirectory: &isDir)
         if isDir.boolValue {
-            let e = FileManager.default.enumerator(at: u, includingPropertiesForKeys: nil, options: deep ? [.skipsHiddenFiles] : [.skipsHiddenFiles, .skipsSubdirectoryDescendants])
+            let e = FileManager.default.enumerator(at: u, includingPropertiesForKeys: Array(FileMeta.keys), options: deep ? [.skipsHiddenFiles] : [.skipsHiddenFiles, .skipsSubdirectoryDescendants])
             while let f = e?.nextObject() as? URL { add(f) }
         } else { add(u) }
     }
@@ -47,10 +47,22 @@ struct ContentView: View {
     @AppStorage("grid.sort") private var sortKey: SortKey = .name
     @AppStorage("grid.ascending") private var sortAscending = true
     @State private var filter = ItemFilter()
-    @State private var codecs: [URL: String] = [:]       // 필터용 코덱 (훑어 가며 채운다)
+    /// 필터용 코덱. 관찰하지 않는다(코덱이 하나 확인될 때마다 그리드 전체를 다시 그리지 않게): 필터 창만 관찰하고,
+    /// 코덱으로 거르는 중일 때만 onReceive 로 목록을 다시 짠다.
+    @State private var codecIndex = CodecIndex()
     /// 보이는 목록 (필터·정렬 후). 그리드·이전/다음·방향키 모두 이 순서를 따른다.
     @State private var shown: [MediaItem] = []
-    private func rearrange() { shown = arrange(items, key: sortKey, ascending: sortAscending, filter: filter, codecs: codecs) }
+    @State private var arrangeTask: Task<Void, Never>?
+    /// 필터·정렬은 메인 스레드 밖에서 (파일이 많으면 정렬과 크기·날짜 읽기가 무겁다). 마지막 요청만 반영한다.
+    private func rearrange() {
+        let (its, k, asc, f) = (items, sortKey, sortAscending, filter)
+        let c = f.hiddenCodecs.isEmpty ? [:] : codecIndex.codecs
+        arrangeTask?.cancel()
+        arrangeTask = Task {
+            let r = await Task.detached(priority: .userInitiated) { arrange(its, key: k, ascending: asc, filter: f, codecs: c) }.value
+            if !Task.isCancelled { shown = r }
+        }
+    }
 
     @AppStorage("playerOnRight") private var playerOnRight = false      // 이전 설정 (목록 위치의 기본값으로만 읽는다)
     @AppStorage("grid.edge") private var gridEdgeRaw = ""
@@ -95,7 +107,7 @@ struct ContentView: View {
                         onCollapse: opened != nil ? { collapseGrid(size) } : nil,
                         edge: gridEdge,
                         accessories: AnyView(HStack(spacing: 8) {
-                            FilterButton(filter: $filter, items: items, codecs: codecs)
+                            FilterButton(filter: $filter, items: items, index: codecIndex)
                             SortButton(key: $sortKey, ascending: $sortAscending)
                         }))
                 .background(panel ? Color.black.opacity(0.25) : .clear)
@@ -173,6 +185,13 @@ struct ContentView: View {
         if gridCollapsed { expandGrid(at: gridEdge) } else { collapseGrid(size) }
     }
 
+    /// 목록·정렬·필터가 바뀌면 보이는 목록을 다시 짠다 (body 가 길어 타입 검사가 끝나지 않으므로 따로)
+    private var arrangeHooks: ArrangeHooks {
+        ArrangeHooks(items: items, sortKey: sortKey, ascending: sortAscending, filter: filter, index: codecIndex,
+                     onItems: { hovered = nil; codecIndex.reset(items); rearrange() },      // 드롭 등으로 목록이 바뀌면 호버 해제, 코덱 확인은 필터 창을 열 때
+                     rearrange: rearrange)
+    }
+
     var body: some View {
         GeometryReader { g in
             let L = layout(g.size)
@@ -228,17 +247,7 @@ struct ContentView: View {
         .ignoresSafeArea()
         .frame(minWidth: 800, minHeight: 400)
         .background(StartSize())
-        .onChange(of: items, initial: true) { _, _ in hovered = nil; rearrange() }       // 드롭 등으로 목록이 바뀌면 호버 해제
-        .onChange(of: sortKey) { _, _ in rearrange() }
-        .onChange(of: sortAscending) { _, _ in rearrange() }
-        .onChange(of: filter) { _, _ in rearrange() }
-        .onChange(of: codecs) { _, _ in if filter.active { rearrange() } }
-        .task(id: items) {       // 필터용 코덱: 영상을 차례로 훑는다 (그리드 배지와 같은 캐시)
-            for it in items where it.isVideo && codecs[it.url] == nil {
-                if Task.isCancelled { return }
-                if let b = await MediaInfo.badge(for: it.url), !b.codec.isEmpty { codecs[it.url] = b.codec }
-            }
-        }
+        .modifier(arrangeHooks)
         .onChange(of: opened) { _, _ in hovered = nil }
         .onAppear {
             let args = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-") }.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
@@ -954,3 +963,21 @@ struct KeyframeCell: View {
 }
 
 
+
+private struct ArrangeHooks: ViewModifier {
+    let items: [MediaItem]
+    let sortKey: SortKey
+    let ascending: Bool
+    let filter: ItemFilter
+    let index: CodecIndex
+    let onItems: () -> Void
+    let rearrange: () -> Void
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: items, initial: true) { _, _ in onItems() }
+            .onChange(of: sortKey) { _, _ in rearrange() }
+            .onChange(of: ascending) { _, _ in rearrange() }
+            .onChange(of: filter) { _, _ in rearrange() }
+            .onReceive(index.$codecs) { (_: [URL: String]) in if !filter.hiddenCodecs.isEmpty { rearrange() } }
+    }
+}

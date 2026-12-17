@@ -25,6 +25,16 @@ struct FileMeta {
     var modified: Date = .distantPast
     var created: Date = .distantPast
     static let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey, .creationDateKey]
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var cache: [URL: FileMeta] = [:]
+    /// 처음 물을 때 읽고 기억한다 (어느 스레드에서나)
+    static func cached(_ url: URL) -> FileMeta {
+        lock.lock(); let hit = cache[url]; lock.unlock()
+        if let hit { return hit }
+        let m = FileMeta(url)
+        lock.lock(); cache[url] = m; lock.unlock()
+        return m
+    }
     init(_ url: URL) {
         guard let v = try? url.resourceValues(forKeys: Self.keys) else { return }
         size = Int64(v.fileSize ?? 0)
@@ -69,8 +79,9 @@ func arrange(_ items: [MediaItem], key: SortKey, ascending: Bool, filter: ItemFi
 struct FilterButton: View {
     @Binding var filter: ItemFilter
     let items: [MediaItem]
-    let codecs: [URL: String]
+    @ObservedObject var index: CodecIndex
     @State private var open = false
+    private var codecs: [URL: String] { index.codecs }
 
     /// 값마다 개수. 개수는 다른 그룹의 조건을 통과한 것만 센다 (패싯 필터 관례): 확장자를 끄면 코덱 쪽 개수가 줄어든다.
     /// 값 목록은 전체에서 뽑는다 (0 개가 돼도 목록에 남아 다시 켤 수 있게).
@@ -89,6 +100,7 @@ struct FilterButton: View {
                 .foregroundStyle(filter.active ? Color.accentColor : .secondary)
         }
         .buttonStyle(.plain).help("필터")
+        .onChange(of: open) { _, o in if o { index.start(items) } }      // 코덱은 필터 창을 처음 열 때 훑기 시작한다
         .popover(isPresented: $open, arrowEdge: .bottom) {
             let exts = counts({ $0.url.pathExtension.lowercased() },
                               others: { it in codecs[it.url].map { !filter.hiddenCodecs.contains($0) } ?? true })
@@ -164,6 +176,41 @@ struct ItemContextMenu: View {
         Button("이름 복사") {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(item.url.lastPathComponent, forType: .string)
+        }
+    }
+}
+
+/// 필터용 코덱 목록. 필요할 때(필터 창을 열 때)만 영상을 훑고, 결과는 0.3초마다 몰아서 알린다 (하나씩 알리면 다시 그리기가 잦다).
+@MainActor
+final class CodecIndex: ObservableObject {
+    @Published private(set) var codecs: [URL: String] = [:]
+    private var task: Task<Void, Never>?
+    private var items: [MediaItem] = []
+
+    /// 목록이 바뀌면 훑던 것을 멈춘다 (이미 안 것은 남긴다)
+    func reset(_ items: [MediaItem]) { task?.cancel(); task = nil; self.items = items }
+
+    func start(_ items: [MediaItem]) {
+        self.items = items
+        guard task == nil else { return }
+        let todo = items.filter { $0.isVideo && codecs[$0.url] == nil }.map(\.url)
+        guard !todo.isEmpty else { return }
+        task = Task { [weak self] in
+            var found: [URL: String] = [:]
+            var last = Date()
+            // 동시에 2개까지 (그리드 썸네일과 디스크를 나눠 쓴다)
+            await withTaskGroup(of: (URL, String?).self) { g in
+                var it = todo.makeIterator()
+                for _ in 0..<2 { if let u = it.next() { g.addTask(priority: .utility) { (u, await MediaInfo.badge(for: u)?.codec) } } }
+                while let (u, c) = await g.next() {
+                    if Task.isCancelled { g.cancelAll(); break }
+                    if let c, !c.isEmpty { found[u] = c }
+                    if Date().timeIntervalSince(last) > 0.3, !found.isEmpty { self?.codecs.merge(found) { $1 }; found = [:]; last = Date() }
+                    if let n = it.next() { g.addTask(priority: .utility) { (n, await MediaInfo.badge(for: n)?.codec) } }
+                }
+            }
+            if !found.isEmpty { self?.codecs.merge(found) { $1 } }
+            self?.task = nil
         }
     }
 }
