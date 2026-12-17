@@ -40,8 +40,11 @@ final class ProxyBench: XCTestCase {
             print(String(format: "BENCH %@ play-first: proxyFrames=%d", mode, s.proxyFrames))
             s.bullet = mode != "old"
         }
+        if env["HIW_BENCH_BULLET"] == "0" { s.bullet = false }      // 빠른 스와이프 (bullet time 아님)
         _ = await show(top, dir: 0)
-        try await Task.sleep(nanoseconds: 300_000_000)
+        // 손을 멈추고 있는 시간 (그동안 미리 채우기가 돈다)
+        let idle = Double(env["HIW_BENCH_IDLE"] ?? "") ?? 0.3
+        try await Task.sleep(nanoseconds: UInt64(idle * 1e9))
         func pass(_ name: String, from a: Int, to b: Int) async {
             var waits: [Double] = []
             let d = b > a ? 1 : -1

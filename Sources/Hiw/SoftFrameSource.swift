@@ -54,7 +54,8 @@ final class SoftFrameSource: @unchecked Sendable {
 
     // MARK: 부분 인트라 프록시
     // 키프레임 간격이 길어 역방향으로 키프레임을 넘을 때 앞 구간 전체를 디코딩하는 시간이 체감될 만한 파일이면 저절로 켜진다 (needsProxy).
-    // 켜지면 디코딩한 프레임을 모두 프록시에도 넣고, bullet time 에서는 지금 위치 주변(뒤쪽 우선)을 남는 엔진으로 미리 채운다 (backgroundPlan).
+    // 켜지면 디코딩한 프레임을 모두 프록시에도 넣고, 재생 중이 아니면(멈춤·스와이프·bullet time) 지금 위치 주변(뒤쪽 우선)을 남는 엔진으로 미리 채운다 (backgroundPlan):
+    // 손이 쉬는 동안 채워 두면 처음 가는 구간을 거꾸로 넘을 때의 대기가 없어진다.
     private var proxy: IntraProxy?
     /// bullet time (VideoModel 이 알려 준다): 이웃 구간을 거리와 무관하게 미리 디코딩하고, 프록시 범위를 넓힌다
     var bullet: Bool {
@@ -62,8 +63,6 @@ final class SoftFrameSource: @unchecked Sendable {
         set {
             lock.lock(); defer { lock.unlock() }
             _bullet = newValue
-            // bullet time 이 끝나면 미리 채우기도 멈춘다
-            if !newValue { for g in gops.values where g.background && !g.done { g.cancelled = true } }
         }
     }
     private var _bullet = false
@@ -322,7 +321,8 @@ final class SoftFrameSource: @unchecked Sendable {
     }
 
     /// idx 가 속한 GOP 디코딩을 시작/유지. dir 쪽 경계가 가까우면 이웃 GOP 도 미리 디코딩.
-    func request(_ idx: Int, dir: Int) {
+    /// playing: 재생 중 (미리 채우기를 하지 않는다: 재생 디코딩과 CPU 를 나누지 않게)
+    func request(_ idx: Int, dir: Int, playing: Bool = false) {
         let k = gopIndex(forFrame: idx)
         let keyframes = self.keyframes
         lock.lock(); defer { lock.unlock() }
@@ -347,7 +347,7 @@ final class SoftFrameSource: @unchecked Sendable {
         let prev = dir <= 0 && k > 0 && time(of: idx) - margin <= keyframes[k]
         if dir <= 0 { if next { want.append(k + 1) }; if prev { want.append(k - 1) } }      // 멈춰 있으면 뒤쪽 먼저 (역방향이 비싸다)
         else { if prev { want.append(k - 1) }; if next { want.append(k + 1) } }
-        let bg = _bullet ? backgroundPlan(k, keyframes).filter { !want.contains($0) } : []
+        let bg = playing ? [] : backgroundPlan(k, keyframes).filter { !want.contains($0) }
         lastRequest = (idx, dir)
         for (gk, g) in gops where gk != k { g.urgent = false }      // 지금 볼 구간은 하나
         // 지난 요청의 이웃이었다가 이제 미리 채우기 계획에만 든 구간: 미리 채우기로 내린다 (프레임은 프록시로)
@@ -418,7 +418,8 @@ final class SoftFrameSource: @unchecked Sendable {
         if g.background { bgBusy += 1; g.startedBackground = true }
         g.waiting = false
         g.engines.insert(hw)
-        Task.detached(priority: .userInitiated) { [weak self] in self?.decode(k, g, hw: hw) }
+        // 미리 채우기는 낮은 우선순위로: 화면(메인 스레드)과 지금 볼 구간이 코어를 먼저 쓰게
+        Task.detached(priority: g.background ? .utility : .userInitiated) { [weak self] in self?.decode(k, g, hw: hw) }
     }
     /// lock 안에서: 기다리는 구간을 빈 자리에 배정 (지금 볼 구간 먼저, 그다음 최근에 요청된 순)
     /// 지금 보려는 구간은 이 파일에서 더 빠른 엔진으로, 미리 받는 이웃 구간은 남는 엔진으로.

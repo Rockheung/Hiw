@@ -460,7 +460,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         }
         let i = min(max(idx(at: t), 0), maxIdx)
         wanted = i
-        soft.request(i, dir: 1)
+        soft.request(i, dir: 1, playing: true)
         if i != displayedIdx, let pb = soft.frame(i) {
             display.show(pb); displayedIdx = i; displayedExact = true; ownMode = true      // 재생 중에는 원본으로 바꾸지 않는다
             updateShown(seconds: soft.time(of: i))
