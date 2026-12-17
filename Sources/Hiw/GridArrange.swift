@@ -72,9 +72,14 @@ struct FilterButton: View {
     let codecs: [URL: String]
     @State private var open = false
 
-    private func counts(_ f: (MediaItem) -> String?) -> [(String, Int)] {
+    /// 값마다 개수. 개수는 다른 그룹의 조건을 통과한 것만 센다 (패싯 필터 관례): 확장자를 끄면 코덱 쪽 개수가 줄어든다.
+    /// 값 목록은 전체에서 뽑는다 (0 개가 돼도 목록에 남아 다시 켤 수 있게).
+    private func counts(_ f: (MediaItem) -> String?, others: (MediaItem) -> Bool) -> [(String, Int)] {
         var d: [String: Int] = [:]
-        for it in items { if let k = f(it), !k.isEmpty { d[k, default: 0] += 1 } }
+        for it in items {
+            guard let k = f(it), !k.isEmpty else { continue }
+            d[k, default: 0] += others(it) ? 1 : 0
+        }
         return d.sorted { $0.key < $1.key }.map { ($0.key, $0.value) }
     }
 
@@ -85,8 +90,10 @@ struct FilterButton: View {
         }
         .buttonStyle(.plain).help("필터")
         .popover(isPresented: $open, arrowEdge: .bottom) {
-            let exts = counts { $0.url.pathExtension.lowercased() }
-            let cods = counts { codecs[$0.url] }
+            let exts = counts({ $0.url.pathExtension.lowercased() },
+                              others: { it in codecs[it.url].map { !filter.hiddenCodecs.contains($0) } ?? true })
+            let cods = counts({ codecs[$0.url] },
+                              others: { !filter.hiddenExts.contains($0.url.pathExtension.lowercased()) })
             let pending = items.filter(\.isVideo).count - items.filter { $0.isVideo && codecs[$0.url] != nil }.count
             VStack(alignment: .leading, spacing: 10) {
                 section("확장자", exts, \.hiddenExts)
@@ -109,6 +116,7 @@ struct FilterButton: View {
             Toggle(isOn: Binding(get: { !filter[keyPath: path].contains(v) },
                                  set: { on in if on { filter[keyPath: path].remove(v) } else { filter[keyPath: path].insert(v) } })) {
                 HStack { Text(v).monospaced(); Spacer(); Text("\(n)").foregroundStyle(.secondary).monospacedDigit() }
+                    .opacity(n == 0 ? 0.4 : 1)      // 다른 그룹 조건 때문에 0 개
             }
             .toggleStyle(.checkbox)
         }
