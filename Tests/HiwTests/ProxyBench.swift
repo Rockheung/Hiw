@@ -17,12 +17,20 @@ final class ProxyBench: XCTestCase {
         let top = Int(env["HIW_BENCH_TOP"] ?? "") ?? 1210, bottom = Int(env["HIW_BENCH_BOTTOM"] ?? "") ?? 810
         let interval = Double(env["HIW_BENCH_INTERVAL"] ?? "") ?? 0.05
 
+        Perf.enabled = true; _ = Perf.stats(reset: true)
         func show(_ i: Int, dir: Int) async -> Double {
             let t0 = Date()
             s.request(i, dir: dir)
-            while s.frame(i) == nil, Date().timeIntervalSince(t0) < 60 { try? await Task.sleep(nanoseconds: 2_000_000) }
-            if s.frame(i) == nil { XCTFail("프레임 \(i) 가 60초 안에 나오지 않음") }
-            return Date().timeIntervalSince(t0)
+            while true {
+                let c0 = Perf.now()
+                let hit = s.lookup(i) != nil
+                if hit { Perf.record("bench.hit", Perf.now() - c0); break }      // 메인 스레드가 프레임을 꺼내는 비용 (프록시면 해제 포함)
+                if Date().timeIntervalSince(t0) > 60 { XCTFail("프레임 \(i) 가 60초 안에 나오지 않음"); break }
+                try? await Task.sleep(nanoseconds: 1_000_000)
+            }
+            let w = Date().timeIntervalSince(t0)
+            Perf.record("bench.latency", w)
+            return w
         }
         if env["HIW_BENCH_PLAYFIRST"] == "1" {      // 먼저 재생하듯 정방향으로 지나간다 (bullet 아님): 지나간 프레임이 프록시에 남는가
             s.bullet = false
@@ -52,6 +60,7 @@ final class ProxyBench: XCTestCase {
         await pass("back1", from: top, to: bottom)
         await pass("fwd", from: bottom, to: top)
         await pass("back2", from: top, to: bottom)
+        print(Perf.summary())
     }
 
     /// 프록시에서 풀어 보여 주던 프레임이 refine 뒤 원본으로 바뀌는가

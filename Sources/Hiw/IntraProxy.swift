@@ -198,11 +198,13 @@ final class IntraProxy: @unchecked Sendable {
         guard let fmt = CMSampleBufferGetFormatDescription(sample) else { drop(); return nil }
         decodeLock.lock(); defer { decodeLock.unlock() }
         guard let decoder = session(for: fmt) else { drop(); return nil }
+        let t0 = Perf.now()
         nonisolated(unsafe) var out: CVPixelBuffer?
         let rc = VTDecompressionSessionDecodeFrame(decoder, sampleBuffer: sample, flags: [], infoFlagsOut: nil) { status, _, image, _, _ in
             if status == noErr { out = image }
         }
         VTDecompressionSessionWaitForAsynchronousFrames(decoder)
+        Perf.record("proxy.decode", Perf.now() - t0)
         guard rc == noErr, var out else { drop(); return nil }
         // ProRes 는 10비트 4:2:2 로 풀어 여기서 반올림해 8비트 4:2:0 으로 바꾼다 (M1 Max, 4K 실측):
         // - 4:2:0 으로 바로 풀면 VideoToolbox 변환에 밝기 이득 오차 (Y 192 에서 +0.8)
@@ -214,7 +216,7 @@ final class IntraProxy: @unchecked Sendable {
         CVBufferRemoveAllAttachments(out)
         if let colors { CVBufferSetAttachments(out, colors as CFDictionary, .shouldPropagate) }
         if codec == .prores {
-            guard let converted = to420(out) else { drop(); return nil }
+            guard let converted = Perf.measure("proxy.convert", { to420(out) }) else { drop(); return nil }
             out = converted
             CVBufferRemoveAllAttachments(out)
             if let colors { CVBufferSetAttachments(out, colors as CFDictionary, .shouldPropagate) }
