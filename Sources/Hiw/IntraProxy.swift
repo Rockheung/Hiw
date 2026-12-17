@@ -204,16 +204,21 @@ final class IntraProxy: @unchecked Sendable {
         }
         VTDecompressionSessionWaitForAsynchronousFrames(decoder)
         guard rc == noErr, var out else { drop(); return nil }
-        // ProRes 는 4:2:2 로 풀어 여기서 4:2:0 으로 바꾼다: 4:2:0 으로 바로 풀면 VideoToolbox 변환에 밝기 이득 오차가 있다
-        // (M1 Max 실측: 밝은 쪽 Y 192 에서 +0.8, 4:2:2 를 거치면 ±0.0)
+        // ProRes 는 10비트 4:2:2 로 풀어 여기서 반올림해 8비트 4:2:0 으로 바꾼다 (M1 Max, 4K 실측):
+        // - 4:2:0 으로 바로 풀면 VideoToolbox 변환에 밝기 이득 오차 (Y 192 에서 +0.8)
+        // - 8비트 4:2:2 로 풀면 10→8 비트를 버림으로 깎아 색차가 가운데(128) 쪽으로 눌린다 (색차 평균 오차 0.68, 끝값에서 1.7 단계: 채도가 살짝 빠져 보임)
+        // - 10비트로 풀어 직접 반올림: 색차 평균 오차 0.07, 밝기 치우침 ≤ 0.2
+        // VideoToolbox 가 풀며 추측해 붙인 색 정보(색 공간 Composite NTSC, 원색 SMPTE-C 등)를 지우고 원본 프레임의 것만:
+        // 픽셀 값은 원본과 같은데 이 추측대로 색 변환되면 밝기·색이 달라 보인다.
+        // 4:2:0 으로 바꾸기 전에 해야 한다: 추측한 행렬(601)이 남아 있으면 변환이 709 로 색 변환까지 해 색차가 약 2% 눌린다
+        CVBufferRemoveAllAttachments(out)
+        if let colors { CVBufferSetAttachments(out, colors as CFDictionary, .shouldPropagate) }
         if codec == .prores {
             guard let converted = to420(out) else { drop(); return nil }
             out = converted
+            CVBufferRemoveAllAttachments(out)
+            if let colors { CVBufferSetAttachments(out, colors as CFDictionary, .shouldPropagate) }
         }
-        // VideoToolbox 가 풀며 추측해 붙인 색 정보(색 공간 Composite NTSC, 원색 SMPTE-C 등)를 지우고 원본 프레임의 것만:
-        // 픽셀 값은 원본과 같은데 이 추측대로 색 변환되면 밝기·색이 달라 보인다
-        CVBufferRemoveAllAttachments(out)
-        if let colors { CVBufferSetAttachments(out, colors as CFDictionary, .shouldPropagate) }
         lock.lock(); if store[idx] === sample { lastImage = (idx, out) }; lock.unlock()
         return out
     }
@@ -223,7 +228,7 @@ final class IntraProxy: @unchecked Sendable {
         if decoder == nil || decoderFormat.map({ !CMFormatDescriptionEqual($0, otherFormatDescription: fmt) }) ?? true {
             if let decoder { VTDecompressionSessionInvalidate(decoder) }
             decoder = nil
-            let pixel = codec == .prores ? kCVPixelFormatType_422YpCbCr8 : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            let pixel = codec == .prores ? kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
             let dst: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: pixel,
                                       kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]]
             var d: VTDecompressionSession?
@@ -238,12 +243,35 @@ final class IntraProxy: @unchecked Sendable {
     private var transfer: VTPixelTransferSession?
     /// decodeLock 안에서: 4:2:2 → 원본과 같은 4:2:0 (NV12, video range)
     private func to420(_ pb: CVPixelBuffer) -> CVPixelBuffer? {
+        if CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange { return from10(pb) }
         if transfer == nil { VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &transfer) }
         guard let transfer else { return nil }
         var o: CVPixelBuffer?
         let attrs = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary
         CVPixelBufferCreate(nil, CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb), kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, attrs, &o)
         guard let o, VTPixelTransferSessionTransferImage(transfer, from: pb, to: o) == noErr else { return nil }
+        return o
+    }
+
+    /// 10비트 4:2:2 (x422: 16비트 칸의 위 10비트) → NV12 8비트, 반올림
+    private func from10(_ pb: CVPixelBuffer) -> CVPixelBuffer? {
+        let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
+        var o: CVPixelBuffer?
+        let attrs = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary
+        CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, attrs, &o)
+        guard let o else { return nil }
+        CVPixelBufferLockBaseAddress(pb, .readOnly); CVPixelBufferLockBaseAddress(o, [])
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly); CVPixelBufferUnlockBaseAddress(o, []) }
+        let sy = CVPixelBufferGetBaseAddressOfPlane(pb, 0)!.assumingMemoryBound(to: UInt16.self), sys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0) / 2
+        let sc = CVPixelBufferGetBaseAddressOfPlane(pb, 1)!.assumingMemoryBound(to: UInt16.self), scs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1) / 2
+        let y = CVPixelBufferGetBaseAddressOfPlane(o, 0)!.assumingMemoryBound(to: UInt8.self), ys = CVPixelBufferGetBytesPerRowOfPlane(o, 0)
+        let c = CVPixelBufferGetBaseAddressOfPlane(o, 1)!.assumingMemoryBound(to: UInt8.self), cs = CVPixelBufferGetBytesPerRowOfPlane(o, 1)
+        // 밝기: 10비트 전 범위를 8비트 전 범위로 (t·255/1023 반올림. 실측 이 방식이 원본에 가장 가깝다: 치우침 ≤ 0.2)
+        for r in 0..<h { for x in 0..<w { y[r * ys + x] = UInt8(min((Int(sy[r * sys + x] >> 6) * 255 + 511) / 1023, 255)) } }
+        for r in 0..<(h / 2) { for x in 0..<w {      // 색차 칸 (Cb, Cr 교대) — 위아래 두 줄 평균
+            let v = Int(sc[(2 * r) * scs + x] >> 6) + Int(sc[(2 * r + 1) * scs + x] >> 6)
+            c[r * cs + x] = UInt8(min((v + 4) >> 3, 255))
+        } }
         return o
     }
 
