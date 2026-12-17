@@ -24,6 +24,7 @@ struct VideoStreamInfo: Sendable {
     var fullRange = false
     var primaries: Int32 = 2, transfer: Int32 = 2, matrix: Int32 = 2      // 2 = 미지정
     var bitRate: Int64 = 0
+    var frameRate: Double = 0        // 평균 프레임레이트 (모르면 0)
     var displayWidth: Int { rotation % 180 == 0 ? width : height }
     var displayHeight: Int { rotation % 180 == 0 ? height : width }
 }
@@ -92,7 +93,10 @@ final class FFPacketSource: VideoPacketSource {
             bitDepth: Int(av_pix_fmt_desc_get(AVPixelFormat(rawValue: p.format))?.pointee.comp.0.depth ?? 8),
             fullRange: p.color_range == AVCOL_RANGE_JPEG,
             primaries: Int32(p.color_primaries.rawValue), transfer: Int32(p.color_trc.rawValue), matrix: Int32(p.color_space.rawValue),
-            bitRate: p.bit_rate > 0 ? p.bit_rate : input.fmt!.pointee.bit_rate)
+            bitRate: p.bit_rate > 0 ? p.bit_rate : input.fmt!.pointee.bit_rate,
+            frameRate: Self.rate(st.pointee.avg_frame_rate) > 0 ? Self.rate(st.pointee.avg_frame_rate) : Self.rate(st.pointee.r_frame_rate))
+    }
+    private static func rate(_ r: AVRational) -> Double { r.num > 0 && r.den > 0 ? Double(r.num) / Double(r.den) : 0
     }
     deinit { av_packet_free(&packet) }
 

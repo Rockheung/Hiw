@@ -699,7 +699,7 @@ struct PlayerPane: View {
                         .environment(\.colorScheme, .dark).transition(.opacity)
                     }
                     Spacer()
-                    BadgeChip(text: badge.spec)
+                    BadgeChip(text: [badge.spec, badge.fps].compactMap { $0 }.joined(separator: " · "))      // 해상도 · 비트레이트 · 프레임레이트
                 }
                 .animation(.easeOut(duration: 0.15), value: standIn)
                     .padding(8).padding(.top, underTrafficLights ? 22 : 0).allowsHitTesting(false)

@@ -38,3 +38,13 @@ final class ArrangeTests: XCTestCase {
         XCTAssertEqual(names(.name, true, ItemFilter(hiddenCodecs: ["hevc"]), c), ["a.jpg", "b10.mp4"])
     }
 }
+
+final class FPSTextTests: XCTestCase {
+    func testFormat() {
+        XCTAssertEqual(MediaInfo.fpsText(60), "60 fps")
+        XCTAssertEqual(MediaInfo.fpsText(30000.0 / 1001), "29.97 fps")
+        XCTAssertEqual(MediaInfo.fpsText(24000.0 / 1001), "23.976 fps")
+        XCTAssertEqual(MediaInfo.fpsText(12.5), "12.5 fps")
+        XCTAssertNil(MediaInfo.fpsText(0))
+    }
+}
