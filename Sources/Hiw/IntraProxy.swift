@@ -22,6 +22,8 @@ final class IntraProxy: @unchecked Sendable {
     private var generation = 0
     /// 한 장이 들어갈 때마다 (VideoToolbox 스레드). 그 프레임을 기다리던 화면을 깨운다.
     var onStored: ((Int) -> Void)?
+    /// 풀지 못해 버렸을 때 (어느 스레드에서나). 원본을 다시 디코딩하게 한다.
+    var onLost: ((Int) -> Void)?
     private var encoder: VTCompressionSession?
     private let encodeQueue = DispatchQueue(label: "hiw.proxy.encode", qos: .utility)
     /// 압축을 기다리는 장 수 상한: 넘치면 새 프레임은 받지 않는다 (디코딩이 압축보다 빠를 때 원본 프레임이 쌓이지 않게)
@@ -225,7 +227,10 @@ final class IntraProxy: @unchecked Sendable {
             let bytes = CVPixelBufferGetDataSize(pb)
             _readyCap = max(4, min(32, (96 << 20) / max(bytes, 1)))
         }
-        while readyOrder.count > _readyCap { ready[readyOrder.removeFirst()] = nil }
+        while readyOrder.count > _readyCap {      // 오래된 것부터, 지금 보는 프레임은 남긴다
+            guard let j = readyOrder.firstIndex(where: { $0 != _focus }) else { break }
+            ready[readyOrder.remove(at: j)] = nil
+        }
     }
 
     /// 한 장을 돌려준다. 미리 풀어 두었으면 바로, 아니면 여기서 푼다 (동기). 없으면 nil.
@@ -240,9 +245,15 @@ final class IntraProxy: @unchecked Sendable {
         guard let sample else { return nil }
         if let hit { return hit }
         // 풀 수 없는 항목은 버린다: 남겨 두면 covers 가 원본 디코딩을 계속 막는다
-        func drop() { lock.lock(); if let s = store[idx], s === sample { store[idx] = nil; bytes -= CMSampleBufferGetTotalSampleSize(s) }; lock.unlock() }
+        func drop() {
+            lock.lock(); if let s = store[idx], s === sample { store[idx] = nil; bytes -= CMSampleBufferGetTotalSampleSize(s) }; let lost = onLost; lock.unlock()
+            lost?(idx)
+        }
         guard let fmt = CMSampleBufferGetFormatDescription(sample) else { drop(); return nil }
         decodeLock.lock(); defer { decodeLock.unlock() }
+        // 기다리는 동안 미리 풀기가 같은 프레임을 풀었으면 그것을
+        lock.lock(); let late = ready[idx]; lock.unlock()
+        if let late { return late }
         guard let decoder = session(for: fmt) else { drop(); return nil }
         let t0 = Perf.now()
         nonisolated(unsafe) var out: CVPixelBuffer?
@@ -267,8 +278,9 @@ final class IntraProxy: @unchecked Sendable {
             CVBufferRemoveAllAttachments(out)
             if let colors { CVBufferSetAttachments(out, colors as CFDictionary, .shouldPropagate) }
         }
-        lock.lock(); if store[idx] === sample { keepReady(idx, out) }; lock.unlock()
-        return out
+        // 푸는 동안 버려졌으면(색인 변경 등) 돌려주지 않는다: 다른 프레임일 수 있다
+        lock.lock(); let valid = store[idx] === sample; if valid { keepReady(idx, out) }; lock.unlock()
+        return valid ? out : nil
     }
 
     /// decodeLock 안에서: 이 형식의 해제 세션 (만드는 데 0.1초 남짓 걸려, 첫 장을 넣을 때 미리 만든다)
