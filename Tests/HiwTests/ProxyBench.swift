@@ -165,6 +165,44 @@ final class ProxyBench: XCTestCase {
         print(String(format: "REFINE frame %d 원본까지 %.2fs", target, Date().timeIntervalSince(t0)))
     }
 
+    /// 긴 변 480/960/1600 프록시 한 장 크기 (형식별)와 파일 전체로 환산한 용량
+    func testTierSizes() throws {
+        guard let path = ProcessInfo.processInfo.environment["HIW_BENCH_FILE"] else { throw XCTSkip("HIW_BENCH_FILE 없음") }
+        let reader = try SoftwareVideoReader(url: URL(fileURLWithPath: path), maxWidth: SoftFrameSource.maxWidth)
+        let dur = reader.source.duration ?? 0
+        var frames: [CVPixelBuffer] = []
+        for pos in [0.1, 0.3, 0.5, 0.7, 0.9] {      // 여러 곳에서 20장씩
+            var n = 0
+            reader.decode(from: reader.source.startTime + dur * pos) { _, f in
+                if let pb = reader.scaler.convert(f) { frames.append(pb) }; n += 1; return n < 20
+            }
+        }
+        let w0 = CVPixelBufferGetWidth(frames[0]), h0 = CVPixelBufferGetHeight(frames[0])
+        var vt: VTPixelTransferSession?; VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &vt)
+        let fps = 60.0, total = dur * fps
+        print(String(format: "TIER src %dx%d dur=%.1fs frames≈%.0f", w0, h0, dur, total))
+        for edge in [480, 960, 1600, max(w0, h0)] {
+            let sc = Double(edge) / Double(max(w0, h0))
+            let w = Int((Double(w0) * sc / 2).rounded()) * 2, h = Int((Double(h0) * sc / 2).rounded()) * 2
+            let scaled: [CVPixelBuffer] = frames.map { src in
+                var o: CVPixelBuffer?
+                CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, [kCVPixelBufferIOSurfacePropertiesKey as String: [:]] as CFDictionary, &o)
+                VTPixelTransferSessionTransferImage(vt!, from: src, to: o!); return o!
+            }
+            for codec in IntraProxy.Codec.allCases {
+                guard let p = IntraProxy(width: w, height: h, budget: 1 << 33, prefer: codec) else { print("TIER \(codec) 없음"); continue }
+                let t0 = Date()
+                for (i, pb) in scaled.enumerated() { p.add(i, pb); if i % 40 == 39 { p.flush() } }
+                p.flush()
+                let enc = Date().timeIntervalSince(t0) / Double(scaled.count)
+                _ = p.image(0); let t1 = Date(); for i in 1..<p.count { _ = p.image(i) }
+                let dec = Date().timeIntervalSince(t1) / Double(max(p.count - 1, 1))
+                let per = Double(p.usedBytes) / Double(max(p.count, 1))
+                print(String(format: "TIER %4d %@ %dx%d: %.1f KB/장, 압축 %.2fms 해제 %.2fms, 전체 %.2f GB (n=%d)", edge, codec.rawValue, w, h, per / 1024, enc * 1000, dec * 1000, per * total / 1e9, p.count))
+            }
+        }
+    }
+
     /// 실제 디코딩한 프레임으로 형식별 압축·해제 시간과 크기
     func testCodecCost() throws {
         guard let path = ProcessInfo.processInfo.environment["HIW_BENCH_FILE"] else { throw XCTSkip("HIW_BENCH_FILE 없음") }
