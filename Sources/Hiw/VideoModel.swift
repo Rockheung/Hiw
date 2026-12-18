@@ -413,7 +413,9 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         // 목표 프레임이 아직이면: 빠른 스와이프(bullet time 아님)에서는 목표 구간의 키프레임을 띄워 두고 기다린다.
         // 목표는 그대로 (디코딩은 계속 목표를 향한다). 키프레임은 구간 디코딩이 가장 먼저 내놓는 프레임이라 바로 나온다.
         // 다른 중간 프레임은 띄우지 않는다. bullet time 에서는 키프레임이 멀어 띄우지 않고 지금 프레임을 둔다.
-        else if dir != 0, !bulletTime, let key = soft.keyframeIndex(of: wanted), key != displayedIdx, let (pb, _) = soft.lookup(key) {
+        // 거꾸로 갈 때는 띄우지 않는다: 목표 구간의 키프레임은 목표보다 앞이라 화면이 뒤로 튀었다가 목표에서 다시 앞으로 튄다.
+        // 마지막으로 그린 목표 프레임을 그대로 둔다.
+        else if dir > 0, !bulletTime, let key = soft.keyframeIndex(of: wanted), key != displayedIdx, let (pb, _) = soft.lookup(key) {
             display.show(pb)
             displayedIdx = key; displayedExact = false; ownMode = true; standInProxied = false
             if Perf.enabled, standInAt == 0 { standInAt = Perf.now(); Perf.record("standin.shown", 0) }
