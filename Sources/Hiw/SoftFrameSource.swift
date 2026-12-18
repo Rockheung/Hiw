@@ -61,10 +61,15 @@ final class SoftFrameSource: @unchecked Sendable {
     private var proxy: TieredProxy?
     private var pressure: DispatchSourceMemoryPressure?
     private var playingNow = false
+    private var _indexedSnapshot = false
+    /// 가장 낮은 단계로 파일 전체를 덮는 중 (lock): 그동안은 가장 낮은 단계만 만든다. 화면 쪽 디코딩은 맨 위 단계도 (어차피 디코딩한 프레임)
+    private var firstPass = true
+    /// lock 안에서: 화면 쪽 디코딩이 넣을 단계
+    private var foregroundTiers: Set<Int>? { firstPass ? proxy.map { [0, $0.tiers.count - 1] } : nil }
     private var fillTries: [Int: Int] = [:]      // 구간별 미리 채우기 시도 (다 못 채우는 구간을 끝없이 다시 디코딩하지 않게)
     private var bgIdle: [SoftwareVideoReader] = []      // 미리 채우기 전용 (스레드를 코어의 7할로)
-    /// 미리 채우기 소프트웨어 디코더의 스레드 수: 코어의 6할
-    static let fillThreads = max(1, ProcessInfo.processInfo.activeProcessorCount * 6 / 10)      // 압축·파일 쓰기 몫을 남겨 전체 7할 안으로
+    /// 미리 채우기 소프트웨어 디코더의 스레드 수: 코어의 5할
+    static let fillThreads = max(1, ProcessInfo.processInfo.activeProcessorCount * 5 / 10)      // 압축·파일 쓰기 몫을 남겨 전체 7할 안으로
     /// bullet time (VideoModel 이 알려 준다): 이웃 구간을 거리와 무관하게 미리 디코딩하고, 프록시 범위를 넓힌다
     var bullet: Bool {
         get { lock.lock(); defer { lock.unlock() }; return _bullet }
@@ -337,13 +342,15 @@ final class SoftFrameSource: @unchecked Sendable {
                 if tier.stored(inGOP: g) * 100 < (hi - lo) * 95 { missing[g, default: []].insert(t) }
             }
         }
-        guard let t0 = missing.values.compactMap({ $0.min() }).min() else { return [] }
+        guard let t0 = missing.values.compactMap({ $0.min() }).min() else { firstPass = !_indexedSnapshot; return [] }
+        firstPass = t0 == 0 || !_indexedSnapshot
         var cand = order.filter { missing[$0]?.contains(t0) ?? false }
         if t0 == 0 {
             func score(_ g: Int) -> Double { let (lo, hi) = range(g, kf); return Double(hi - lo) / (1 + eff(g)) }
             cand.sort { score($0) > score($1) }
         }
-        return cand.prefix(limit).map { ($0, missing[$0]!) }
+        // 첫 바퀴는 가장 낮은 단계만 (전체를 빨리 덮는다). 그 뒤로는 한 번 디코딩에 빠진 단계를 모두
+        return cand.prefix(limit).map { ($0, firstPass ? [0] : missing[$0]!) }
     }
 
     /// lock 안에서: 미리 채우기 대기열을 (최대 2 구간) 채우고 배정한다. 재생 중에는 하지 않는다.
@@ -352,6 +359,7 @@ final class SoftFrameSource: @unchecked Sendable {
         let queued = gops.values.filter { $0.background && !$0.cancelled && !$0.done }.count
         guard queued < 2 else { return }
         let kf = keyframes
+        _indexedSnapshot = indexed
         let (k, d) = lastRequest.map { (gopIndex(forFrame: $0.0), $0.1) } ?? (0, 0)
         for (r, (g, mask)) in fillPlan(k, d, kf, limit: 2 - queued).enumerated() {
             fillTries[g, default: 0] += 1
@@ -458,7 +466,7 @@ final class SoftFrameSource: @unchecked Sendable {
         // 프록시에 구간 전체가 있으면 디코딩하지 않는다 (frame() 이 프록시에서 꺼낸다)
         if !background, gops[k] == nil, let proxy, kf.indices.contains(k), !openTail(k) {
             let (lo, hi) = range(k, kf)
-            if proxy.covers(lo, hi) { return }
+            if proxy.tiers[proxy.tiers.count - 1].covers(lo, hi) { return }      // 맨 위 단계(화면 크기)로 다 있을 때만: 낮은 단계만 있으면 원본을 디코딩한다 (스와이프 대기 화질)
         }
         if !background { lru.removeAll { $0 == k }; lru.append(k) }
         // 끝까지 디코딩했는데 빠진 프레임이 있고 프록시에도 없으면 (미리 채우던 중 넘겨받아 앞부분이 프록시에만 있었는데 프록시가 버린 경우) 다시 디코딩
@@ -629,7 +637,7 @@ final class SoftFrameSource: @unchecked Sendable {
             if tail, abs(self.time(of: idx) - t) > self.frameDur * 0.5 { return }      // 아직 색인되지 않은 프레임
             self.lock.lock()
             let px = !gop.cancelled ? self.proxy : nil      // 취소된 구간은 넣지 않는다 (색인이 바뀌었을 수 있다)
-            let pgen = px?.currentGeneration, mask = gop.background ? gop.tiers : nil
+            let pgen = px?.currentGeneration, mask = gop.background ? gop.tiers : self.foregroundTiers
             if !gop.cancelled, gop.frames[idx] == nil {
                 if !gop.background { gop.frames[idx] = pb; if let r = self.lastRequest?.0, idx == r || idx == r + Self.aheadBeforeHold { self.schedule() } }
                 got += 1
@@ -665,7 +673,7 @@ final class SoftFrameSource: @unchecked Sendable {
         let start = keyframes[k]
         let lo = frameIndex(round: start)
         let hi = k + 1 < keyframes.count ? frameIndex(round: keyframes[k + 1]) : count      // [lo, hi)
-        // 미리 채우기는 전용 리더 (디코딩 스레드를 코어의 6할로: CPU 를 다 쓰지 않게)
+        // 미리 채우기는 전용 리더 (디코딩 스레드를 코어의 5할로: CPU 를 다 쓰지 않게)
         lock.lock(); let fill = gop.background; let pooled = fill ? takeFresh(&bgIdle) { $0.source.preciseSeek } : takeFresh(&idle) { $0.source.preciseSeek }; let cancelled = gop.cancelled; lock.unlock()
         defer { if let pooled { recycle(pooled, fill: fill) } }
         if cancelled { return }
@@ -684,7 +692,7 @@ final class SoftFrameSource: @unchecked Sendable {
             let px = !gop.cancelled ? proxy : nil      // 취소된 구간은 넣지 않는다 (색인이 바뀌었을 수 있다)
             if bg != wasBackground { wasBackground = bg; pthread_set_qos_class_self_np(bg ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED, 0) }      // 미리 채우던 구간이 지금 볼 구간이 됐다
             let pgen = px?.currentGeneration
-            let mask = gop.tiers
+            let mask = gop.tiers, fgTiers = foregroundTiers
             let have = bg ? (px?.contains(idx, tiers: mask) ?? true) : gop.frames[idx] != nil
             lock.unlock()
             // 이미 디코딩한 프레임은 취소됐더라도 저장한다 (빠른 탐색에서는 키프레임 한 장이 나오기 전에 목표가 다음 구간으로 넘어가곤 한다)
@@ -693,7 +701,7 @@ final class SoftFrameSource: @unchecked Sendable {
                 if !gop.background { gop.frames[idx] = pb; if let r = lastRequest?.0, idx == r || idx == r + Self.aheadBeforeHold { schedule() } }      // 목표가 나왔다: 앞 구간을 바로 시작할 수 있다
                 lock.unlock()
                 n += 1; if n == 1 || n % 6 == 0 || c { onFrames?() }      // 첫 프레임은 바로 알린다
-                px?.add(idx, pb, generation: pgen, tiers: bg ? mask : nil)
+                px?.add(idx, pb, generation: pgen, tiers: bg ? mask : fgTiers)
                 if bg, let px { while px.backlogged, !gop.cancelled { usleep(2_000) } }      // 압축이 밀리면 기다린다 (버리지 않게)
             }
             return !c

@@ -218,24 +218,36 @@ final class IntraProxy: @unchecked Sendable {
         // 넘칠 때: 파일이 있으면 압축된 바이트를 그대로 파일로 (먼 것부터), 파일도 가득이면 버린다
         let order = store.keys.map { i in (i, keys.isEmpty ? abs(i - f) : abs(Self.gop(i, keys: keys) - fg), Self.decodeCost(i, keys: keys)) }
             .sorted { a, b in a.1 != b.1 ? a.1 > b.1 : a.2 < b.2 }
-        for (k, _, _) in order {
+        func dist(_ i: Int) -> Int { keys.isEmpty ? abs(i - f) : abs(Self.gop(i, keys: keys) - fg) }
+        // 파일이 가득 차면: 파일에 있는 것 중 이 프레임보다 먼 것을 지워 자리를 낸다 (먼 구간부터, 같은 구간에서는 싼 것부터) — 파일에도 가까운 것이 남게
+        var far: [(Int, Int, Int)]?
+        for (k, dk, _) in order {
             if bytes <= budget * 9 / 10 { break }
             guard let s = store.removeValue(forKey: k) else { continue }
             let n = CMSampleBufferGetTotalSampleSize(s)
             bytes -= n
-            if let spill, spill.reserve(n) {
-                if diskFormat == nil { diskFormat = CMSampleBufferGetFormatDescription(s) }
-                spilling[k] = s
-                let gen = generation
-                spill.write(s, length: n) { [weak self] off in
-                    guard let self else { return }
-                    self.lock.lock()
-                    if gen == self.generation, self.spilling.removeValue(forKey: k) != nil {
-                        if let off { self.disk[k] = (off, n) } else { self.noteOut(k) }
-                    }
-                    self.lock.unlock()
+            guard let spill else { noteOut(k); continue }
+            var off = spill.alloc(n)
+            if off == nil {
+                if far == nil { far = disk.keys.map { ($0, dist($0), Self.decodeCost($0, keys: keys)) }.sorted { a, b in a.1 != b.1 ? a.1 < b.1 : a.2 > b.2 } }
+                while off == nil, let last = far?.last, last.1 > dk {
+                    far?.removeLast()
+                    if let e = disk.removeValue(forKey: last.0) { spill.release(e.offset, e.length); noteOut(last.0) }
+                    off = spill.alloc(n)
                 }
-            } else { noteOut(k) }
+            }
+            guard let off else { noteOut(k); continue }
+            if diskFormat == nil { diskFormat = CMSampleBufferGetFormatDescription(s) }
+            spilling[k] = s
+            let gen = generation
+            spill.write(s, at: off, length: n) { [weak self] ok in
+                guard let self else { return }
+                self.lock.lock()
+                if gen == self.generation, self.spilling.removeValue(forKey: k) != nil {
+                    if ok { self.disk[k] = (off, n) } else { spill.release(off, n); self.noteOut(k) }
+                } else { spill.release(off, n) }
+                self.lock.unlock()
+            }
         }
     }
     /// lock 밖에서: 파일에 있는 한 장을 읽어 압축된 상태 그대로 되살린다
@@ -256,12 +268,12 @@ final class IntraProxy: @unchecked Sendable {
 
     /// 버리고 다시 (색인이 바뀌어 프레임 번호가 달라졌을 때)
     /// 압축 중인 것도 버린다 (generation 으로 결과를 받지 않는다)
-    func removeAll() { lock.lock(); store.removeAll(); spilling.removeAll(); disk.removeAll(); perGOP.removeAll(); pending.removeAll(); bytes = 0; generation += 1; ready.removeAll(); readyOrder.removeAll(); prefetchList.removeAll(); lock.unlock() }
+    func removeAll() { lock.lock(); for e in disk.values { spill?.release(e.offset, e.length) }; store.removeAll(); spilling.removeAll(); disk.removeAll(); perGOP.removeAll(); pending.removeAll(); bytes = 0; generation += 1; ready.removeAll(); readyOrder.removeAll(); prefetchList.removeAll(); lock.unlock() }
     func remove(_ lo: Int, _ hi: Int) {
         lock.lock(); defer { lock.unlock() }
         for k in store.keys where k >= lo && k < hi { if let s = store.removeValue(forKey: k) { bytes -= CMSampleBufferGetTotalSampleSize(s) } }
         for k in spilling.keys where k >= lo && k < hi { spilling[k] = nil }
-        for k in disk.keys where k >= lo && k < hi { disk[k] = nil }
+        for k in disk.keys where k >= lo && k < hi { if let e = disk.removeValue(forKey: k) { spill?.release(e.offset, e.length) } }
         perGOP = [:]; for i in store.keys { noteIn(i) }; for i in spilling.keys { noteIn(i) }; for i in disk.keys { noteIn(i) }
         pending.removeAll()
         generation += 1
@@ -337,7 +349,7 @@ final class IntraProxy: @unchecked Sendable {
         lock.lock(); let mem = store[idx] ?? spilling[idx]; let colors = self.colors; let hit = ready[idx]; let gen0 = generation; lock.unlock()
         if let hit { return hit }
         guard let sample = mem ?? loadDisk(idx) else {      // 파일에서 읽지 못함: 없는 것으로 (남겨 두면 covers 가 원본 디코딩을 막는다)
-            lock.lock(); if gen0 == generation, disk.removeValue(forKey: idx) != nil { noteOut(idx) }; lock.unlock()
+            lock.lock(); if gen0 == generation, let e = disk.removeValue(forKey: idx) { spill?.release(e.offset, e.length); noteOut(idx) }; lock.unlock()
             return nil
         }
         // 풀 수 없는 항목은 버린다: 남겨 두면 covers 가 원본 디코딩을 계속 막는다
@@ -345,7 +357,7 @@ final class IntraProxy: @unchecked Sendable {
             lock.lock()
             if gen0 == generation, held(idx) {
                 if let s = store.removeValue(forKey: idx) { bytes -= CMSampleBufferGetTotalSampleSize(s) }
-                spilling[idx] = nil; disk[idx] = nil; noteOut(idx)
+                spilling[idx] = nil; if let e = disk.removeValue(forKey: idx) { spill?.release(e.offset, e.length) }; noteOut(idx)
             }
             let lost = onLost; lock.unlock()
             lost?(idx)
@@ -505,24 +517,34 @@ final class ProxySpill: @unchecked Sendable {
             if kill(p, 0) != 0, errno == ESRCH { try? fm.removeItem(at: f.0) }
         }
     }
-    /// 자리 잡기: 전체 상한 안이면 true
-    func reserve(_ n: Int) -> Bool {
+    private var free: [(offset: Int64, length: Int)] = []      // 지운 항목의 빈 자리 (다시 쓴다)
+    /// 자리 잡기: 빈 자리(먼저 맞는 것) 또는 파일 끝 (전체 상한 안에서). 없으면 nil
+    func alloc(_ n: Int) -> Int64? {
+        lock.lock()
+        if let j = free.firstIndex(where: { $0.length >= n }) {
+            let f = free[j]
+            if f.length - n >= 4096 { free[j] = (f.offset + Int64(n), f.length - n) } else { free.remove(at: j) }
+            lock.unlock(); return f.offset
+        }
+        lock.unlock()
         Self.total.lock(); defer { Self.total.unlock() }
-        guard Self.used + n <= Self.diskCap else { return false }
+        guard Self.used + n <= Self.diskCap else { return nil }
         Self.used += n
-        lock.lock(); reserved += n; lock.unlock()
-        return true
+        lock.lock(); defer { lock.unlock() }
+        reserved += n
+        let off = end; end += Int64(n)
+        return off
     }
-    /// 압축된 바이트를 파일 끝에 붙인다 (비동기). done(오프셋, 실패면 nil)
-    func write(_ s: CMSampleBuffer, length n: Int, done: @escaping @Sendable (Int64?) -> Void) {
+    func release(_ off: Int64, _ n: Int) { lock.lock(); free.append((off, n)); lock.unlock() }
+    /// 압축된 바이트를 자리에 쓴다 (비동기)
+    func write(_ s: CMSampleBuffer, at off: Int64, length n: Int, done: @escaping @Sendable (Bool) -> Void) {
         nonisolated(unsafe) let s = s
         queue.async { [self] in
-            guard let block = CMSampleBufferGetDataBuffer(s) else { done(nil); return }
+            guard let block = CMSampleBufferGetDataBuffer(s) else { done(false); return }
             var buf = [UInt8](repeating: 0, count: n)
-            guard CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: n, destination: &buf) == noErr else { done(nil); return }
-            lock.lock(); let off = end; end += Int64(n); lock.unlock()
+            guard CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: n, destination: &buf) == noErr else { done(false); return }
             let w = buf.withUnsafeBytes { pwrite(fd, $0.baseAddress, n, off) }
-            done(w == n ? off : nil)
+            done(w == n)
         }
     }
     func read(_ off: Int64, _ n: Int) -> Data? {
