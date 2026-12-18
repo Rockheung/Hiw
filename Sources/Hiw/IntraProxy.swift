@@ -22,7 +22,8 @@ final class IntraProxy: @unchecked Sendable {
     private var generation = 0
     /// 한 장이 들어갈 때마다 (VideoToolbox 스레드). 그 프레임을 기다리던 화면을 깨운다.
     var onStored: ((Int) -> Void)?
-    private var lastImage: (Int, CVPixelBuffer)?     // 같은 프레임을 거듭 물을 때 다시 풀지 않게
+    /// 풀지 못해 버렸을 때 (어느 스레드에서나). 원본을 다시 디코딩하게 한다.
+    var onLost: ((Int) -> Void)?
     private var encoder: VTCompressionSession?
     private let encodeQueue = DispatchQueue(label: "hiw.proxy.encode", qos: .utility)
     /// 압축을 기다리는 장 수 상한: 넘치면 새 프레임은 받지 않는다 (디코딩이 압축보다 빠를 때 원본 프레임이 쌓이지 않게)
@@ -179,30 +180,88 @@ final class IntraProxy: @unchecked Sendable {
 
     /// 버리고 다시 (색인이 바뀌어 프레임 번호가 달라졌을 때)
     /// 압축 중인 것도 버린다 (generation 으로 결과를 받지 않는다)
-    func removeAll() { lock.lock(); store.removeAll(); pending.removeAll(); bytes = 0; generation += 1; lastImage = nil; lock.unlock() }
+    func removeAll() { lock.lock(); store.removeAll(); pending.removeAll(); bytes = 0; generation += 1; ready.removeAll(); readyOrder.removeAll(); prefetchList.removeAll(); lock.unlock() }
     func remove(_ lo: Int, _ hi: Int) {
         lock.lock(); defer { lock.unlock() }
         for k in store.keys where k >= lo && k < hi { if let s = store.removeValue(forKey: k) { bytes -= CMSampleBufferGetTotalSampleSize(s) } }
         pending.removeAll()
         generation += 1
-        lastImage = nil
+        ready.removeAll(); readyOrder.removeAll(); prefetchList.removeAll()
     }
 
-    /// 한 장을 풀어 돌려준다 (동기). 없으면 nil.
+    // MARK: 미리 풀기 — 화면에 띄울 때는 꺼내기만 하게 (메인 스레드에서 풀지 않게)
+    private var ready: [Int: CVPixelBuffer] = [:]      // 미리 푼 프레임 (lock)
+    private var readyOrder: [Int] = []
+    private var prefetchList: [Int] = []                // 지금 풀어 둘 목록 (lock, 새 요청이 바꾼다)
+    private var prefetching = false
+    private let prefetchQueue = DispatchQueue(label: "hiw.proxy.prefetch", qos: .userInitiated)
+    /// 미리 푼 프레임을 둘 장 수: 약 96MB
+    private var _readyCap = 8
+
+    /// 이 프레임들을 (순서대로) 미리 풀어 둔다. 이전 목록은 버린다 (지난 방향·위치는 필요 없다).
+    func prefetch(_ idxs: [Int]) {
+        lock.lock()
+        prefetchList = idxs.filter { store[$0] != nil && ready[$0] == nil }
+        let start = !prefetching && !prefetchList.isEmpty
+        if start { prefetching = true }
+        lock.unlock()
+        guard start else { return }
+        prefetchQueue.async { [weak self] in self?.prefetchLoop() }
+    }
+    private func prefetchLoop() {
+        while true {
+            lock.lock()
+            guard !prefetchList.isEmpty else { prefetching = false; lock.unlock(); return }
+            let i = prefetchList.removeFirst()
+            let skip = ready[i] != nil || store[i] == nil
+            lock.unlock()
+            if skip { continue }
+            Perf.measure("proxy.prefetch") { _ = decodeOne(i) }
+        }
+    }
+    /// lock 안에서: 미리 푼 프레임을 넣는다 (넘치면 오래된 것부터)
+    private func keepReady(_ i: Int, _ pb: CVPixelBuffer) {
+        if ready[i] == nil { readyOrder.append(i) }
+        ready[i] = pb
+        if _readyCap == 8 {      // 한 장 크기로 장 수를 정한다 (처음 한 번)
+            let bytes = CVPixelBufferGetDataSize(pb)
+            _readyCap = max(4, min(32, (96 << 20) / max(bytes, 1)))
+        }
+        while readyOrder.count > _readyCap {      // 오래된 것부터, 지금 보는 프레임은 남긴다
+            guard let j = readyOrder.firstIndex(where: { $0 != _focus }) else { break }
+            ready[readyOrder.remove(at: j)] = nil
+        }
+    }
+
+    /// 한 장을 돌려준다. 미리 풀어 두었으면 바로, 아니면 여기서 푼다 (동기). 없으면 nil.
     func image(_ idx: Int) -> CVPixelBuffer? {
-        lock.lock(); let sample = store[idx]; let colors = self.colors; let last = lastImage; lock.unlock()
+        lock.lock(); let hit = ready[idx]; lock.unlock()
+        if let hit { return hit }
+        return decodeOne(idx)
+    }
+
+    private func decodeOne(_ idx: Int) -> CVPixelBuffer? {
+        lock.lock(); let sample = store[idx]; let colors = self.colors; let hit = ready[idx]; lock.unlock()
         guard let sample else { return nil }
-        if let last, last.0 == idx { return last.1 }
+        if let hit { return hit }
         // 풀 수 없는 항목은 버린다: 남겨 두면 covers 가 원본 디코딩을 계속 막는다
-        func drop() { lock.lock(); if let s = store[idx], s === sample { store[idx] = nil; bytes -= CMSampleBufferGetTotalSampleSize(s) }; lock.unlock() }
+        func drop() {
+            lock.lock(); if let s = store[idx], s === sample { store[idx] = nil; bytes -= CMSampleBufferGetTotalSampleSize(s) }; let lost = onLost; lock.unlock()
+            lost?(idx)
+        }
         guard let fmt = CMSampleBufferGetFormatDescription(sample) else { drop(); return nil }
         decodeLock.lock(); defer { decodeLock.unlock() }
+        // 기다리는 동안 미리 풀기가 같은 프레임을 풀었으면 그것을
+        lock.lock(); let late = ready[idx]; lock.unlock()
+        if let late { return late }
         guard let decoder = session(for: fmt) else { drop(); return nil }
+        let t0 = Perf.now()
         nonisolated(unsafe) var out: CVPixelBuffer?
         let rc = VTDecompressionSessionDecodeFrame(decoder, sampleBuffer: sample, flags: [], infoFlagsOut: nil) { status, _, image, _, _ in
             if status == noErr { out = image }
         }
         VTDecompressionSessionWaitForAsynchronousFrames(decoder)
+        Perf.record("proxy.decode", Perf.now() - t0)
         guard rc == noErr, var out else { drop(); return nil }
         // ProRes 는 10비트 4:2:2 로 풀어 여기서 반올림해 8비트 4:2:0 으로 바꾼다 (M1 Max, 4K 실측):
         // - 4:2:0 으로 바로 풀면 VideoToolbox 변환에 밝기 이득 오차 (Y 192 에서 +0.8)
@@ -214,13 +273,14 @@ final class IntraProxy: @unchecked Sendable {
         CVBufferRemoveAllAttachments(out)
         if let colors { CVBufferSetAttachments(out, colors as CFDictionary, .shouldPropagate) }
         if codec == .prores {
-            guard let converted = to420(out) else { drop(); return nil }
+            guard let converted = Perf.measure("proxy.convert", { to420(out) }) else { drop(); return nil }
             out = converted
             CVBufferRemoveAllAttachments(out)
             if let colors { CVBufferSetAttachments(out, colors as CFDictionary, .shouldPropagate) }
         }
-        lock.lock(); if store[idx] === sample { lastImage = (idx, out) }; lock.unlock()
-        return out
+        // 푸는 동안 버려졌으면(색인 변경 등) 돌려주지 않는다: 다른 프레임일 수 있다
+        lock.lock(); let valid = store[idx] === sample; if valid { keepReady(idx, out) }; lock.unlock()
+        return valid ? out : nil
     }
 
     /// decodeLock 안에서: 이 형식의 해제 세션 (만드는 데 0.1초 남짓 걸려, 첫 장을 넣을 때 미리 만든다)
@@ -267,11 +327,18 @@ final class IntraProxy: @unchecked Sendable {
         let y = CVPixelBufferGetBaseAddressOfPlane(o, 0)!.assumingMemoryBound(to: UInt8.self), ys = CVPixelBufferGetBytesPerRowOfPlane(o, 0)
         let c = CVPixelBufferGetBaseAddressOfPlane(o, 1)!.assumingMemoryBound(to: UInt8.self), cs = CVPixelBufferGetBytesPerRowOfPlane(o, 1)
         // 밝기: 10비트 전 범위를 8비트 전 범위로 (t·255/1023 반올림. 실측 이 방식이 원본에 가장 가깝다: 치우침 ≤ 0.2)
-        for r in 0..<h { for x in 0..<w { y[r * ys + x] = UInt8(min((Int(sy[r * sys + x] >> 6) * 255 + 511) / 1023, 255)) } }
-        for r in 0..<(h / 2) { for x in 0..<w {      // 색차 칸 (Cb, Cr 교대) — 위아래 두 줄 평균
-            let v = Int(sc[(2 * r) * scs + x] >> 6) + Int(sc[(2 * r + 1) * scs + x] >> 6)
-            c[r * cs + x] = UInt8(min((v + 4) >> 3, 255))
-        } }
+        // 줄을 나눠 여러 코어로 (한 장 4.5M 화소를 한 코어로 하면 수 ms)
+        let bands = 8, ch = h / 2
+        DispatchQueue.concurrentPerform(iterations: bands) { b in
+            for r in (h * b / bands)..<(h * (b + 1) / bands) {
+                let src = sy + r * sys, dst = y + r * ys
+                for x in 0..<w { dst[x] = UInt8(min((Int(src[x] >> 6) * 255 + 511) / 1023, 255)) }
+            }
+            for r in (ch * b / bands)..<(ch * (b + 1) / bands) {      // 색차 칸 (Cb, Cr 교대) — 위아래 두 줄 평균
+                let s0 = sc + (2 * r) * scs, s1 = sc + (2 * r + 1) * scs, dst = c + r * cs
+                for x in 0..<w { dst[x] = UInt8(min((Int(s0[x] >> 6) + Int(s1[x] >> 6) + 4) >> 3, 255)) }
+            }
+        }
         return o
     }
 

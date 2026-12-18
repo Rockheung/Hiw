@@ -54,7 +54,8 @@ final class SoftFrameSource: @unchecked Sendable {
 
     // MARK: 부분 인트라 프록시
     // 키프레임 간격이 길어 역방향으로 키프레임을 넘을 때 앞 구간 전체를 디코딩하는 시간이 체감될 만한 파일이면 저절로 켜진다 (needsProxy).
-    // 켜지면 디코딩한 프레임을 모두 프록시에도 넣고, bullet time 에서는 지금 위치 주변(뒤쪽 우선)을 남는 엔진으로 미리 채운다 (backgroundPlan).
+    // 켜지면 디코딩한 프레임을 모두 프록시에도 넣고, 재생 중이 아니면(멈춤·스와이프·bullet time) 지금 위치 주변(뒤쪽 우선)을 남는 엔진으로 미리 채운다 (backgroundPlan):
+    // 손이 쉬는 동안 채워 두면 처음 가는 구간을 거꾸로 넘을 때의 대기가 없어진다.
     private var proxy: IntraProxy?
     /// bullet time (VideoModel 이 알려 준다): 이웃 구간을 거리와 무관하게 미리 디코딩하고, 프록시 범위를 넓힌다
     var bullet: Bool {
@@ -62,8 +63,6 @@ final class SoftFrameSource: @unchecked Sendable {
         set {
             lock.lock(); defer { lock.unlock() }
             _bullet = newValue
-            // bullet time 이 끝나면 미리 채우기도 멈춘다
-            if !newValue { for g in gops.values where g.background && !g.done { g.cancelled = true } }
         }
     }
     private var _bullet = false
@@ -322,7 +321,8 @@ final class SoftFrameSource: @unchecked Sendable {
     }
 
     /// idx 가 속한 GOP 디코딩을 시작/유지. dir 쪽 경계가 가까우면 이웃 GOP 도 미리 디코딩.
-    func request(_ idx: Int, dir: Int) {
+    /// playing: 재생 중 (미리 채우기를 하지 않는다: 재생 디코딩과 CPU 를 나누지 않게)
+    func request(_ idx: Int, dir: Int, playing: Bool = false) {
         let k = gopIndex(forFrame: idx)
         let keyframes = self.keyframes
         lock.lock(); defer { lock.unlock() }
@@ -330,6 +330,15 @@ final class SoftFrameSource: @unchecked Sendable {
         if proxy == nil, needsProxy(keyframes), let p = IntraProxy(width: outW, height: outH) {
             p.keyFrames = keyframes.map { frameIndex(round: $0) }
             // 기다리던 프레임(지금 보는 위치 근처)이 프록시에 들어오면 화면을 깨운다
+            // 프록시가 풀지 못해 버린 프레임 (미리 풀다가): 지금 목표 근처면 다시 요청해 원본에서 디코딩하게 한다
+            p.onLost = { [weak self] i in
+                guard let self else { return }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    self.lock.lock(); let last = self.lastRequest; self.lock.unlock()
+                    if let (j, d) = last, abs(j - i) <= 16 { self.request(j, dir: d) }
+                    self.onFrames?()
+                }
+            }
             p.onStored = { [weak self, weak p] i in
                 guard let self, let p, abs(i - p.focus) <= 1 else { return }
                 self.onFrames?()
@@ -347,7 +356,7 @@ final class SoftFrameSource: @unchecked Sendable {
         let prev = dir <= 0 && k > 0 && time(of: idx) - margin <= keyframes[k]
         if dir <= 0 { if next { want.append(k + 1) }; if prev { want.append(k - 1) } }      // 멈춰 있으면 뒤쪽 먼저 (역방향이 비싸다)
         else { if prev { want.append(k - 1) }; if next { want.append(k + 1) } }
-        let bg = _bullet ? backgroundPlan(k, keyframes).filter { !want.contains($0) } : []
+        let bg = playing ? [] : backgroundPlan(k, keyframes).filter { !want.contains($0) }
         lastRequest = (idx, dir)
         for (gk, g) in gops where gk != k { g.urgent = false }      // 지금 볼 구간은 하나
         // 지난 요청의 이웃이었다가 이제 미리 채우기 계획에만 든 구간: 미리 채우기로 내린다 (프레임은 프록시로)
@@ -356,12 +365,21 @@ final class SoftFrameSource: @unchecked Sendable {
         for (gk, g) in gops where !want.contains(gk) && !bg.contains(gk) && !g.done && !g.cancelled {
             g.cancelled = true
         }
+        // 시작도 못 하고 취소된 빈 구간은 지운다 (먼 곳을 거듭 오가면 쌓여 배정·버리기가 느려진다)
+        for (gk, g) in gops where g.cancelled && g.engines.isEmpty && g.frames.isEmpty && !want.contains(gk) && !bg.contains(gk) { gops[gk] = nil }
         for g in want { touch(g, urgent: g == k, keyframes) }
         for (r, g) in bg.enumerated() { touch(g, background: true, rank: r, keyframes) }
         lru.removeAll { $0 == k }; lru.append(k)      // 버릴 때는 지금 구간이 가장 최근
         current = k
         schedule()      // 모두 등록한 뒤 한 번에 배정 (등록하자마자 배정하면 먼저 등록한 이웃이 자리를 차지한다)
         evict(keep: Set(want))
+        // 프록시에만 있는 프레임을 진행 방향으로 미리 풀어 둔다 (화면에 띄울 때 꺼내기만 하게). 멈춰 있으면 양쪽 몇 장.
+        if let px = proxy {
+            let ahead = dir == 0 ? [1, -1, 2, -2] : (1...6).map { $0 * (dir > 0 ? 1 : -1) }      // 링(4장 이상)을 넘지 않게
+            px.prefetch(([0] + ahead).map { idx + $0 }.filter { i in
+                i >= 0 && gops[gopIndex(forFrame: i)]?.frames[i] == nil
+            })
+        }
     }
 
     private func touch(_ k: Int, urgent: Bool = false, background: Bool = false, rank: Int = 0, _ kf: [Double]) {
@@ -411,7 +429,10 @@ final class SoftFrameSource: @unchecked Sendable {
         if g.background { bgBusy += 1; g.startedBackground = true }
         g.waiting = false
         g.engines.insert(hw)
-        Task.detached(priority: .userInitiated) { [weak self] in self?.decode(k, g, hw: hw) }
+        // 전용 스레드: 미리 채우기는 낮은 우선순위로 (화면과 지금 볼 구간이 코어를 먼저 쓰게), 도중에 지금 볼 구간이 되면 디코딩 루프가 올린다
+        let t = Thread { [weak self] in self?.decode(k, g, hw: hw) }
+        t.qualityOfService = g.background ? .utility : .userInitiated
+        t.start()
     }
     /// lock 안에서: 기다리는 구간을 빈 자리에 배정 (지금 볼 구간 먼저, 그다음 최근에 요청된 순)
     /// 지금 보려는 구간은 이 파일에서 더 빠른 엔진으로, 미리 받는 이웃 구간은 남는 엔진으로.
@@ -549,6 +570,7 @@ final class SoftFrameSource: @unchecked Sendable {
         guard let reader = pooled ?? fresh else { return }
         defer { if let fresh { recycle(fresh) } }
         var n = 0
+        var wasBackground = gop.background
         reader.decode(from: start) { t, f in
             let idx = frameIndex(round: t)
             if idx >= hi { return false }
@@ -556,6 +578,7 @@ final class SoftFrameSource: @unchecked Sendable {
             lock.lock()
             let c = gop.cancelled || gop.done, bg = gop.background
             let px = !gop.cancelled ? proxy : nil      // 취소된 구간은 넣지 않는다 (색인이 바뀌었을 수 있다)
+            if bg != wasBackground { wasBackground = bg; pthread_set_qos_class_self_np(bg ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED, 0) }      // 미리 채우던 구간이 지금 볼 구간이 됐다
             let pgen = px?.currentGeneration
             let have = bg ? (px?.contains(idx) ?? true) : gop.frames[idx] != nil
             lock.unlock()

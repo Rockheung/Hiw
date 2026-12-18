@@ -305,6 +305,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     private func present(_ i0: Int, dir d: Int) {
         let i = min(max(i0, 0), maxIdx)
         pausePlayback()
+        if i != wanted { requestedAt = Perf.now() }
         wanted = i; dir = d
         if let soft {                    // 소프트 경로: 조작 중에는 재생(소리)을 멈추고 캐시된 프레임만 그린다
             stopPlayTimer()
@@ -392,12 +393,14 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     }
     // MARK: 소프트웨어 디코딩 경로
     /// 정지/스크럽 중: 요청한 프레임이 캐시에 있으면 그린다. 없으면 이전 프레임 유지(디코딩이 끝나면 다시 호출됨).
+    private var requestedAt = 0.0          // 지금 목표를 요청한 시각 (측정용)
     private func softTick() {
         guard let soft, wanted >= 0, !isPlaying, !(wanted == displayedIdx && displayedExact) else { return }
         defer { markStandIn() }
-        if let (pb, exact) = soft.lookup(wanted) {
+        if let (pb, exact) = Perf.measure("main.lookup", { soft.lookup(wanted) }) {
             if wanted == displayedIdx, !exact { return }      // 같은 프록시 프레임: 원본을 기다린다
-            display.show(pb)
+            Perf.measure("main.show") { display.show(pb) }
+            if wanted != displayedIdx { Perf.record(exact ? "latency.exact" : "latency.proxy", Perf.now() - requestedAt) }      // 요청 → 목표 프레임 표시
             displayedIdx = wanted; displayedExact = exact; ownMode = true
             standInProxied = !exact
             updateShown(seconds: soft.time(of: wanted))
@@ -457,7 +460,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         }
         let i = min(max(idx(at: t), 0), maxIdx)
         wanted = i
-        soft.request(i, dir: 1)
+        soft.request(i, dir: 1, playing: true)
         if i != displayedIdx, let pb = soft.frame(i) {
             display.show(pb); displayedIdx = i; displayedExact = true; ownMode = true      // 재생 중에는 원본으로 바꾸지 않는다
             updateShown(seconds: soft.time(of: i))
