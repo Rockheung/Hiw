@@ -53,6 +53,10 @@ final class SoftFrameSource: @unchecked Sendable {
     /// 시간표를 다시 매기는 파일 (TimestampRepair)
     private(set) var retimed = false
     private(set) var usedHardware = false
+    /// 네이티브 탐색 (AVFoundation 이 여는 H.264/HEVC): FFmpeg 없이 샘플 표 + VideoToolbox. 하드웨어가 실패할 때만 FFmpeg 소프트웨어로
+    private(set) var native: NativeSampleTable?
+    /// 동시에 돌리는 VideoToolbox 세션 수 (네이티브는 HIW_VT_SESSIONS, 기본 2)
+    private var maxHardware = 1
     var allowHardware = true                    // false: 소프트웨어만 (비교 시험용)
     private var hwBusy = 0, swBusy = 0
     private var hwFPS = 0.0, swFPS = 0.0         // 이 파일에서 엔진별로 잰 디코딩 속도 (프레임/초, 평활)
@@ -163,6 +167,21 @@ final class SoftFrameSource: @unchecked Sendable {
         }.value
         if !s.indexed { s.indexRest() }
         s.startFilling()      // 손대기 전부터 남는 자원으로 프록시를 채운다
+        return s
+    }
+
+    /// 네이티브 탐색용 (FFmpeg 없이). 색인은 샘플 표에서 한 번에 (디코딩·훑기 없음). 재생은 호출자(AVPlayer) 몫
+    static func makeNative(url: URL, retime: Bool) async throws -> SoftFrameSource {
+        let table = try await NativeSampleTable.build(url: url, retime: retime)
+        guard HWVideoReader.enabled, GPUScaler.shared.available, !table.keys.isEmpty else { throw NativeSampleTable.Bail(why: "하드웨어 경로 꺼짐") }
+        let i = table.info
+        let geo = FFScaler(sourceWidth: i.width, sourceHeight: i.height, rotation: i.rotation, maxWidth: maxWidth)
+        let s = SoftFrameSource(url: url, outW: geo.displayWidth, outH: geo.displayHeight, frameDur: table.frameDur,
+                                knownDuration: table.duration, startTime: table.startTime)
+        s.native = table
+        s.maxHardware = Int(ProcessInfo.processInfo.environment["HIW_VT_SESSIONS"] ?? "") ?? 2
+        s.publish(all: table.visible, keys: table.keys, complete: true)
+        s.startFilling()
         return s
     }
 
@@ -511,7 +530,11 @@ final class SoftFrameSource: @unchecked Sendable {
     static let aheadBeforeHold = 15
     private var hwUsable: Bool { !hwBroken && allowHardware }
     /// lock 안에서
-    private func free(_ hw: Bool) -> Bool { hw ? hwUsable && hwBusy == 0 : swBusy < Self.maxSoftware + (retimed ? 1 : 0) }      // 보정 파일: 가속 미리 채우기 몫 하나 더
+    private func free(_ hw: Bool) -> Bool {
+        if hw { return hwUsable && hwBusy < maxHardware }
+        if native != nil, !hwBroken { return false }      // 네이티브: CPU 디코딩은 하드웨어가 실패했을 때만
+        return swBusy < Self.maxSoftware + (retimed ? 1 : 0)      // 보정 파일: 가속 미리 채우기 몫 하나 더
+    }      // 보정 파일: 가속 미리 채우기 몫 하나 더
     /// lock 안에서: 자리를 잡고 디코딩 시작
     private func start(_ k: Int, _ g: GOP, hw: Bool) {
         if hw { hwBusy += 1 } else { swBusy += 1 }
@@ -557,6 +580,9 @@ final class SoftFrameSource: @unchecked Sendable {
         let lead = lastRequest.map { r in r.1 < 0 || cur?.frames[r.0 + Self.aheadBeforeHold] != nil } ?? false
         let hold = targetShown && lead && (prevG.map { !$0.done && !$0.cancelled && !$0.background } ?? false)
         for g in gops.values { g.paused = hold && g === cur }
+        // 네이티브 (세션 여럿): 화면 쪽 디코딩이 도는 동안 미리 채우기 세션은 잠시 멈춘다 (하드웨어 디코더를 나눠 쓰면 지금 볼 구간이 절반 속도)
+        let busyFront = gops.values.contains { !$0.background && !$0.cancelled && !$0.done && !$0.paused && ($0.waiting || !$0.engines.isEmpty) }
+        if maxHardware > 1, busyFront { for g in gops.values where g.background && g.engines.contains(true) { g.paused = true } }
         var bgSoft = gops.values.filter { $0.background && $0.engines.contains(false) && !$0.accel }.count
         var accelBusy = gops.values.filter { $0.accel && !$0.engines.isEmpty }.count
         let curPending = !targetShown && cur.map { c in
@@ -564,7 +590,9 @@ final class SoftFrameSource: @unchecked Sendable {
         } ?? false
         for (k, g) in order {
             if g.background {      // 미리 채우기: 하드웨어는 늘, 소프트웨어는 화면 쪽 일이 없을 때 한 구간만
-                if hwUsable, free(true), !(foreground && hwFaster) { start(k, g, hw: true) }
+                // 네이티브 (세션 여럿): 하나는 화면 쪽 몫으로 늘 비워 둔다 (미리 채우는 구간이 끝나기를 기다리지 않게)
+                let bgHW = maxHardware > 1 ? hwBusy < maxHardware - 1 : !(foreground && hwFaster)
+                if hwUsable, free(true), bgHW { start(k, g, hw: true) }
                 else if retimed, accelBusy == 0, free(false) { g.accel = true; start(k, g, hw: false); accelBusy += 1 }      // 보정 파일: 가속 몫 하나는 늘 (CPU 를 다투지 않는다)
                 else if !foreground, bgSoft == 0, free(false) { start(k, g, hw: false); bgSoft += 1 }
                 continue
@@ -620,7 +648,9 @@ final class SoftFrameSource: @unchecked Sendable {
     /// 하드웨어(VideoToolbox 비동기 + Metal 축소). 실패하면 false → 소프트웨어로 다시.
     private func decodeHardware(_ k: Int, _ gop: GOP) -> Bool {
         lock.lock(); let pooled = takeFresh(&hwIdle) { $0.source.preciseSeek }; lock.unlock()
-        guard let reader = pooled ?? (try? HWVideoReader(url: url, maxWidth: Self.maxWidth)) else {
+        let fresh: HWVideoReader? = pooled != nil ? nil : native.map { t in (try? NativePacketSource(t)).flatMap { try? HWVideoReader(source: $0, maxWidth: Self.maxWidth) } }
+            ?? (try? HWVideoReader(url: url, maxWidth: Self.maxWidth))
+        guard let reader = pooled ?? fresh else {
             lock.lock(); hwBroken = true; lock.unlock(); return false
         }
         let keyframes = self.keyframes, count = frameCount, tail = openTail(k)
@@ -642,7 +672,7 @@ final class SoftFrameSource: @unchecked Sendable {
             guard let self else { return }
             let idx = self.frameIndex(round: t)
             guard idx >= lo, idx < hi else { return }
-            if tail, abs(self.time(of: idx) - t) > self.frameDur * 0.5 { return }      // 아직 색인되지 않은 프레임
+            if abs(self.time(of: idx) - t) > self.frameDur * 0.5 { return }      // 아직 색인되지 않은 프레임·편집 목록 밖 프레임
             self.lock.lock()
             let px = !gop.cancelled ? self.proxy : nil      // 취소된 구간은 넣지 않는다 (색인이 바뀌었을 수 있다)
             let pgen = px?.currentGeneration, mask = gop.background ? gop.tiers : self.foregroundTiers

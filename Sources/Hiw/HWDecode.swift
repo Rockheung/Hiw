@@ -208,9 +208,14 @@ final class HWVideoReader: @unchecked Sendable {
         return UserDefaults.standard.object(forKey: "decode.hardware") as? Bool ?? true
     }
 
-    init(url: URL, maxWidth: Int) throws {
+    convenience init(url: URL, maxWidth: Int) throws {
         guard Self.enabled, GPUScaler.shared.available else { throw VTVideoDecoder.Unsupported(why: "꺼짐") }
-        source = try openVideoSource(url)
+        try self.init(source: openVideoSource(url), maxWidth: maxWidth)
+    }
+    /// 이미 연 공급자로 (네이티브 공급자 등)
+    init(source: VideoPacketSource, maxWidth: Int) throws {
+        guard Self.enabled, GPUScaler.shared.available else { throw VTVideoDecoder.Unsupported(why: "꺼짐") }
+        self.source = source
         decoder = try VTVideoDecoder(source.info)
         geometry = FFScaler(sourceWidth: source.info.width, sourceHeight: source.info.height,
                             rotation: source.info.rotation, maxWidth: maxWidth)
