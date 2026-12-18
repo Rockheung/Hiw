@@ -681,6 +681,7 @@ struct PlayerPane: View {
     let underTrafficLights: Bool
     let onNav: (MediaItem) -> Void
     @State private var badge: MediaInfo.Badge?
+    @State private var retimed = false   // 시간표 보정 파일 (TimestampRepair)
     @State private var over = false
     @State private var zoom = ZoomState()      // 영상 확대 (창이 화면 크기에 닿은 뒤)
     @State private var probe = HoverProbe.Box()
@@ -740,6 +741,7 @@ struct PlayerPane: View {
             if item.isVideo, let badge {
                 HStack(spacing: 4) {
                     BadgeChip(text: badge.type)
+                    if retimed { BadgeChip(text: "시간표 보정") }      // 컨테이너 시각이 디코딩 순서라 표시 순서로 다시 매겨 보여 준다 (TimestampRepair)
                     // 지금 보이는 프레임이 원본이 아니다: 프록시면 그 형식, 그리고 원본을 기다리는 로딩
                     if let s = standIn {
                         HStack(spacing: 3) {
@@ -759,7 +761,15 @@ struct PlayerPane: View {
         }
         .background(HoverProbe(box: probe))
         .onHover { over = $0 }
-        .task(id: item.url) { badge = nil; if item.isVideo { badge = await MediaInfo.badge(for: item.url) } }
+        .task(id: item.url) {
+            badge = nil; retimed = false
+            guard item.isVideo else { return }
+            badge = await MediaInfo.badge(for: item.url)
+            let url = item.url, codec = badge?.codec ?? ""
+            if codec.contains("264") || codec.contains("265") || codec.contains("hevc") || codec.contains("avc") {
+                retimed = await Task.detached { TimestampRepair.step(for: url) != nil }.value
+            }
+        }
         .onChange(of: item) { _, _ in rotation = 0; zoom = ZoomState() }
         .onKey { code, mods in
             if code == 15, mods.intersection([.command, .control, .option]).isEmpty {   // R

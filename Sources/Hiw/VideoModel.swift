@@ -188,6 +188,14 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                     undecodable = true; useSoft = true
                     problem = "이 Mac 은 이 영상의 코덱(\(codec))을 디코딩하지 못해 재생·프레임 표시가 불가능합니다"
                 }
+                // B 프레임인데 ctts 가 없는 H.264/HEVC (pts == dts): AVFoundation 은 디코딩 순서로 보여 줘 떨린다 → FFmpeg 경로로 열고 시각을 다시 매긴다
+                if !useSoft, let fd = (try? await tr.load(.formatDescriptions))?.first,
+                   [kCMVideoCodecType_H264, kCMVideoCodecType_HEVC].contains(CMFormatDescriptionGetMediaSubType(fd)) {
+                    let url = self.url
+                    if await Task.detached(operation: { TimestampRepair.step(for: url) != nil }).value {
+                        useSoft = true; trace("retime: B 프레임인데 pts == dts → 소프트 경로")
+                    }
+                }
             } else {
                 // AVFoundation 이 컨테이너 자체를 못 연다 (webm, mkv 등) → 전부 ffmpeg 로
                 useSoft = true; foreign = true; undecodable = true

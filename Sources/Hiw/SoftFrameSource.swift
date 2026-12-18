@@ -49,6 +49,8 @@ final class SoftFrameSource: @unchecked Sendable {
     private var idle: [SoftwareVideoReader] = []      // 열어 둔 파일/디코더 재사용
     private var hwIdle: [HWVideoReader] = []
     private var hwBroken = false                // 하드웨어 경로가 이 파일에서 실패하면 이후로는 소프트웨어만 (강건함)
+    /// 시간표를 다시 매기는 파일 (TimestampRepair)
+    private(set) var retimed = false
     private(set) var usedHardware = false
     var allowHardware = true                    // false: 소프트웨어만 (비교 시험용)
     private var hwBusy = 0, swBusy = 0
@@ -151,6 +153,8 @@ final class SoftFrameSource: @unchecked Sendable {
             let fd = gaps.isEmpty ? 1.0 / 30 : gaps.sorted()[gaps.count / 2]
             let s = SoftFrameSource(url: url, outW: reader.scaler.displayWidth, outH: reader.scaler.displayHeight, frameDur: fd,
                                     knownDuration: source.duration, startTime: source.startTime)
+            // 시간표 보정 파일: 하드웨어 경로(VideoToolbox)는 컨테이너 시각대로 내보내므로 쓰지 않는다 (소프트웨어 디코더가 표시 순서로 다시 매긴다)
+            if reader.retime != nil { s.hwBroken = true; s.retimed = true }
             s.publish(all: all, keys: kfs, complete: complete)
             s.idle = [reader]
             return s
