@@ -1,0 +1,152 @@
+import AVFoundation
+import XCTest
+@testable import Hiw
+
+/// 네이티브 탐색 (샘플 표 + VideoToolbox, FFmpeg 없음)
+/// HIW_NATIVE_FILE=영상: 표·프레임 내용 확인. HIW_BENCH_FILE + HIW_BENCH_NATIVE=0|1: 스텝 측정 (수동)
+final class NativeScrubTests: XCTestCase {
+    private func open(_ path: String, native: Bool) async throws -> SoftFrameSource {
+        let url = URL(fileURLWithPath: path)
+        if !native { return try await SoftFrameSource.make(url: url) }
+        let retime = TimestampRepair.step(for: url) != nil
+        return try await SoftFrameSource.makeNative(url: url, retime: retime)
+    }
+
+    private func wait(_ s: SoftFrameSource, _ i: Int, dir: Int, timeout: Double = 5) async -> Double {
+        let t0 = Perf.now()
+        s.request(i, dir: dir)
+        while Perf.now() - t0 < timeout {
+            if s.frame(i, wait: false) != nil { return Perf.now() - t0 }
+            try? await Task.sleep(nanoseconds: 500_000)
+        }
+        return 99
+    }
+
+    private static func luma(_ pb: CVPixelBuffer) -> [Double] {
+        CVPixelBufferLockBaseAddress(pb, .readOnly); defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        let w = CVPixelBufferGetWidthOfPlane(pb, 0), h = CVPixelBufferGetHeightOfPlane(pb, 0), rb = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
+        let p = CVPixelBufferGetBaseAddressOfPlane(pb, 0)!.assumingMemoryBound(to: UInt8.self)
+        var out: [Double] = []
+        for y in stride(from: h / 16, to: h, by: h / 8) { for x in stride(from: w / 16, to: w, by: w / 8) { out.append(Double(p[y * rb + x])) } }
+        return out
+    }
+
+    /// 네이티브 프레임이 FFmpeg (소프트웨어, 보정 포함) 의 같은 번호 프레임과 같은 그림인가. 시각·키프레임 색인도 같은가
+    func testNativeMatchesFFmpeg() async throws {
+        guard let path = ProcessInfo.processInfo.environment["HIW_NATIVE_FILE"] else { throw XCTSkip("HIW_NATIVE_FILE 없음") }
+        let n = try await open(path, native: true)
+        let f = try await open(path, native: false)
+        f.allowHardware = false
+        while !f.indexed { try await Task.sleep(nanoseconds: 50_000_000) }
+        print(String(format: "native frames %d keys %d start %.4f / ffmpeg frames %d keys %d start %.4f",
+                     n.frameCount, n.keyframes.count, n.time(of: 0), f.frameCount, f.keyframes.count, f.time(of: 0)))
+        // 프레임 수는 편집 목록 때문에 다를 수 있다 (네이티브는 AVPlayer 와 같은 영화 시각)
+        let kf = n.keyframes
+        let g = min(3, kf.count - 1)
+        var worst = 0.0, worstAt = 0
+        let lo = n.frameIndex(round: kf[g])
+        for i in stride(from: lo, to: min(lo + 60, n.frameCount), by: 7) {
+            _ = await wait(n, i, dir: 0); _ = await wait(f, f.frameIndex(round: n.time(of: i)), dir: 0)
+            guard let a = n.frame(i, wait: false), let b = f.frame(f.frameIndex(round: n.time(of: i)), wait: false) else { XCTFail("프레임 없음 \(i)"); continue }
+            let la = Self.luma(a), lb = Self.luma(b)
+            var sum = 0.0
+            for (x, y) in zip(la, lb) { sum += abs(x - y) }
+            let d: Double = sum / Double(la.count)
+            if d > worst { worst = d; worstAt = i }
+        }
+        print(String(format: "native vs ffmpeg luma diff worst %.2f at %d", worst, worstAt))
+        XCTAssertLessThan(worst, 6)
+    }
+
+    /// 스텝 측정: 한 장 뒤로 ×30, 한 장 앞으로 ×30, 키프레임 넘어 뒤로 한 장, 빠른 훑기 표시 비율, 화면 스레드 lookup
+    func testScrubSteps() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let path = env["HIW_BENCH_FILE"] else { throw XCTSkip("HIW_BENCH_FILE 없음") }
+        let native = env["HIW_BENCH_NATIVE"] != "0"
+        if env["HIW_BENCH_PROXY"] == "0" { setenv("HIW_PROXY", "0", 1) }
+        let t0 = Perf.now()
+        let s = try await open(path, native: native)
+        let opened = Perf.now() - t0
+        while !s.indexed { try await Task.sleep(nanoseconds: 50_000_000) }
+        Perf.enabled = true; _ = Perf.stats(reset: true)
+        let stop = LockedCounter(), target = LockedCounter()
+        let ui = Thread { while stop.n == 0 { let t = Perf.now(); _ = s.lookup(target.n); Perf.record("bench.uiLookup", Perf.now() - t); Thread.sleep(forTimeInterval: 1.0 / 120) } }
+        ui.qualityOfService = .userInteractive; ui.start()
+        defer { stop.add() }
+        let kf = s.keyframes.map { s.frameIndex(round: $0) }
+        let g = kf.count / 2
+        let k = kf[g], gop = (g + 1 < kf.count ? kf[g + 1] : s.frameCount) - k
+        func med(_ v: [Double]) -> String { let x = v.sorted(); return String(format: "med %.0f / max %.0f ms", x[x.count / 2] * 1000, x.last! * 1000) }
+        var cold: [String] = []
+        for off in [5, gop / 2, gop - 5] where off > 0 && off < gop {
+            target.set(k + off); let w = await wait(s, k + off, dir: 0)
+            cold.append(String(format: "KF+%d %.0fms", off, w * 1000))
+            try await Task.sleep(nanoseconds: 300_000_000)
+        }
+        // 한 장 뒤로 30번 (구간 가운데서)
+        let mid = k + min(gop - 1, 130)
+        target.set(mid); _ = await wait(s, mid, dir: 0)
+        var back: [Double] = []
+        for i in 1...min(30, mid - k) { target.set(mid - i); back.append(await wait(s, mid - i, dir: -1)); try await Task.sleep(nanoseconds: 16_000_000) }
+        var fwd: [Double] = []
+        for i in 1...30 { target.set(mid + i); fwd.append(await wait(s, mid + i, dir: 1)); try await Task.sleep(nanoseconds: 16_000_000) }
+        // 처음 가는 구간에서 키프레임을 거꾸로 넘는다
+        let g2 = min(g + 5, kf.count - 2), k2 = kf[g2]
+        target.set(k2 + 3); _ = await wait(s, k2 + 3, dir: 0)
+        var cross: [Double] = []
+        for i in 1...6 { target.set(k2 + 3 - i); cross.append(await wait(s, k2 + 3 - i, dir: -1)) }
+        // 빠른 훑기: 8ms 마다 6장씩 20번, 끝나고 1.5초 안에 마지막 목표
+        let g3 = min(g + 10, kf.count - 2), st = kf[g3] + 40
+        var hit = 0
+        for j in 0..<20 {
+            let i = st + j * 6; target.set(i); s.request(i, dir: 1)
+            try await Task.sleep(nanoseconds: 8_000_000)
+            if s.frame(i, wait: false) != nil { hit += 1 }
+        }
+        let last = await wait(s, st + 19 * 6, dir: 1, timeout: 1.5)
+        print(String(format: "SCRUB %@ open %.2fs frames %d gop %d | %@ | back-1 %@ | fwd+1 %@ | cross %@ (first %.0fms) | swipe hit %d/20 last %.0fms",
+                     native ? "native" : "ffmpeg", opened, s.frameCount, gop, cold.joined(separator: " "), med(back), med(fwd), med(cross), cross[0] * 1000, hit, last * 1000))
+        print(Perf.summary())
+    }
+}
+
+/// VideoModel 에 붙인 네이티브 탐색: 스텝 지연과 재생 넘기기 (HIW_NATIVE_FILE, 수동)
+@MainActor final class NativeModelTests: XCTestCase {
+    func testStepAndHandoff() async throws {
+        guard let path = ProcessInfo.processInfo.environment["HIW_NATIVE_FILE"] else { throw XCTSkip("HIW_NATIVE_FILE 없음") }
+        UserDefaults.standard.set(false, forKey: "play.autoplay")
+        let m = VideoModel(url: URL(fileURLWithPath: path))
+        defer { m.close() }
+        let t0 = Date()
+        while (m.loading || m.keyframes.count < 6 || m.scanning) && Date().timeIntervalSince(t0) < 20 { try await Task.sleep(nanoseconds: 20_000_000) }
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        func settle(_ want: Int) async -> Double {
+            let s = Date()
+            while m.displayedIdx != want, Date().timeIntervalSince(s) < 5 { try? await Task.sleep(nanoseconds: 1_000_000) }
+            return Date().timeIntervalSince(s) * 1000
+        }
+        m.seek(toKeyframe: 5)
+        try await Task.sleep(nanoseconds: 800_000_000)
+        let base = m.displayedIdx
+        XCTAssertGreaterThan(base, 0)
+        m.step(60); _ = await settle(base + 60)
+        var back: [Double] = []
+        for i in 1...20 { m.step(-1); back.append(await settle(base + 60 - i)) }
+        let sorted = back.sorted()
+        print(String(format: "MODEL back-1 med %.0f max %.0f ms (frame %d)", sorted[sorted.count / 2], sorted.last!, m.displayedIdx))
+        // 재생 넘기기: 보던 프레임 시각에서 AVPlayer 가 이어 재생한다
+        let shownT = Double(m.displayedIdx) * m.debugFrameDur
+        m.toggle()
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        let pt = m.player.currentTime().seconds
+        print(String(format: "MODEL handoff shown≈%.2fs player %.2fs rate %.1f ownMode %d", shownT, pt, m.player.rate, m.ownMode ? 1 : 0))
+        XCTAssertGreaterThan(m.player.rate, 0)
+        XCTAssertEqual(pt, shownT + 1, accuracy: 0.6)
+        m.toggle()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let paused = m.player.currentTime().seconds
+        _ = await settle(max(m.displayedIdx, 0))
+        try await Task.sleep(nanoseconds: 500_000_000)
+        print(String(format: "MODEL pause at %.2fs → native frame %d (%.2fs)", paused, m.displayedIdx, Double(m.displayedIdx) * m.debugFrameDur))
+    }
+}

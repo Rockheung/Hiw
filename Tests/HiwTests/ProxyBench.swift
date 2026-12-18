@@ -66,6 +66,175 @@ final class ProxyBench: XCTestCase {
         print(Perf.summary())
     }
 
+    /// 빠른 스와이프(bullet 아님) 뒤, 가 보지 않은 구간으로 거꾸로 키프레임을 넘는다 (수동 실행).
+    /// 화면처럼 목표가 없으면 목표 구간 키프레임을 대신 찾는다. 메인 스레드 lookup 비용은 bench.lookup.
+    func testSwipeThenColdBackward() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let path = env["HIW_BENCH_FILE"] else { throw XCTSkip("HIW_BENCH_FILE 없음") }
+        setenv("HIW_PROXY", "1", 1)
+        let s = try await SoftFrameSource.make(url: URL(fileURLWithPath: path))
+        s.allowHardware = env["HIW_BENCH_HW"] == "1"
+        while !s.indexed { try await Task.sleep(nanoseconds: 50_000_000) }
+        s.bullet = false
+        let top = Int(env["HIW_BENCH_TOP"] ?? "") ?? 21000, bottom = Int(env["HIW_BENCH_BOTTOM"] ?? "") ?? 20400
+        Perf.enabled = true; _ = Perf.stats(reset: true)
+        let lookups = LockedCounter()
+        // 화면 틱: 목표를 찾고, 없으면 키프레임 (softTick 처럼). 걸린 시간 기록
+        func tick(_ i: Int, dir: Int) -> Bool {
+            let t0 = Perf.now(); let r = s.lookup(i); Perf.record("bench.lookup", Perf.now() - t0); lookups.add()
+            if r != nil { return true }
+            if dir != 0, let key = s.keyframeIndex(of: wanted(i)) { let t1 = Perf.now(); _ = s.lookup(key); Perf.record("bench.lookup", Perf.now() - t1) }
+            return false
+        }
+        func wanted(_ i: Int) -> Int { i }
+        // 화면 스레드 흉내: 120Hz 로 지금 목표를 찾는다 (디코딩 스레드와 잠금을 다투는지)
+        let target = LockedCounter(), stop = LockedCounter()
+        let ui = Thread {
+            while stop.n == 0 {
+                let t0 = Perf.now(); _ = s.lookup(target.n); Perf.record("bench.uiLookup", Perf.now() - t0)
+                Thread.sleep(forTimeInterval: 1.0 / 120)
+            }
+        }
+        ui.qualityOfService = .userInteractive; ui.start()
+        defer { stop.add() }
+        // 1) 빠른 스와이프: 8ms 마다 6 프레임씩 정방향 (보이든 말든 다음 목표로)
+        var i = bottom, skipped = 0
+        while i < top {
+            i = min(i + 6, top); target.set(i); s.request(i, dir: 1)
+            if !tick(i, dir: 1) { skipped += 1 }
+            try await Task.sleep(nanoseconds: 8_000_000)
+        }
+        // 2) 가 보지 않은 앞쪽 구간: bottom 보다 두 구간 앞 키프레임 + 5 로 가서 한 장씩 거꾸로 (앞 구간 키프레임을 넘는다)
+        let kf = s.keyframes
+        let kb = s.keyframes.lastIndex(where: { s.frameIndex(round: $0) <= bottom }) ?? 0
+        guard kb >= 2 else { throw XCTSkip("앞 구간 없음") }
+        let start = s.frameIndex(round: kf[kb - 1]) + 5
+        var waits: [Double] = []
+        var j = start
+        for step in 0..<20 {
+            let d = step == 0 ? 0 : -1
+            if step > 0 { j -= 1 }
+            let t0 = Date()
+            target.set(j); s.request(j, dir: d)
+            while !tick(j, dir: d) {
+                if Date().timeIntervalSince(t0) > 60 { XCTFail("프레임 \(j) 60초"); break }
+                try await Task.sleep(nanoseconds: 4_000_000)
+            }
+            let w = Date().timeIntervalSince(t0); waits.append(w)
+            Perf.record("bench.latency", w)
+            if step == 0 { try await Task.sleep(nanoseconds: UInt64((Double(env["HIW_BENCH_IDLE"] ?? "") ?? 0) * 1e9)) }      // 멈춰 있는 시간
+            if w > 0.05 { print(String(format: "LATE cold idx=%d wait=%.3f exact=%d", j, w, s.lookup(j)?.exact == true ? 1 : 0)) }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        // 3) 다시 앞으로: 처음 구간의 뒤쪽 (멈춰 둔 나머지를 이어서 디코딩하는가)
+        let back = start + (Int(env["HIW_BENCH_FWD"] ?? "") ?? 40)
+        let tf = Date(); target.set(back); s.request(back, dir: 1)
+        while !tick(back, dir: 1) { try await Task.sleep(nanoseconds: 4_000_000) }
+        print(String(format: "BENCH forward-return idx=%d wait=%.3fs", back, Date().timeIntervalSince(tf)))
+        print(String(format: "BENCH swipe: skipped=%d lookups=%d cold max=%.3fs sum=%.2fs", skipped, lookups.n, waits.max() ?? 0, waits.reduce(0, +)))
+        print(Perf.summary())
+    }
+
+    // MARK: 파일 전체 프록시 측정 (수동 실행)
+    static func footprintMB() -> Double {
+        var info = task_vm_info_data_t()
+        var n = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let rc = withUnsafeMutablePointer(to: &info) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(n)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &n) } }
+        return rc == KERN_SUCCESS ? Double(info.phys_footprint) / 1048576 : 0
+    }
+    static func cpuSeconds() -> Double {
+        var u = rusage(); getrusage(RUSAGE_SELF, &u)
+        return Double(u.ru_utime.tv_sec + u.ru_stime.tv_sec) + Double(u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6
+    }
+    static func tierLine(_ s: SoftFrameSource) -> String {
+        s.proxyTiers.enumerated().map { String(format: "t%d=%d(mem %.0fMB disk %.0fMB)", $0.offset, $0.element.count, Double($0.element.memory) / 1048576, Double($0.element.disk) / 1048576) }.joined(separator: " ")
+    }
+
+    /// 열고 손대지 않음: 가장 낮은 단계로 파일 전체를 덮는 데 걸리는 시간, CPU·메모리·파일
+    func testCoverage() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let path = env["HIW_BENCH_FILE"] else { throw XCTSkip("HIW_BENCH_FILE 없음") }
+        setenv("HIW_PROXY", "1", 1)
+        let maxT = Double(env["HIW_BENCH_MAX"] ?? "") ?? 900
+        let t0 = Date(), c0 = Self.cpuSeconds()
+        let s = try await SoftFrameSource.make(url: URL(fileURLWithPath: path))
+        s.allowHardware = env["HIW_BENCH_HW"] != "0"
+        var lastC = c0, lastT = Date()
+        while Date().timeIntervalSince(t0) < maxT {
+            try await Task.sleep(nanoseconds: 5_000_000_000)
+            let c = Self.cpuSeconds(), now = Date()
+            let cores = Double(ProcessInfo.processInfo.activeProcessorCount)
+            let n = s.frameCount, have = s.proxyTiers.first?.count ?? 0
+            print(String(format: "COVER %.0fs t0=%d/%d (%.1f%%) cpu=%.0f%% of all cores, footprint=%.0fMB %@", now.timeIntervalSince(t0), have, n, Double(have) * 100 / Double(max(n, 1)),
+                         (c - lastC) / now.timeIntervalSince(lastT) / cores * 100, Self.footprintMB(), Self.tierLine(s)))
+            lastC = c; lastT = now
+            if s.indexed, have * 100 >= n * 95 { print(String(format: "COVERED480 %.0fs", now.timeIntervalSince(t0))); break }
+        }
+        print(String(format: "COVER avg cpu=%.0f%%", (Self.cpuSeconds() - c0) / Date().timeIntervalSince(t0) / Double(ProcessInfo.processInfo.activeProcessorCount) * 100))
+    }
+
+    /// 열고 N 초 기다린 뒤 (HIW_BENCH_WAIT), 처음 가는 구간을 거꾸로 넘는다. HIW_BENCH_GOP: 넘을 키프레임 (기본 3: 파일 앞쪽), mid 면 가운데
+    func testOpenWaitCold() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let path = env["HIW_BENCH_FILE"] else { throw XCTSkip("HIW_BENCH_FILE 없음") }
+        setenv("HIW_PROXY", "1", 1)
+        let s = try await SoftFrameSource.make(url: URL(fileURLWithPath: path))
+        s.allowHardware = env["HIW_BENCH_HW"] != "0"
+        Perf.enabled = true; _ = Perf.stats(reset: true)
+        let wait = Double(env["HIW_BENCH_WAIT"] ?? "") ?? 0
+        try await Task.sleep(nanoseconds: UInt64(wait * 1e9))
+        while s.keyframes.count < 4 { try await Task.sleep(nanoseconds: 50_000_000) }
+        let kf = s.keyframes
+        let g = env["HIW_BENCH_GOP"] == "mid" ? kf.count / 2 : (Int(env["HIW_BENCH_GOP"] ?? "") ?? 3)
+        let start = s.frameIndex(round: kf[g]) + 5
+        let stop = LockedCounter(), target = LockedCounter(); target.set(start)
+        let ui = Thread { while stop.n == 0 { let t = Perf.now(); _ = s.lookup(target.n); Perf.record("bench.uiLookup", Perf.now() - t); Thread.sleep(forTimeInterval: 1.0 / 120) } }
+        ui.qualityOfService = .userInteractive; ui.start()
+        defer { stop.add() }
+        var j = start, worst = 0.0, worstIdx = 0
+        for step in 0..<12 {
+            let d = step == 0 ? 0 : -1
+            if step > 0 { j -= 1 }
+            target.set(j)
+            let t0 = Date(); s.request(j, dir: d)
+            while s.lookup(j) == nil { try await Task.sleep(nanoseconds: 2_000_000) }
+            let w = Date().timeIntervalSince(t0)
+            if step > 0, w > worst { worst = w; worstIdx = j }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        print(String(format: "OPENWAIT wait=%.0fs gop=%d cross worst=%.3fs at %d exact=%d %@", wait, g, worst, worstIdx, s.lookup(worstIdx)?.exact == true ? 1 : 0, Self.tierLine(s)))
+        print(Perf.summary())
+    }
+
+    /// 열자마자 빠르게 훑는다 (정방향, 8ms 마다 6장, HIW_BENCH_SPAN 장). 목표가 바로 나온 비율·화면 스레드 lookup
+    func testOpenAndSwipe() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let path = env["HIW_BENCH_FILE"] else { throw XCTSkip("HIW_BENCH_FILE 없음") }
+        setenv("HIW_PROXY", "1", 1)
+        let s = try await SoftFrameSource.make(url: URL(fileURLWithPath: path))
+        s.allowHardware = env["HIW_BENCH_HW"] != "0"
+        Perf.enabled = true; _ = Perf.stats(reset: true)
+        let span = Int(env["HIW_BENCH_SPAN"] ?? "") ?? 6000
+        let stop = LockedCounter(), target = LockedCounter()
+        let ui = Thread { while stop.n == 0 { let t = Perf.now(); _ = s.lookup(target.n); Perf.record("bench.uiLookup", Perf.now() - t); Thread.sleep(forTimeInterval: 1.0 / 120) } }
+        ui.qualityOfService = .userInteractive; ui.start()
+        defer { stop.add() }
+        var i = 0, hit = 0, steps = 0, back = 0, backHit = 0
+        while i < span {
+            i += 6; target.set(i); s.request(i, dir: 1); steps += 1
+            try await Task.sleep(nanoseconds: 8_000_000)
+            if s.lookup(i) != nil { hit += 1 }
+        }
+        // 이어서 거꾸로 (같은 속도)
+        while i > 0 {
+            i -= 6; target.set(i); s.request(i, dir: -1); back += 1
+            try await Task.sleep(nanoseconds: 8_000_000)
+            if s.lookup(i) != nil { backHit += 1 }
+        }
+        print(String(format: "SWIPE fwd hit %d/%d back hit %d/%d %@", hit, steps, backHit, back, Self.tierLine(s)))
+        print(Perf.summary())
+    }
+
     /// 프록시에서 풀어 보여 주던 프레임이 refine 뒤 원본으로 바뀌는가
     func testRefineReplacesProxyFrame() async throws {
         guard let path = ProcessInfo.processInfo.environment["HIW_BENCH_FILE"] else { throw XCTSkip("HIW_BENCH_FILE 없음") }
@@ -94,6 +263,44 @@ final class ProxyBench: XCTestCase {
         while s.lookup(target)?.exact != true, Date().timeIntervalSince(t0) < 60 { try await Task.sleep(nanoseconds: 10_000_000) }
         XCTAssertEqual(s.lookup(target)?.exact, true)
         print(String(format: "REFINE frame %d 원본까지 %.2fs", target, Date().timeIntervalSince(t0)))
+    }
+
+    /// 긴 변 480/960/1600 프록시 한 장 크기 (형식별)와 파일 전체로 환산한 용량
+    func testTierSizes() throws {
+        guard let path = ProcessInfo.processInfo.environment["HIW_BENCH_FILE"] else { throw XCTSkip("HIW_BENCH_FILE 없음") }
+        let reader = try SoftwareVideoReader(url: URL(fileURLWithPath: path), maxWidth: SoftFrameSource.maxWidth)
+        let dur = reader.source.duration ?? 0
+        var frames: [CVPixelBuffer] = []
+        for pos in [0.1, 0.3, 0.5, 0.7, 0.9] {      // 여러 곳에서 20장씩
+            var n = 0
+            reader.decode(from: reader.source.startTime + dur * pos) { _, f in
+                if let pb = reader.scaler.convert(f) { frames.append(pb) }; n += 1; return n < 20
+            }
+        }
+        let w0 = CVPixelBufferGetWidth(frames[0]), h0 = CVPixelBufferGetHeight(frames[0])
+        var vt: VTPixelTransferSession?; VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &vt)
+        let fps = 60.0, total = dur * fps
+        print(String(format: "TIER src %dx%d dur=%.1fs frames≈%.0f", w0, h0, dur, total))
+        for edge in [480, 960, 1600, max(w0, h0)] {
+            let sc = Double(edge) / Double(max(w0, h0))
+            let w = Int((Double(w0) * sc / 2).rounded()) * 2, h = Int((Double(h0) * sc / 2).rounded()) * 2
+            let scaled: [CVPixelBuffer] = frames.map { src in
+                var o: CVPixelBuffer?
+                CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, [kCVPixelBufferIOSurfacePropertiesKey as String: [:]] as CFDictionary, &o)
+                VTPixelTransferSessionTransferImage(vt!, from: src, to: o!); return o!
+            }
+            for codec in IntraProxy.Codec.allCases {
+                guard let p = IntraProxy(width: w, height: h, budget: 1 << 33, prefer: codec) else { print("TIER \(codec) 없음"); continue }
+                let t0 = Date()
+                for (i, pb) in scaled.enumerated() { p.add(i, pb); if i % 40 == 39 { p.flush() } }
+                p.flush()
+                let enc = Date().timeIntervalSince(t0) / Double(scaled.count)
+                _ = p.image(0); let t1 = Date(); for i in 1..<p.count { _ = p.image(i) }
+                let dec = Date().timeIntervalSince(t1) / Double(max(p.count - 1, 1))
+                let per = Double(p.usedBytes) / Double(max(p.count, 1))
+                print(String(format: "TIER %4d %@ %dx%d: %.1f KB/장, 압축 %.2fms 해제 %.2fms, 전체 %.2f GB (n=%d)", edge, codec.rawValue, w, h, per / 1024, enc * 1000, dec * 1000, per * total / 1e9, p.count))
+            }
+        }
     }
 
     /// 실제 디코딩한 프레임으로 형식별 압축·해제 시간과 크기
@@ -183,7 +390,8 @@ final class ProxyBench: XCTestCase {
     /// 디코딩만 / 디코딩+축소 변환 속도 (프레임/초)
     func testDecodeSpeed() throws {
         guard let path = ProcessInfo.processInfo.environment["HIW_BENCH_FILE"] else { throw XCTSkip("HIW_BENCH_FILE 없음") }
-        let reader = try SoftwareVideoReader(url: URL(fileURLWithPath: path), maxWidth: SoftFrameSource.maxWidth)
+        let reader = try SoftwareVideoReader(url: URL(fileURLWithPath: path), maxWidth: SoftFrameSource.maxWidth,
+                                             hardware: ProcessInfo.processInfo.environment["HIW_BENCH_HWACCEL"] == "1")      // 시간표 보정 파일만 하드웨어
         let start = reader.source.startTime + 60
         var n = 0
         var t0 = Date()
@@ -192,10 +400,17 @@ final class ProxyBench: XCTestCase {
         n = 0; t0 = Date()
         var w = 0, h = 0
         reader.decode(from: start) { _, f in
-            if let pb = reader.scaler.convert(f) { w = CVPixelBufferGetWidth(pb); h = CVPixelBufferGetHeight(pb) }
+            if let pb = reader.image(f) { w = CVPixelBufferGetWidth(pb); h = CVPixelBufferGetHeight(pb) }
             n += 1; return n < 120
         }
         let both = Double(n) / Date().timeIntervalSince(t0)
         print(String(format: "SPEED decode %.1f fps, decode+convert(%dx%d) %.1f fps", dec, w, h, both))
     }
+}
+
+final class LockedCounter: @unchecked Sendable {
+    private let l = NSLock(); private var v = 0
+    func add() { l.lock(); v += 1; l.unlock() }
+    func set(_ x: Int) { l.lock(); v = x; l.unlock() }
+    var n: Int { l.lock(); defer { l.unlock() }; return v }
 }

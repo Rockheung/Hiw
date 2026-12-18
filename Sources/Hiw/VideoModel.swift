@@ -16,7 +16,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
 
 @MainActor final class VideoModel: ObservableObject {
     let url: URL
-    let asset: AVURLAsset
+    private(set) var asset: AVAsset      // 시간표 보정 파일이면 참조 영상 (RetimeMovie)
     let player: AVPlayer
     let output: AVPlayerItemVideoOutput
     let display = FrameDisplay()
@@ -106,21 +106,26 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     private var refineTimer: Timer?
     private var wanted = -1            // 가장 최근에 요청한 프레임
     private var dir = 0                // 최근 스와이프/이동 방향
-    private var soft: SoftFrameSource?        // AVFoundation 이 못 여는 영상용 ffmpeg 소프트웨어 디코더
+    private var soft: SoftFrameSource?        // AVFoundation 이 못 여는 영상용 ffmpeg 소프트웨어 디코더, 또는 네이티브 탐색용 (native)
+    /// soft 가 네이티브 탐색용 (AVFoundation H.264/HEVC): 탐색·스텝·대기 프레임은 soft (VideoToolbox), 재생·소리는 AVPlayer
+    private var native = false
+    private var handoff = 0          // 네이티브 → AVPlayer 넘기기 표 (넘기는 사이 다른 조작이 오면 취소)
+    /// 시험 비교용: HIW_NATIVE=0 이면 AVFoundation 파일도 AVPlayer 정확 탐색으로
+    static var nativeScrub: Bool { ProcessInfo.processInfo.environment["HIW_NATIVE"] != "0" }
     private var playTimer: Timer?
     private var endObserver: NSObjectProtocol?
     private var foreign = false            // AVFoundation 이 컨테이너를 못 여는 파일 (webm/mkv…)
     private var audio: FFAudioPlayer?      // 소프트 경로의 소리·시계 (AVFoundation 경로는 player)
-    private var isPlaying: Bool { soft != nil ? audio?.isPlaying == true : player.timeControlStatus != .paused }
+    private var isPlaying: Bool { soft != nil && !native ? audio?.isPlaying == true : player.timeControlStatus != .paused }
     private var autoplay = UserDefaults.standard.object(forKey: "play.autoplay") as? Bool ?? true      // 열면 자동 재생 — 사용자가 먼저 조작하면 취소
     private var closed = false
 
     /// 준비가 되면 재생 시작. ffmpeg 경로는 앞부분(약 1초)이 디코딩될 때까지 기다린다.
     private func autoPlay() async {
-        if let soft {
+        if let soft, !native {
             let ahead = min(Int(1 / soft.frameDur), soft.frameCount - 1)
             for _ in 0..<300 where autoplay && !closed {          // 최대 30초
-                if soft.frame(ahead) != nil { break }
+                if soft.frame(ahead, wait: false) != nil { break }
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
         }
@@ -131,7 +136,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
 
     /// 화면을 떠날 때: 대기 중인 자동 재생을 취소하고 소리를 멈춘다.
     func close() { closed = true; stillTimer?.invalidate(); scanTask?.cancel(); soft?.stopIndexing(); gestureTimer?.invalidate(); gestureTimer = nil; gestureResume = false; pausePlayback(); stopPlayTimer() }
-    private func pausePlayback() { player.pause(); audio?.pause(); clock.playing = false }
+    private func pausePlayback() { handoff += 1; player.pause(); audio?.pause(); clock.playing = false }
     private var poller: Timer?
     private var pollDeadline = Date.distantPast
 
@@ -153,17 +158,18 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         // AVFoundation 재생 중의 위치 갱신 (소프트 경로는 playTick 에서)
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 20), queue: .main) { [weak self] t in
             MainActor.assumeIsolated {
-                guard let self, self.soft == nil else { return }
+                guard let self, self.soft == nil || self.native else { return }
                 self.clock.playing = self.player.timeControlStatus != .paused
                 if self.clock.playing, !self.ownMode { self.updateShown(seconds: t.seconds) }
             }
         }
         Task {
             var useSoft = false
+            var retimed = false          // 시간표 보정 파일 (B 프레임인데 pts == dts)
             var skipped = false          // 인덱스가 없어 분석을 건너뜀
             // AVFoundation 은 조각난 mp4 를 열 때 조각 색인을 끝까지 훑는다 (네트워크 저장소에서는 수십 초~수 분).
             // 1.5초 안에 못 열면 기다리지 않고 FFmpeg 경로로 (FFmpeg 도 느리면 색인 없이 빠르게 연다).
-            let asset = self.asset
+            var asset = self.asset
             let tracks = await withTimeout(SoftFrameSource.quickOpen) { try? await asset.loadTracks(withMediaType: .video) }
             trace("tracks \(tracks == nil ? "timeout" : "ok")")
             if tracks == nil {
@@ -187,6 +193,28 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                     }
                     undecodable = true; useSoft = true
                     problem = "이 Mac 은 이 영상의 코덱(\(codec))을 디코딩하지 못해 재생·프레임 표시가 불가능합니다"
+                }
+                // B 프레임인데 ctts 가 없는 H.264/HEVC (pts == dts): AVFoundation 은 디코딩 순서로 보여 줘 떨린다 → FFmpeg 경로로 열고 시각을 다시 매긴다
+                if !useSoft, let fd = (try? await tr.load(.formatDescriptions))?.first,
+                   [kCMVideoCodecType_H264, kCMVideoCodecType_HEVC].contains(CMFormatDescriptionGetMediaSubType(fd)) {
+                    let url = self.url
+                    if await Task.detached(operation: { TimestampRepair.step(for: url) != nil }).value {
+                        // 네이티브: 표시 순서로 다시 짠 참조 영상(원본 바이트를 가리킨다)을 AVPlayer 로 — 하드웨어 디코딩·재생·탐색 그대로.
+                        // 만들지 못하면 (POC 종류 등) FFmpeg 경로에서 시각을 다시 매긴다
+                        let built = await Task.detached { () -> UncheckedBox<AVMutableMovie>? in
+                            (try? await RetimeMovie.build(url: url)).map(UncheckedBox.init)
+                        }.value
+                        retimed = true
+                        if let movie = built?.value {
+                            asset = movie; self.asset = movie
+                            let item = AVPlayerItem(asset: movie)
+                            player.currentItem?.remove(output); item.add(output)
+                            player.replaceCurrentItem(with: item); observeEnd(item)
+                            trace("retime: 참조 영상으로 AVPlayer")
+                        } else {
+                            useSoft = true; trace("retime: B 프레임인데 pts == dts → 소프트 경로")
+                        }
+                    }
                 }
             } else {
                 // AVFoundation 이 컨테이너 자체를 못 연다 (webm, mkv 등) → 전부 ffmpeg 로
@@ -223,6 +251,8 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             }
             loading = false
             if skipped || undecodable || slowOpen { return }
+            // 탐색용 네이티브 공급자는 뒤에서 (표 만들기 0.05~0.5초): 재생은 기다리지 않는다. 그 전까지는 AVPlayer 정확 탐색
+            if Self.nativeScrub { Task { [weak self] in _ = await self?.startNative(retime: retimed) } }
             // 재생은 AVPlayer 가 하므로 키프레임을 기다리지 않는다. 색인은 뒤에서 모으며 조금씩 반영.
             scanning = true
             scanTask = Task { [weak self, asset] in
@@ -240,7 +270,35 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         }
     }
 
+    /// AVFoundation 이 여는 H.264/HEVC: 탐색용 네이티브 프레임 공급자를 붙인다 (샘플 표 + VideoToolbox). 재생은 AVPlayer 그대로.
+    /// 실측 (4K H.264, GOP 250): AVPlayer 정확 탐색은 한 장 뒤로 매번 약 180ms (키프레임부터 다시), 네이티브는 구간 캐시라 0ms.
+    /// 짧은 GOP(15)도 AVPlayer 14ms → 0~2ms 라 GOP 길이와 무관하게 쓴다. 만들지 못하면 AVPlayer 탐색으로.
+    private func startNative(retime: Bool) async -> Bool {
+        guard let tracks = try? await asset.loadTracks(withMediaType: .video), let tr = tracks.first,
+              let fd = (try? await tr.load(.formatDescriptions))?.first,
+              [kCMVideoCodecType_H264, kCMVideoCodecType_HEVC].contains(CMFormatDescriptionGetMediaSubType(fd)) else { return false }
+        let url = self.url
+        guard let box = await Task.detached(operation: { () -> UncheckedBox<SoftFrameSource>? in
+            (try? await SoftFrameSource.makeNative(url: url, retime: retime)).map(UncheckedBox.init)
+        }).value, !closed else { trace("native: 못 만듦 → AVPlayer 탐색"); return false }
+        let sfs = box.value
+        scanTask?.cancel(); scanning = false      // 키프레임은 샘플 표에 다 있다
+        sfs.onFrames = { [weak self] in DispatchQueue.main.async { self?.softTick() } }
+        // 지금까지 AVPlayer 격자로 그린 프레임 번호는 버린다 (격자가 바뀐다)
+        poller?.invalidate(); poller = nil; pending = nil
+        let at = currentSeconds()
+        soft = sfs; native = true
+        frameDur = sfs.frameDur
+        displayedIdx = -1; lastFrame = -1
+        if wanted >= 0 { wanted = sfs.index(at: at) }
+        softIndexed()
+        trace("native scrub: frames=\(sfs.frameCount) keys=\(sfs.keyframes.count)")
+        if !isPlaying, wanted >= 0 { present(wanted, dir: 0) }
+        return true
+    }
+
     private func setKeyframes(_ times: [CMTime]) {
+        guard !native else { return }      // 네이티브 탐색: 키프레임은 샘플 표에서
         guard times.count >= keyframes.count, !closed else { return }
         if keyframes.isEmpty { origin = (times.first?.seconds ?? 0).truncatingRemainder(dividingBy: frameDur) }
         keyframes = times; trace("kf avf \(times.count)")
@@ -305,7 +363,10 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     private func present(_ i0: Int, dir d: Int) {
         let i = min(max(i0, 0), maxIdx)
         pausePlayback()
-        if i != wanted { requestedAt = Perf.now() }
+        if i != wanted {
+            if Perf.enabled, wanted >= 0, displayedIdx != wanted { Perf.record("req.skipped", 0) }      // 보이기 전에 다음 목표로 바뀐 요청 (개수만)
+            requestedAt = Perf.now()
+        }
         wanted = i; dir = d
         if let soft {                    // 소프트 경로: 조작 중에는 재생(소리)을 멈추고 캐시된 프레임만 그린다
             stopPlayTimer()
@@ -394,6 +455,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     // MARK: 소프트웨어 디코딩 경로
     /// 정지/스크럽 중: 요청한 프레임이 캐시에 있으면 그린다. 없으면 이전 프레임 유지(디코딩이 끝나면 다시 호출됨).
     private var requestedAt = 0.0          // 지금 목표를 요청한 시각 (측정용)
+    private var standInAt = 0.0            // 키프레임을 대신 띄운 시각 (측정용, 0 = 없음)
     private func softTick() {
         guard let soft, wanted >= 0, !isPlaying, !(wanted == displayedIdx && displayedExact) else { return }
         defer { markStandIn() }
@@ -401,6 +463,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             if wanted == displayedIdx, !exact { return }      // 같은 프록시 프레임: 원본을 기다린다
             Perf.measure("main.show") { display.show(pb) }
             if wanted != displayedIdx { Perf.record(exact ? "latency.exact" : "latency.proxy", Perf.now() - requestedAt) }      // 요청 → 목표 프레임 표시
+            if standInAt > 0 { Perf.record("standin.wait", Perf.now() - standInAt); standInAt = 0 }      // 키프레임 대기 → 목표 프레임
             displayedIdx = wanted; displayedExact = exact; ownMode = true
             standInProxied = !exact
             updateShown(seconds: soft.time(of: wanted))
@@ -408,9 +471,13 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         // 목표 프레임이 아직이면: 빠른 스와이프(bullet time 아님)에서는 목표 구간의 키프레임을 띄워 두고 기다린다.
         // 목표는 그대로 (디코딩은 계속 목표를 향한다). 키프레임은 구간 디코딩이 가장 먼저 내놓는 프레임이라 바로 나온다.
         // 다른 중간 프레임은 띄우지 않는다. bullet time 에서는 키프레임이 멀어 띄우지 않고 지금 프레임을 둔다.
-        else if dir != 0, !bulletTime, let key = soft.keyframeIndex(of: wanted), key != displayedIdx, let (pb, _) = soft.lookup(key) {
+        // 거꾸로 갈 때는 띄우지 않는다: 목표 구간의 키프레임은 목표보다 앞이라 화면이 뒤로 튀었다가 목표에서 다시 앞으로 튄다.
+        // 마지막으로 그린 목표 프레임을 그대로 둔다. 정방향이라도 키프레임이 지금 그린 프레임보다 앞이면(같은 구간 안) 띄우지 않는다:
+        // 대신 띄우는 프레임은 스와이프 반대 방향으로 움직이지 않는다.
+        else if dir > 0, !bulletTime, let key = soft.keyframeIndex(of: wanted), key > displayedIdx, let (pb, _) = soft.lookup(key) {
             display.show(pb)
             displayedIdx = key; displayedExact = false; ownMode = true; standInProxied = false
+            if Perf.enabled, standInAt == 0 { standInAt = Perf.now(); Perf.record("standin.shown", 0) }
             updateShown(seconds: soft.time(of: wanted))      // 탐색 바·시간은 목표(손가락 위치)에 둔다: 대기 프레임으로 튀지 않게
         }
     }
@@ -461,14 +528,14 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         let i = min(max(idx(at: t), 0), maxIdx)
         wanted = i
         soft.request(i, dir: 1, playing: true)
-        if i != displayedIdx, let pb = soft.frame(i) {
+        if i != displayedIdx, let pb = soft.frame(i, wait: false) {
             display.show(pb); displayedIdx = i; displayedExact = true; ownMode = true      // 재생 중에는 원본으로 바꾸지 않는다
             updateShown(seconds: soft.time(of: i))
         }
         if standIn || refineTimer != nil { markStandIn() }
     }
     func thumb(at t: CMTime) async -> NSImage? {
-        if let soft { return await soft.thumbnail(at: t.seconds) }
+        if let soft, !native { return await soft.thumbnail(at: t.seconds) }
         return await Keyframes.thumb(url: url, asset: asset, at: t)
     }
 
@@ -491,6 +558,22 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         }
         if player.timeControlStatus == .paused {
             poller?.invalidate(); poller = nil     // 남은 탐색 폴링이 재생 화면을 덮지 않게
+            if native, let soft, ownMode, wanted >= 0 {
+                // 네이티브로 그리던 프레임에서 재생: AVPlayer 를 그 프레임으로 옮긴 뒤 넘긴다 (옮기는 동안은 그리던 프레임을 그대로)
+                let i = wanted >= soft.frameCount - 1 ? 0 : wanted
+                let t = CMTime(seconds: soft.time(of: i) + frameDur * 0.25, preferredTimescale: 600_000)
+                current = -1; clock.playing = true; trace("play avf from native \(i)")
+                handoff += 1
+                let ticket = handoff
+                player.seek(to: t, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] done in
+                    Task { @MainActor in
+                        guard let self, done, self.handoff == ticket, !self.closed else { return }
+                        self.ownMode = false
+                        self.player.play(); self.clock.playing = true
+                    }
+                }
+                return
+            }
             ownMode = false            // 재생 중에는 AVPlayerView
             player.play(); clock.playing = true; trace("play avf")
         } else {
@@ -616,3 +699,6 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         bulletTime = false; clock.bulletTime = false; soft?.bullet = false; mediaRate = 0; belowSince = nil
     }
 }
+
+/// 보내도 되는 것을 아는 값 (만든 뒤 한 스레드에서만 쓴다)
+struct UncheckedBox<T>: @unchecked Sendable { let value: T }

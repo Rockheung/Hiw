@@ -87,7 +87,7 @@ final class SoftPreviewHost: NSView {
                 let wait = (pts - base!) - Date().timeIntervalSince(began)
                 if wait < -0.1, late < 5 { late += 1; return true }       // 늦으면 축소를 건너뛰고 따라잡는다
                 late = 0
-                if let pb = reader.scaler.convert(f) {
+                if let pb = reader.image(f) {
                     if wait > 0 { Thread.sleep(forTimeInterval: min(wait, 1)) }
                     got += 1
                     DispatchQueue.main.async { [weak self] in self?.display.show(pb); self?.frames += 1 }
