@@ -138,7 +138,7 @@ struct ContentView: View {
         if searching && !searchFocused { searchFocused = true; return }
         searching.toggle()
         if searching { DispatchQueue.main.async { searchFocused = true } }
-        else { searchText = ""; searchTask?.cancel(); filter.query = "" }
+        else { searchText = ""; searchTask?.cancel(); filter.query = ""; searchFocused = false; NSApp.keyWindow?.makeFirstResponder(nil) }
     }
 
     /// 그리드 아래 검색 입력: 입력마다 0.25초 디바운스로 이름 필터
