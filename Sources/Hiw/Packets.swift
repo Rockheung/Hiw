@@ -146,7 +146,8 @@ final class SoftwareVideoDecoder {
     private static let tbDen: Int32 = 1_000_000
 
     /// threads: 디코딩 스레드 수 (0 = 코어 수만큼)
-    init(_ info: VideoStreamInfo, threads: Int = 0) throws {
+    /// hardware: FFmpeg 의 VideoToolbox 가속 (디코더의 순서 맞춤·참조 관리는 FFmpeg, 픽셀 디코딩은 하드웨어). 프레임은 CVPixelBuffer (data[3])
+    init(_ info: VideoStreamInfo, threads: Int = 0, hardware: Bool = false) throws {
         let id: AVCodecID
         switch info.codec {
         case .h264: id = AV_CODEC_ID_H264
@@ -178,6 +179,10 @@ final class SoftwareVideoDecoder {
         }
         c.pointee.thread_count = Int32(threads)
         c.pointee.pkt_timebase = AVRational(num: 1, den: Self.tbDen)
+        if hardware {
+            var dev: UnsafeMutablePointer<AVBufferRef>?
+            if av_hwdevice_ctx_create(&dev, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, nil, nil, 0) >= 0 { c.pointee.hw_device_ctx = dev }
+        }
         let rc = avcodec_open2(c, codec, nil)
         guard rc >= 0 else { throw FFError("디코더를 열지 못했습니다", rc) }
     }
@@ -261,11 +266,26 @@ final class SoftwareVideoReader {
     let decoder: SoftwareVideoDecoder
     let scaler: FFScaler
 
-    init(url: URL, maxWidth: Int, openTimeout: Double? = FFDeadline.seconds, threads: Int = 0) throws {
+    /// hardware: 시간표 보정 파일이면 FFmpeg 의 VideoToolbox 가속으로 디코딩한다 (FFmpeg 이 표시 순서로 내보내므로 보정이 그대로 맞다).
+    /// 보정 파일은 직접 VideoToolbox 경로(HWVideoReader)를 못 쓰므로 (컨테이너 시각대로 내보낸다) 대신 이것으로 하드웨어를 쓴다.
+    init(url: URL, maxWidth: Int, openTimeout: Double? = FFDeadline.seconds, threads: Int = 0, hardware: Bool = false) throws {
         source = try openVideoSource(url, timeout: openTimeout)
-        decoder = try SoftwareVideoDecoder(source.info, threads: threads)
-        scaler = FFScaler(sourceWidth: source.info.width, sourceHeight: source.info.height, rotation: source.info.rotation, maxWidth: maxWidth)
         retime = TimestampRepair.step(for: url, using: source)
+        let hw = hardware && retime != nil && HWVideoReader.enabled && GPUScaler.shared.available
+        decoder = try SoftwareVideoDecoder(source.info, threads: threads, hardware: hw)
+        scaler = FFScaler(sourceWidth: source.info.width, sourceHeight: source.info.height, rotation: source.info.rotation, maxWidth: maxWidth)
+    }
+    /// 디코딩한 프레임 → 출력 크기·회전의 NV12. 하드웨어 프레임(VideoToolbox)은 GPU 로 줄이고, 아니면 swscale
+    func image(_ f: UnsafeMutablePointer<AVFrame>) -> CVPixelBuffer? {
+        if f.pointee.format == AV_PIX_FMT_VIDEOTOOLBOX.rawValue, let raw = f.pointee.data.3 {
+            let pb = Unmanaged<CVPixelBuffer>.fromOpaque(raw).takeUnretainedValue()
+            let done = DispatchSemaphore(value: 0)
+            nonisolated(unsafe) var out: CVPixelBuffer?
+            GPUScaler.shared.scale(pb, width: scaler.width, height: scaler.height) { out = $0; done.signal() }
+            done.wait()
+            return out.map { scaler.rotate($0) }
+        }
+        return scaler.convert(f)
     }
     /// 시간표 보정 (TimestampRepair): 프레임 간격. 있으면 디코더가 내보내는 순서대로 키프레임 시각부터 이 간격으로 시각을 매긴다
     let retime: Double?
@@ -318,7 +338,7 @@ final class SoftwareVideoReader {
     /// t 이후 첫 프레임 하나
     func frame(at t: Double) -> CVPixelBuffer? {
         var r: CVPixelBuffer?
-        decode(from: t) { _, f in r = scaler.convert(f); return false }
+        decode(from: t) { _, f in r = image(f); return false }
         return r
     }
 }

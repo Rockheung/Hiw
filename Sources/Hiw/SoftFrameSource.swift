@@ -41,6 +41,7 @@ final class SoftFrameSource: @unchecked Sendable {
         var rank = 0                // 미리 채우는 순서 (backgroundPlan 의 순서)
         var partial = false         // 미리 채우던 중 넘겨받음: 앞부분은 프록시에만 있을 수 있다
         var tiers: Set<Int>? = nil   // 미리 채우기: 채울 프록시 단계 (nil = 모두)
+        var accel = false           // 시간표 보정 파일의 미리 채우기를 FFmpeg VideoToolbox 가속으로 (CPU 를 거의 안 쓴다)
         var paused = false          // 디코딩을 잠시 멈춤 (디코더 상태·받은 프레임은 그대로, 풀리면 이어서): 앞 구간에 CPU 를 넘길 때
     }
     private let lock = UnfairLock()      // 화면 스레드가 기다리면 쥐고 있는 (낮은 우선순위) 디코딩 스레드의 우선순위를 올린다 (NSLock 은 안 함)
@@ -69,6 +70,7 @@ final class SoftFrameSource: @unchecked Sendable {
     /// lock 안에서: 화면 쪽 디코딩이 넣을 단계
     private var foregroundTiers: Set<Int>? { firstPass ? proxy.map { [0, $0.tiers.count - 1] } : nil }
     private var fillTries: [Int: Int] = [:]      // 구간별 미리 채우기 시도 (다 못 채우는 구간을 끝없이 다시 디코딩하지 않게)
+    private var accelIdle: [SoftwareVideoReader] = []   // 보정 파일 미리 채우기 (VideoToolbox 가속)
     private var bgIdle: [SoftwareVideoReader] = []      // 미리 채우기 전용 (스레드를 코어의 7할로)
     /// 미리 채우기 소프트웨어 디코더의 스레드 수: 코어의 5할
     static let fillThreads = max(1, ProcessInfo.processInfo.activeProcessorCount * 5 / 10)      // 압축·파일 쓰기 몫을 남겨 전체 7할 안으로
@@ -509,7 +511,7 @@ final class SoftFrameSource: @unchecked Sendable {
     static let aheadBeforeHold = 15
     private var hwUsable: Bool { !hwBroken && allowHardware }
     /// lock 안에서
-    private func free(_ hw: Bool) -> Bool { hw ? hwUsable && hwBusy == 0 : swBusy < Self.maxSoftware }
+    private func free(_ hw: Bool) -> Bool { hw ? hwUsable && hwBusy == 0 : swBusy < Self.maxSoftware + (retimed ? 1 : 0) }      // 보정 파일: 가속 미리 채우기 몫 하나 더
     /// lock 안에서: 자리를 잡고 디코딩 시작
     private func start(_ k: Int, _ g: GOP, hw: Bool) {
         if hw { hwBusy += 1 } else { swBusy += 1 }
@@ -538,7 +540,7 @@ final class SoftFrameSource: @unchecked Sendable {
         let foreground = gops.values.contains { !$0.background && !$0.cancelled && !$0.done && ($0.waiting || !$0.engines.isEmpty) }
         // 하드웨어 엔진은 따로라 미리 채우기가 계속 돈다 (놀리지 않는다). 소프트웨어(CPU)만 화면 쪽 일에 바로 내준다.
         if foreground {
-            for g in gops.values where g.background && !g.waiting && !g.cancelled && !g.done && g.engines.contains(false) { g.cancelled = true }
+            for g in gops.values where g.background && !g.waiting && !g.cancelled && !g.done && g.engines.contains(false) && !g.accel { g.cancelled = true }
         }
         let hwFaster = swFPS == 0 || hwFPS >= swFPS
         // CPU 디코딩: 지금 볼 구간이 다 디코딩되기 전에는 다른 구간을 소프트웨어로 같이 돌리지 않는다.
@@ -555,14 +557,16 @@ final class SoftFrameSource: @unchecked Sendable {
         let lead = lastRequest.map { r in r.1 < 0 || cur?.frames[r.0 + Self.aheadBeforeHold] != nil } ?? false
         let hold = targetShown && lead && (prevG.map { !$0.done && !$0.cancelled && !$0.background } ?? false)
         for g in gops.values { g.paused = hold && g === cur }
-        let bgSoft = gops.values.filter { $0.background && $0.engines.contains(false) }.count
+        var bgSoft = gops.values.filter { $0.background && $0.engines.contains(false) && !$0.accel }.count
+        var accelBusy = gops.values.filter { $0.accel && !$0.engines.isEmpty }.count
         let curPending = !targetShown && cur.map { c in
             !c.done && !c.cancelled && (c.engines.contains(false) || (c.waiting && !(hwFaster && hwUsable)))
         } ?? false
         for (k, g) in order {
             if g.background {      // 미리 채우기: 하드웨어는 늘, 소프트웨어는 화면 쪽 일이 없을 때 한 구간만
                 if hwUsable, free(true), !(foreground && hwFaster) { start(k, g, hw: true) }
-                else if !foreground, bgSoft == 0, free(false) { start(k, g, hw: false) }
+                else if retimed, accelBusy == 0, free(false) { g.accel = true; start(k, g, hw: false); accelBusy += 1 }      // 보정 파일: 가속 몫 하나는 늘 (CPU 를 다투지 않는다)
+                else if !foreground, bgSoft == 0, free(false) { start(k, g, hw: false); bgSoft += 1 }
                 continue
             }
             let swOK = !curPending || k == current
@@ -677,13 +681,17 @@ final class SoftFrameSource: @unchecked Sendable {
         let start = keyframes[k]
         let lo = frameIndex(round: start)
         let hi = k + 1 < keyframes.count ? frameIndex(round: keyframes[k + 1]) : count      // [lo, hi)
+        // 시간표 보정 파일의 미리 채우기는 FFmpeg 의 VideoToolbox 가속 (CPU 를 거의 안 쓴다: 화면 쪽 디코딩과 같이 돌린다).
+        // 화면 쪽은 소프트웨어 (실측 4K H.264: 소프트웨어 233fps·CPU 10코어, 가속 61fps·CPU 1코어 미만)
         // 미리 채우기는 전용 리더 (디코딩 스레드를 코어의 5할로: CPU 를 다 쓰지 않게)
-        lock.lock(); let fill = gop.background; let pooled = fill ? takeFresh(&bgIdle) { $0.source.preciseSeek } : takeFresh(&idle) { $0.source.preciseSeek }; let cancelled = gop.cancelled; lock.unlock()
-        defer { if let pooled { recycle(pooled, fill: fill) } }
+        lock.lock(); let fill = gop.background, accel = gop.accel
+        let pooled = accel ? takeFresh(&accelIdle) { $0.source.preciseSeek } : fill ? takeFresh(&bgIdle) { $0.source.preciseSeek } : takeFresh(&idle) { $0.source.preciseSeek }
+        let cancelled = gop.cancelled; lock.unlock()
+        defer { if let pooled { recycle(pooled, fill: fill, accel: accel) } }
         if cancelled { return }
-        let fresh = pooled == nil ? try? SoftwareVideoReader(url: url, maxWidth: Self.maxWidth, threads: fill ? Self.fillThreads : 0) : nil
+        let fresh = pooled == nil ? try? SoftwareVideoReader(url: url, maxWidth: Self.maxWidth, threads: fill ? Self.fillThreads : 0, hardware: accel) : nil
         guard let reader = pooled ?? fresh else { return }
-        defer { if let fresh { recycle(fresh, fill: fill) } }
+        defer { if let fresh { recycle(fresh, fill: fill, accel: accel) } }
         var n = 0
         var wasBackground = gop.background
         reader.decode(from: start) { t, f in
@@ -700,7 +708,7 @@ final class SoftFrameSource: @unchecked Sendable {
             let have = bg ? (px?.contains(idx, tiers: mask) ?? true) : gop.frames[idx] != nil
             lock.unlock()
             // 이미 디코딩한 프레임은 취소됐더라도 저장한다 (빠른 탐색에서는 키프레임 한 장이 나오기 전에 목표가 다음 구간으로 넘어가곤 한다)
-            if idx >= lo, !have, let pb = reader.scaler.convert(f) {
+            if idx >= lo, !have, let pb = reader.image(f) {
                 lock.lock()
                 if !gop.background { gop.frames[idx] = pb; if let r = lastRequest?.0, idx == r || idx == r + Self.aheadBeforeHold { schedule() } }      // 목표가 나왔다: 앞 구간을 바로 시작할 수 있다
                 lock.unlock()
@@ -721,9 +729,10 @@ final class SoftFrameSource: @unchecked Sendable {
         return nil
     }
 
-    private func recycle(_ r: SoftwareVideoReader, fill: Bool = false) {
+    private func recycle(_ r: SoftwareVideoReader, fill: Bool = false, accel: Bool = false) {
         lock.lock(); defer { lock.unlock() }
-        if fill { if bgIdle.isEmpty { bgIdle.append(r) } }
+        if accel { if accelIdle.isEmpty { accelIdle.append(r) } }
+        else if fill { if bgIdle.isEmpty { bgIdle.append(r) } }
         else if idle.count < 3 { idle.append(r) }
     }
 

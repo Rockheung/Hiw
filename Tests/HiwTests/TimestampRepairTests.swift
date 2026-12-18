@@ -1,3 +1,4 @@
+import CFFmpeg
 import CoreVideo
 import XCTest
 @testable import Hiw
@@ -39,14 +40,19 @@ final class TimestampRepairTests: XCTestCase {
     }
 
     /// 보정한 디코딩: 시각이 표시 순서로 일정하게 늘고, 내용도 순서대로 (n, n+2 가 n+1 보다 서로 가까운 '뒤바뀐' 세 장이 없다)
-    func testRetimedOrder() throws {
+    func testRetimedOrder() throws { try retimedOrder(hardware: false) }
+    /// FFmpeg 의 VideoToolbox 가속으로도 같은 순서 (디코더가 POC 로 순서를 맞춘다)
+    func testRetimedOrderHardware() throws { try retimedOrder(hardware: true) }
+
+    private func retimedOrder(hardware: Bool) throws {
         let bad = try file("clip.mp4")
-        let r = try SoftwareVideoReader(url: bad, maxWidth: 320)
+        let r = try SoftwareVideoReader(url: bad, maxWidth: 320, hardware: hardware)
         let step = try XCTUnwrap(r.retime)
         var times: [Double] = [], prints: [[Float]] = []
         r.decode(from: r.source.startTime + 2) { t, f in
             times.append(t)
-            if let pb = r.scaler.convert(f) { prints.append(Self.luma(pb)) }
+            if hardware { XCTAssertEqual(f.pointee.format, AV_PIX_FMT_VIDEOTOOLBOX.rawValue, "하드웨어 프레임") }
+            if let pb = r.image(f) { prints.append(Self.luma(pb)) }
             return times.count < 150
         }
         XCTAssertEqual(times.count, 150)
@@ -57,7 +63,7 @@ final class TimestampRepairTests: XCTestCase {
             let d1 = d(prints[i - 2], prints[i - 1]), d2 = d(prints[i - 1], prints[i]), d02 = d(prints[i - 2], prints[i])
             if d02 < max(d1, d2) * 0.8, max(d1, d2) > 0.5 { swapped += 1 }
         }
-        print("RETIME swapped triplets \(swapped)/\(prints.count - 2)")
+        print("RETIME hardware=\(hardware) swapped triplets \(swapped)/\(prints.count - 2)")
         XCTAssertLessThanOrEqual(swapped, 2)
     }
 
