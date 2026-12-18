@@ -1,4 +1,5 @@
 import SwiftUI
+import VideoToolbox
 import AVKit
 import UniformTypeIdentifiers
 
@@ -682,6 +683,21 @@ struct PlayerPane: View {
     let onNav: (MediaItem) -> Void
     @State private var badge: MediaInfo.Badge?
     @State private var retimed = false   // 시간표 보정 파일 (TimestampRepair)
+
+    /// 이 Mac 이 그 코덱을 하드웨어(VideoToolbox)로 푸는지: hw | sw. 모르는 코덱이면 표시하지 않는다.
+    private func decoderLabel(_ codec: String) -> String? {
+        let c = codec.lowercased()
+        let type: CMVideoCodecType?
+        if c.contains("264") || c.contains("avc") { type = kCMVideoCodecType_H264 }
+        else if c.contains("265") || c.contains("hevc") { type = kCMVideoCodecType_HEVC }
+        else if c.contains("av1") || c.contains("av01") { type = kCMVideoCodecType_AV1 }
+        else if c.contains("vp9") { type = kCMVideoCodecType_VP9 }
+        else if c.contains("prores") || c.hasPrefix("ap") { type = kCMVideoCodecType_AppleProRes422 }
+        else if c.isEmpty { type = nil }
+        else { return "sw" }      // 그 밖(mpeg2·vp8·wmv 등)은 FFmpeg 소프트웨어
+        guard let type else { return nil }
+        return VTIsHardwareDecodeSupported(type) ? "hw" : "sw"
+    }
     @State private var over = false
     @State private var zoom = ZoomState()      // 영상 확대 (창이 화면 크기에 닿은 뒤)
     @State private var probe = HoverProbe.Box()
@@ -740,8 +756,8 @@ struct PlayerPane: View {
         .overlay(alignment: .top) {      // 그리드와 같은 요소·크기: 좌상단 형식·코덱, 우상단 해상도·비트레이트
             if item.isVideo, let badge {
                 HStack(spacing: 4) {
-                    BadgeChip(text: badge.type)
-                    if retimed { BadgeChip(text: "시간표 보정") }      // 컨테이너 시각이 디코딩 순서라 표시 순서로 다시 매겨 보여 준다 (TimestampRepair)
+                    // 형식 · 코덱 · 디코더(hw|sw) [· 시간표 보정: 컨테이너 시각이 디코딩 순서라 표시 순서로 다시 매겨 보여 준다]
+                    BadgeChip(text: [badge.type, decoderLabel(badge.codec), retimed ? "시간표 보정" : nil].compactMap { $0 }.joined(separator: " · "))
                     // 지금 보이는 프레임이 원본이 아니다: 프록시면 그 형식, 그리고 원본을 기다리는 로딩
                     if let s = standIn {
                         HStack(spacing: 3) {
