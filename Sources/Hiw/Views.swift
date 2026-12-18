@@ -6,6 +6,10 @@ struct MediaItem: Identifiable, Hashable {
     let url: URL
     let isVideo: Bool
     var id: URL { url }
+    /// 정렬용 크기·날짜: 필요할 때(이름 외 기준으로 정렬할 때) 처음 읽고 기억한다
+    var meta: FileMeta { FileMeta.cached(url) }
+    static func == (a: MediaItem, b: MediaItem) -> Bool { a.url == b.url && a.isVideo == b.isVideo }
+    func hash(into h: inout Hasher) { h.combine(url) }
 }
 
 func scan(_ urls: [URL], deep: Bool = true) -> [MediaItem] {
@@ -20,7 +24,7 @@ func scan(_ urls: [URL], deep: Bool = true) -> [MediaItem] {
         var isDir: ObjCBool = false
         FileManager.default.fileExists(atPath: u.path, isDirectory: &isDir)
         if isDir.boolValue {
-            let e = FileManager.default.enumerator(at: u, includingPropertiesForKeys: nil, options: deep ? [.skipsHiddenFiles] : [.skipsHiddenFiles, .skipsSubdirectoryDescendants])
+            let e = FileManager.default.enumerator(at: u, includingPropertiesForKeys: Array(FileMeta.keys), options: deep ? [.skipsHiddenFiles] : [.skipsHiddenFiles, .skipsSubdirectoryDescendants])
             while let f = e?.nextObject() as? URL { add(f) }
         } else { add(u) }
     }
@@ -40,6 +44,30 @@ struct ContentView: View {
     @State private var gridWidth: CGFloat = 800
     @AppStorage("open.restoreLast") private var restoreLast = true
     @AppStorage("open.last") private var lastLocation = ""
+    @AppStorage("grid.sort") private var sortKey: SortKey = .name
+    @AppStorage("grid.ascending") private var sortAscending = true
+    @State private var filter = ItemFilter()
+    /// 검색 입력 (그리드 아래). 입력은 디바운스해 filter.query 로
+    @State private var searching = false
+    @State private var searchText = ""
+    @State private var searchTask: Task<Void, Never>?
+    @FocusState private var searchFocused: Bool
+    /// 필터용 코덱. 관찰하지 않는다(코덱이 하나 확인될 때마다 그리드 전체를 다시 그리지 않게): 필터 창만 관찰하고,
+    /// 코덱으로 거르는 중일 때만 onReceive 로 목록을 다시 짠다.
+    @State private var codecIndex = CodecIndex()
+    /// 보이는 목록 (필터·정렬 후). 그리드·이전/다음·방향키 모두 이 순서를 따른다.
+    @State private var shown: [MediaItem] = []
+    @State private var arrangeTask: Task<Void, Never>?
+    /// 필터·정렬은 메인 스레드 밖에서 (파일이 많으면 정렬과 크기·날짜 읽기가 무겁다). 마지막 요청만 반영한다.
+    private func rearrange() {
+        let (its, k, asc, f) = (items, sortKey, sortAscending, filter)
+        let c = f.hiddenCodecs.isEmpty ? [:] : codecIndex.codecs
+        arrangeTask?.cancel()
+        arrangeTask = Task {
+            let r = await Task.detached(priority: .userInitiated) { arrange(its, key: k, ascending: asc, filter: f, codecs: c) }.value
+            if !Task.isCancelled { shown = r }
+        }
+    }
 
     @AppStorage("playerOnRight") private var playerOnRight = false      // 이전 설정 (목록 위치의 기본값으로만 읽는다)
     @AppStorage("grid.edge") private var gridEdgeRaw = ""
@@ -67,7 +95,7 @@ struct ContentView: View {
         ZStack {
             Color.black
             if let m = opened {
-                PlayerPane(item: m, items: items, fill: fill, underTrafficLights: r.minX < 1 && r.minY < 1, onNav: { opened = $0 })
+                PlayerPane(item: m, items: shown, fill: fill, underTrafficLights: r.minX < 1 && r.minY < 1, onNav: { opened = $0 })
             }
         }
         .frame(width: max(r.width, 0), height: max(r.height, 0))
@@ -81,7 +109,15 @@ struct ContentView: View {
             LocationBar(path: location, leadingInset: underLights ? 78 : 10,
                         picked: picked ? items.count : nil,
                         onLoadAll: { if let l = location { loadAll(l) } },
-                        onCollapse: opened != nil ? { collapseGrid(size) } : nil)
+                        onCollapse: opened != nil ? { collapseGrid(size) } : nil,
+                        edge: gridEdge,
+                        accessories: AnyView(HStack(spacing: 8) {
+                            Button { toggleSearch() } label: {
+                                Image(systemName: "magnifyingglass").foregroundStyle(searching || !filter.query.isEmpty ? Color.accentColor : .secondary)
+                            }.buttonStyle(.plain).help("이름으로 찾기 (⌘F)").keyboardShortcut("f", modifiers: .command)
+                            FilterButton(filter: $filter, items: items, index: codecIndex)
+                            SortButton(key: $sortKey, ascending: $sortAscending)
+                        }))
                 .background(panel ? Color.black.opacity(0.25) : .clear)
                 .gesture(panel ? DragGesture(coordinateSpace: .named("root"))      // 가운데 패널: 위쪽 막대를 끌어 옮긴다
                     .onChanged { v in
@@ -94,6 +130,41 @@ struct ContentView: View {
                     .onEnded { _ in panelBase = nil } : nil)
             Divider()
             gridBody
+            if searching { searchBar }
+        }
+    }
+
+    private func toggleSearch() {
+        if searching && !searchFocused { searchFocused = true; return }
+        searching.toggle()
+        if searching { DispatchQueue.main.async { searchFocused = true } }
+        else { searchText = ""; searchTask?.cancel(); filter.query = "" }
+    }
+
+    /// 그리드 아래 검색 입력: 입력마다 0.25초 디바운스로 이름 필터
+    private var searchBar: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("이름으로 찾기", text: $searchText)
+                    .textFieldStyle(.plain).focused($searchFocused)
+                    .onExitCommand { toggleSearch() }
+                    .onChange(of: searchText) { _, t in
+                        searchTask?.cancel()
+                        searchTask = Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(250))
+                            if !Task.isCancelled { filter.query = t.trimmingCharacters(in: .whitespaces) }
+                        }
+                    }
+                if !searchText.isEmpty {
+                    Button { searchText = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).foregroundStyle(.secondary)
+                }
+                Button("닫기") { toggleSearch() }.buttonStyle(.plain).foregroundStyle(.secondary)
+            }
+            .font(.system(size: 12))
+            .padding(.horizontal, 10).frame(height: 28)
         }
     }
 
@@ -101,13 +172,14 @@ struct ContentView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 6)], spacing: 6) {
-                    ForEach(items) { it in
+                    ForEach(shown) { it in
                         GridCell(item: it, hoverEnabled: opened == nil, hovered: $hovered)
                             .overlay {
                                 if opened == it { Rectangle().stroke(Color.accentColor, lineWidth: 3).allowsHitTesting(false) }
                                 else if selected == it.url { Rectangle().stroke(Color.accentColor.opacity(0.6), style: StrokeStyle(lineWidth: 2, dash: [5, 3])).allowsHitTesting(false) }
                             }
                             .onTapGesture { selected = it.url; opened = it }
+                            .contextMenu { ItemContextMenu(item: it) }
                             .id(it.id)
                     }
                 }.padding(6)
@@ -119,7 +191,9 @@ struct ContentView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay {
-            if items.isEmpty {
+            if !items.isEmpty, shown.isEmpty {
+                Text("조건에 맞는 항목 없음").foregroundStyle(.secondary).allowsHitTesting(false)
+            } else if items.isEmpty {
                 VStack(spacing: 12) {
                     Image(systemName: "photo.on.rectangle.angled").font(.system(size: 48))
                     Text("폴더/파일을 드롭하거나 ⌘O")
@@ -152,6 +226,13 @@ struct ContentView: View {
     }
     private func toggleGrid(_ size: CGSize) {
         if gridCollapsed { expandGrid(at: gridEdge) } else { collapseGrid(size) }
+    }
+
+    /// 목록·정렬·필터가 바뀌면 보이는 목록을 다시 짠다 (body 가 길어 타입 검사가 끝나지 않으므로 따로)
+    private var arrangeHooks: ArrangeHooks {
+        ArrangeHooks(items: items, sortKey: sortKey, ascending: sortAscending, filter: filter, index: codecIndex,
+                     onItems: { hovered = nil; codecIndex.reset(items); rearrange() },      // 드롭 등으로 목록이 바뀌면 호버 해제, 코덱 확인은 필터 창을 열 때
+                     rearrange: rearrange)
     }
 
     var body: some View {
@@ -209,7 +290,7 @@ struct ContentView: View {
         .ignoresSafeArea()
         .frame(minWidth: 800, minHeight: 400)
         .background(StartSize())
-        .onChange(of: items) { _, _ in hovered = nil }       // 드롭 등으로 목록이 바뀌면 호버 해제
+        .modifier(arrangeHooks)
         .onChange(of: opened) { _, _ in hovered = nil }
         .onAppear {
             let args = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-") }.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
@@ -247,8 +328,8 @@ struct ContentView: View {
             case 5 where opened != nil: toggleGrid(windowSize)      // G: 목록 접기·펼치기
             case 6: fill.toggle()               // Z: 전체 보기 ↔ 가득 채우기
             // 목록만 보일 때: 방향키로 선택, Return·space 로 열기
-            case 123, 124, 125, 126 where opened == nil && !items.isEmpty: moveSelection(code)
-            case 36, 49 where opened == nil: if let s = selected, let it = items.first(where: { $0.url == s }) { opened = it } else { return false }
+            case 123, 124, 125, 126 where opened == nil && !shown.isEmpty: moveSelection(code)
+            case 36, 49 where opened == nil: if let s = selected, let it = shown.first(where: { $0.url == s }) { opened = it } else { return false }
             default: return false
             }
             return true
@@ -321,10 +402,11 @@ struct ContentView: View {
     /// 방향키로 선택 이동. 위·아래는 한 줄(열 수)만큼.
     private func moveSelection(_ key: UInt16) {
         let cols = max(1, Int((gridWidth - 12 + 6) / (160 + 6)))
-        let i = selected.flatMap { s in items.firstIndex { $0.url == s } } ?? -1
+        let list = shown
+        let i = selected.flatMap { s in list.firstIndex { $0.url == s } } ?? -1
         let step = key == 123 ? -1 : key == 124 ? 1 : key == 126 ? -cols : cols
-        let n = i < 0 ? 0 : min(max(i + step, 0), items.count - 1)
-        selected = items[n].url
+        let n = i < 0 ? 0 : min(max(i + step, 0), list.count - 1)
+        selected = list[n].url
     }
 
     func openURI() {
@@ -669,7 +751,7 @@ struct PlayerPane: View {
                         .environment(\.colorScheme, .dark).transition(.opacity)
                     }
                     Spacer()
-                    BadgeChip(text: badge.spec)
+                    BadgeChip(text: [badge.spec, badge.fps].compactMap { $0 }.joined(separator: " · "))      // 해상도 · 비트레이트 · 프레임레이트
                 }
                 .animation(.easeOut(duration: 0.15), value: standIn)
                     .padding(8).padding(.top, underTrafficLights ? 22 : 0).allowsHitTesting(false)
@@ -924,3 +1006,21 @@ struct KeyframeCell: View {
 }
 
 
+
+private struct ArrangeHooks: ViewModifier {
+    let items: [MediaItem]
+    let sortKey: SortKey
+    let ascending: Bool
+    let filter: ItemFilter
+    let index: CodecIndex
+    let onItems: () -> Void
+    let rearrange: () -> Void
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: items, initial: true) { _, _ in onItems() }
+            .onChange(of: sortKey) { _, _ in rearrange() }
+            .onChange(of: ascending) { _, _ in rearrange() }
+            .onChange(of: filter) { _, _ in rearrange() }
+            .onReceive(index.$codecs) { (_: [URL: String]) in if !filter.hiddenCodecs.isEmpty { rearrange() } }
+    }
+}

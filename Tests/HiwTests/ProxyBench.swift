@@ -147,6 +147,21 @@ final class ProxyBench: XCTestCase {
                 let v = Int(ya[r * sa + c]); let k = min(v / 32, 7)
                 bucket[k] += Double(yb[r * sb + c]) - Double(v); cnt[k] += 1
             } }
+            // 색차: 값 구간별 평균 차이, 평균 절대 오차
+            var cb = [Double](repeating: 0, count: 8), cc = [Double](repeating: 0, count: 8)
+            var cr = [Double](repeating: 0, count: 8), crc = [Double](repeating: 0, count: 8), mae = 0.0, mn = 0.0
+            let ua = CVPixelBufferGetBaseAddressOfPlane(a, 1)!.assumingMemoryBound(to: UInt8.self), ub = CVPixelBufferGetBaseAddressOfPlane(b, 1)!.assumingMemoryBound(to: UInt8.self)
+            let ua1 = CVPixelBufferGetBytesPerRowOfPlane(a, 1), ub1 = CVPixelBufferGetBytesPerRowOfPlane(b, 1)
+            for r in 0..<CVPixelBufferGetHeightOfPlane(a, 1) { for c in 0..<CVPixelBufferGetWidthOfPlane(a, 1) {
+                let u0 = Int(ua[r * ua1 + 2 * c]), v0 = Int(ua[r * ua1 + 2 * c + 1])
+                let du = Double(ub[r * ub1 + 2 * c]) - Double(u0), dv = Double(ub[r * ub1 + 2 * c + 1]) - Double(v0)
+                cb[min(u0 / 32, 7)] += du; cc[min(u0 / 32, 7)] += 1
+                cr[min(v0 / 32, 7)] += dv; crc[min(v0 / 32, 7)] += 1
+                mae += abs(du) + abs(dv); mn += 2
+            } }
+            print("CBIAS \(codec) Cb " + (0..<8).map { cc[$0] > 100 ? String(format: "%d:%+.2f", $0 * 32, cb[$0] / cc[$0]) : "" }.joined(separator: " ")
+                  + " | Cr " + (0..<8).map { crc[$0] > 100 ? String(format: "%d:%+.2f", $0 * 32, cr[$0] / crc[$0]) : "" }.joined(separator: " ")
+                  + String(format: " | chroma MAE %.2f", mae / mn))
             CVPixelBufferUnlockBaseAddress(a, .readOnly); CVPixelBufferUnlockBaseAddress(b, .readOnly)
             print("BIAS \(codec) " + (0..<8).map { cnt[$0] > 100 ? String(format: "%d:%+.2f", $0 * 32, bucket[$0] / cnt[$0]) : "" }.joined(separator: " "))
             print("MATCH \(codec) fmt=\(CVPixelBufferGetPixelFormatType(b)) \(mean(b)) \(CVBufferCopyAttachments(b, .shouldPropagate) as? [String: Any] ?? [:])")
