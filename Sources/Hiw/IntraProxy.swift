@@ -518,10 +518,11 @@ final class ProxySpill: @unchecked Sendable {
     }
 }
 
-/// 해상도 단계별 프록시 (긴 변 480 → 960 → 화면 크기, 최대 1600). 낮은 단계로 파일 전체를 먼저 덮고 남는 자원으로 가까운 곳부터 올린다.
+/// 해상도 단계별 프록시 (긴 변 480 → 화면 크기의 절반 → 화면 크기). 낮은 단계로 파일 전체를 먼저 덮고 남는 자원으로 가까운 곳부터 올린다.
 /// 화면에는 가진 것 중 가장 높은 단계를 쓴다 (원본이 오면 원본으로 바뀐다). 원본 디코딩 한 번이 여러 단계를 함께 채운다.
 final class TieredProxy: @unchecked Sendable {
-    static let edges = [480, 960, 1600]
+    /// 단계의 긴 변: 가장 낮은 단계는 480 (파일 전체를 싸게 덮는다), 그다음 화면 크기의 절반, 맨 위는 화면 크기 그대로 (원래 프록시와 같은 화질)
+    static func edges(long: Int) -> [Int] { [min(480, long), long / 2, long] }
     let tiers: [IntraProxy]
     private let lock = NSLock()
     private var generation = 0
@@ -536,13 +537,11 @@ final class TieredProxy: @unchecked Sendable {
     init?(width: Int, height: Int, source: URL?, budget: Int = TieredProxy.memoryBudget, prefer: IntraProxy.Codec? = nil) {
         let long = max(width, height)
         var sizes: [(Int, Int)] = []
-        for e in Self.edges {
-            let edge = min(e, long)
+        for edge in Self.edges(long: long) where edge >= (sizes.isEmpty ? 0 : 1) {
             let sc = Double(edge) / Double(long)
             let w = max(2, Int((Double(width) * sc / 2).rounded()) * 2), h = max(2, Int((Double(height) * sc / 2).rounded()) * 2)
-            if sizes.last.map({ $0 == (w, h) }) ?? false { continue }
+            if let l = sizes.last, max(l.0, l.1) >= max(w, h) { continue }      // 작아지거나 같은 단계는 건너뛴다
             sizes.append((w, h))
-            if edge == long { break }
         }
         // 용량 나눔: 낮은 단계에 덜 (장이 작다), 높은 단계에 더
         let shares = sizes.count == 1 ? [1.0] : sizes.count == 2 ? [0.4, 0.6] : [0.3, 0.3, 0.4]

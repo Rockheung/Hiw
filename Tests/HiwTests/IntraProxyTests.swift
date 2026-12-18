@@ -143,4 +143,12 @@ final class IntraProxyTests: XCTestCase {
         XCTAssertFalse(p.has(399))
         XCTAssertTrue(p.has(120))
     }
+
+    /// 단계 크기: 480 → 화면 절반 → 화면 크기 그대로 (맨 위가 원래 프록시 크기)
+    func testTierSizesFollowDisplay() throws {
+        let p = try XCTUnwrap(TieredProxy(width: 1600, height: 2844, source: nil, budget: 64 << 20))
+        XCTAssertEqual(p.tiers.map { [$0.width, $0.height] }, [[270, 480], [800, 1422], [1600, 2844]])
+        let small = try XCTUnwrap(TieredProxy(width: 640, height: 360, source: nil, budget: 64 << 20))
+        XCTAssertEqual(small.tiers.map { [$0.width, $0.height] }, [[480, 270], [640, 360]])
+    }
 }
