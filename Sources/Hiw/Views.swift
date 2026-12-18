@@ -682,7 +682,6 @@ struct PlayerPane: View {
     let underTrafficLights: Bool
     let onNav: (MediaItem) -> Void
     @State private var badge: MediaInfo.Badge?
-    @State private var retimed = false   // 시간표 보정 파일 (TimestampRepair)
 
     /// 이 Mac 이 그 코덱을 하드웨어(VideoToolbox)로 푸는지: hw | sw. 모르는 코덱이면 표시하지 않는다.
     private func decoderLabel(_ codec: String) -> String? {
@@ -756,8 +755,8 @@ struct PlayerPane: View {
         .overlay(alignment: .top) {      // 그리드와 같은 요소·크기: 좌상단 형식·코덱, 우상단 해상도·비트레이트
             if item.isVideo, let badge {
                 HStack(spacing: 4) {
-                    // 형식 · 코덱 · 디코더(hw|sw) [· 시간표 보정: 컨테이너 시각이 디코딩 순서라 표시 순서로 다시 매겨 보여 준다]
-                    BadgeChip(text: [badge.type, decoderLabel(badge.codec), retimed ? "시간표 보정" : nil].compactMap { $0 }.joined(separator: " · "))
+                    // 형식 · 코덱 · 디코더(hw|sw)
+                    BadgeChip(text: [badge.type, decoderLabel(badge.codec)].compactMap { $0 }.joined(separator: " · "))
                     // 지금 보이는 프레임이 원본이 아니다: 프록시면 그 형식, 그리고 원본을 기다리는 로딩
                     if let s = standIn {
                         HStack(spacing: 3) {
@@ -778,13 +777,9 @@ struct PlayerPane: View {
         .background(HoverProbe(box: probe))
         .onHover { over = $0 }
         .task(id: item.url) {
-            badge = nil; retimed = false
+            badge = nil
             guard item.isVideo else { return }
             badge = await MediaInfo.badge(for: item.url)
-            let url = item.url, codec = badge?.codec ?? ""
-            if codec.contains("264") || codec.contains("265") || codec.contains("hevc") || codec.contains("avc") {
-                retimed = await Task.detached { TimestampRepair.step(for: url) != nil }.value
-            }
         }
         .onChange(of: item) { _, _ in rotation = 0; zoom = ZoomState() }
         .onKey { code, mods in
