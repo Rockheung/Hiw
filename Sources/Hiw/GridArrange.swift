@@ -47,11 +47,16 @@ struct FileMeta {
 struct ItemFilter: Equatable {
     var hiddenExts: Set<String> = []
     var hiddenCodecs: Set<String> = []
-    var active: Bool { !hiddenExts.isEmpty || !hiddenCodecs.isEmpty }
+    /// 이름 검색 (대소문자·한글 조합 무관, 부분 일치)
+    var query: String = ""
+    var active: Bool { !hiddenExts.isEmpty || !hiddenCodecs.isEmpty || !query.isEmpty }
+    /// 필터 아이콘 강조는 체크 조건만
+    var faceted: Bool { !hiddenExts.isEmpty || !hiddenCodecs.isEmpty }
     /// codec: 아직 모르거나 없으면(이미지) nil — 코덱 조건으로는 거르지 않는다
     func passes(_ it: MediaItem, codec: String?) -> Bool {
         if hiddenExts.contains(it.url.pathExtension.lowercased()) { return false }
         if let c = codec, hiddenCodecs.contains(c) { return false }
+        if !query.isEmpty, !it.url.lastPathComponent.localizedStandardContains(query) { return false }
         return true
     }
 }
@@ -96,7 +101,7 @@ struct FilterButton: View {
 
     var body: some View {
         Button { open.toggle() } label: {
-            Image(systemName: filter.active ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+            Image(systemName: "line.3.horizontal.decrease").foregroundStyle(filter.faceted ? Color.accentColor : .secondary)
                 .foregroundStyle(filter.active ? Color.accentColor : .secondary)
         }
         .buttonStyle(.plain).help("필터")

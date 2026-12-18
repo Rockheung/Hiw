@@ -47,6 +47,11 @@ struct ContentView: View {
     @AppStorage("grid.sort") private var sortKey: SortKey = .name
     @AppStorage("grid.ascending") private var sortAscending = true
     @State private var filter = ItemFilter()
+    /// 검색 입력 (그리드 아래). 입력은 디바운스해 filter.query 로
+    @State private var searching = false
+    @State private var searchText = ""
+    @State private var searchTask: Task<Void, Never>?
+    @FocusState private var searchFocused: Bool
     /// 필터용 코덱. 관찰하지 않는다(코덱이 하나 확인될 때마다 그리드 전체를 다시 그리지 않게): 필터 창만 관찰하고,
     /// 코덱으로 거르는 중일 때만 onReceive 로 목록을 다시 짠다.
     @State private var codecIndex = CodecIndex()
@@ -107,6 +112,9 @@ struct ContentView: View {
                         onCollapse: opened != nil ? { collapseGrid(size) } : nil,
                         edge: gridEdge,
                         accessories: AnyView(HStack(spacing: 8) {
+                            Button { toggleSearch() } label: {
+                                Image(systemName: "magnifyingglass").foregroundStyle(searching || !filter.query.isEmpty ? Color.accentColor : .secondary)
+                            }.buttonStyle(.plain).help("이름으로 찾기 (⌘F)").keyboardShortcut("f", modifiers: .command)
                             FilterButton(filter: $filter, items: items, index: codecIndex)
                             SortButton(key: $sortKey, ascending: $sortAscending)
                         }))
@@ -122,6 +130,41 @@ struct ContentView: View {
                     .onEnded { _ in panelBase = nil } : nil)
             Divider()
             gridBody
+            if searching { searchBar }
+        }
+    }
+
+    private func toggleSearch() {
+        if searching && !searchFocused { searchFocused = true; return }
+        searching.toggle()
+        if searching { DispatchQueue.main.async { searchFocused = true } }
+        else { searchText = ""; searchTask?.cancel(); filter.query = "" }
+    }
+
+    /// 그리드 아래 검색 입력: 입력마다 0.25초 디바운스로 이름 필터
+    private var searchBar: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("이름으로 찾기", text: $searchText)
+                    .textFieldStyle(.plain).focused($searchFocused)
+                    .onExitCommand { toggleSearch() }
+                    .onChange(of: searchText) { _, t in
+                        searchTask?.cancel()
+                        searchTask = Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(250))
+                            if !Task.isCancelled { filter.query = t.trimmingCharacters(in: .whitespaces) }
+                        }
+                    }
+                if !searchText.isEmpty {
+                    Button { searchText = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).foregroundStyle(.secondary)
+                }
+                Button("닫기") { toggleSearch() }.buttonStyle(.plain).foregroundStyle(.secondary)
+            }
+            .font(.system(size: 12))
+            .padding(.horizontal, 10).frame(height: 28)
         }
     }
 
