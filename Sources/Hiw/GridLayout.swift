@@ -201,7 +201,7 @@ struct LocationBar: View {
     var body: some View {
         HStack(spacing: 6) {
             // 이 폴더의 미디어 모두 불러오기 (늘 여기)
-            Button { onLoadAll?() } label: { Image(systemName: "folder") }
+            Button { onLoadAll?() } label: { Image(systemName: "folder.badge.plus") }
                 .buttonStyle(.plain).foregroundStyle(.secondary)
                 .disabled(path == nil || onLoadAll == nil)
                 .help("이 폴더의 미디어 모두 불러오기")

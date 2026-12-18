@@ -36,6 +36,9 @@ final class ArrangeTests: XCTestCase {
         let byURL = Dictionary(uniqueKeysWithValues: items.map { ($0.url.lastPathComponent, $0.url) })
         let c = Dictionary(uniqueKeysWithValues: codecs.map { (byURL[$0.key.lastPathComponent]!, $0.value) })
         XCTAssertEqual(names(.name, true, ItemFilter(hiddenCodecs: ["hevc"]), c), ["a.jpg", "b10.mp4"])
+        // 이름 검색: 부분 일치, 대소문자 무관, 다른 조건과 함께
+        XCTAssertEqual(names(.name, true, ItemFilter(query: "B")), ["b2.mov", "b10.mp4"])
+        XCTAssertEqual(names(.name, true, ItemFilter(hiddenExts: ["mov"], query: "b")), ["b10.mp4"])
     }
 }
 
