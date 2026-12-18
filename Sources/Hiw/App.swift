@@ -23,7 +23,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 @main struct HiwApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    init() { NSApplication.shared.setActivationPolicy(.regular); NSApplication.shared.activate(ignoringOtherApps: true) }
+    init() {
+        NSApplication.shared.setActivationPolicy(.regular); NSApplication.shared.activate(ignoringOtherApps: true)
+        DevIcon.applyIfNeeded()
+    }
     var body: some Scene { WindowGroup("Hiw") {
             ContentView()
         }
@@ -142,4 +145,26 @@ extension Notification.Name { static let hiwPinchPan = Notification.Name("hiw.pi
 
 extension View {
     func onMagnify(enabled: Bool = true, _ h: @escaping (CGFloat, NSEvent.Phase, NSPoint, NSWindow) -> Void) -> some View { modifier(MagnifyModifier(enabled: enabled, handler: h)) }
+}
+
+/// /Applications 밖에서 띄운 개발 빌드(또는 HIW_PERF 측정 모드)는 Dock 아이콘을 주황으로 물들이고 DEV/PERF 배지를 단다.
+/// 설치본과 헷갈리지 않게.
+enum DevIcon {
+    static func applyIfNeeded() {
+        let perf = ProcessInfo.processInfo.environment["HIW_PERF"] != nil
+        let installed = Bundle.main.bundlePath.hasPrefix("/Applications/")
+        guard perf || !installed else { return }
+        let app = NSApplication.shared
+        if let base = app.applicationIconImage {
+            let size = NSSize(width: 512, height: 512)
+            let tinted = NSImage(size: size, flipped: false) { r in
+                base.draw(in: r)
+                NSColor.systemOrange.withAlphaComponent(0.55).set()
+                r.fill(using: .sourceAtop)       // 아이콘 모양 안쪽만 물들인다
+                return true
+            }
+            app.applicationIconImage = tinted
+        }
+        app.dockTile.badgeLabel = perf ? "PERF" : "DEV"
+    }
 }
