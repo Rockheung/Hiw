@@ -135,6 +135,106 @@ final class ProxyBench: XCTestCase {
         print(Perf.summary())
     }
 
+    // MARK: 파일 전체 프록시 측정 (수동 실행)
+    static func footprintMB() -> Double {
+        var info = task_vm_info_data_t()
+        var n = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let rc = withUnsafeMutablePointer(to: &info) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(n)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &n) } }
+        return rc == KERN_SUCCESS ? Double(info.phys_footprint) / 1048576 : 0
+    }
+    static func cpuSeconds() -> Double {
+        var u = rusage(); getrusage(RUSAGE_SELF, &u)
+        return Double(u.ru_utime.tv_sec + u.ru_stime.tv_sec) + Double(u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6
+    }
+    static func tierLine(_ s: SoftFrameSource) -> String {
+        s.proxyTiers.enumerated().map { String(format: "t%d=%d(mem %.0fMB disk %.0fMB)", $0.offset, $0.element.count, Double($0.element.memory) / 1048576, Double($0.element.disk) / 1048576) }.joined(separator: " ")
+    }
+
+    /// 열고 손대지 않음: 가장 낮은 단계로 파일 전체를 덮는 데 걸리는 시간, CPU·메모리·파일
+    func testCoverage() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let path = env["HIW_BENCH_FILE"] else { throw XCTSkip("HIW_BENCH_FILE 없음") }
+        setenv("HIW_PROXY", "1", 1)
+        let maxT = Double(env["HIW_BENCH_MAX"] ?? "") ?? 900
+        let t0 = Date(), c0 = Self.cpuSeconds()
+        let s = try await SoftFrameSource.make(url: URL(fileURLWithPath: path))
+        s.allowHardware = env["HIW_BENCH_HW"] != "0"
+        var lastC = c0, lastT = Date()
+        while Date().timeIntervalSince(t0) < maxT {
+            try await Task.sleep(nanoseconds: 5_000_000_000)
+            let c = Self.cpuSeconds(), now = Date()
+            let cores = Double(ProcessInfo.processInfo.activeProcessorCount)
+            let n = s.frameCount, have = s.proxyTiers.first?.count ?? 0
+            print(String(format: "COVER %.0fs t0=%d/%d (%.1f%%) cpu=%.0f%% of all cores, footprint=%.0fMB %@", now.timeIntervalSince(t0), have, n, Double(have) * 100 / Double(max(n, 1)),
+                         (c - lastC) / now.timeIntervalSince(lastT) / cores * 100, Self.footprintMB(), Self.tierLine(s)))
+            lastC = c; lastT = now
+            if s.indexed, have * 100 >= n * 95 { print(String(format: "COVERED480 %.0fs", now.timeIntervalSince(t0))); break }
+        }
+        print(String(format: "COVER avg cpu=%.0f%%", (Self.cpuSeconds() - c0) / Date().timeIntervalSince(t0) / Double(ProcessInfo.processInfo.activeProcessorCount) * 100))
+    }
+
+    /// 열고 N 초 기다린 뒤 (HIW_BENCH_WAIT), 처음 가는 구간을 거꾸로 넘는다. HIW_BENCH_GOP: 넘을 키프레임 (기본 3: 파일 앞쪽), mid 면 가운데
+    func testOpenWaitCold() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let path = env["HIW_BENCH_FILE"] else { throw XCTSkip("HIW_BENCH_FILE 없음") }
+        setenv("HIW_PROXY", "1", 1)
+        let s = try await SoftFrameSource.make(url: URL(fileURLWithPath: path))
+        s.allowHardware = env["HIW_BENCH_HW"] != "0"
+        Perf.enabled = true; _ = Perf.stats(reset: true)
+        let wait = Double(env["HIW_BENCH_WAIT"] ?? "") ?? 0
+        try await Task.sleep(nanoseconds: UInt64(wait * 1e9))
+        while s.keyframes.count < 4 { try await Task.sleep(nanoseconds: 50_000_000) }
+        let kf = s.keyframes
+        let g = env["HIW_BENCH_GOP"] == "mid" ? kf.count / 2 : (Int(env["HIW_BENCH_GOP"] ?? "") ?? 3)
+        let start = s.frameIndex(round: kf[g]) + 5
+        let stop = LockedCounter(), target = LockedCounter(); target.set(start)
+        let ui = Thread { while stop.n == 0 { let t = Perf.now(); _ = s.lookup(target.n); Perf.record("bench.uiLookup", Perf.now() - t); Thread.sleep(forTimeInterval: 1.0 / 120) } }
+        ui.qualityOfService = .userInteractive; ui.start()
+        defer { stop.add() }
+        var j = start, worst = 0.0, worstIdx = 0
+        for step in 0..<12 {
+            let d = step == 0 ? 0 : -1
+            if step > 0 { j -= 1 }
+            target.set(j)
+            let t0 = Date(); s.request(j, dir: d)
+            while s.lookup(j) == nil { try await Task.sleep(nanoseconds: 2_000_000) }
+            let w = Date().timeIntervalSince(t0)
+            if step > 0, w > worst { worst = w; worstIdx = j }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        print(String(format: "OPENWAIT wait=%.0fs gop=%d cross worst=%.3fs at %d exact=%d %@", wait, g, worst, worstIdx, s.lookup(worstIdx)?.exact == true ? 1 : 0, Self.tierLine(s)))
+        print(Perf.summary())
+    }
+
+    /// 열자마자 빠르게 훑는다 (정방향, 8ms 마다 6장, HIW_BENCH_SPAN 장). 목표가 바로 나온 비율·화면 스레드 lookup
+    func testOpenAndSwipe() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let path = env["HIW_BENCH_FILE"] else { throw XCTSkip("HIW_BENCH_FILE 없음") }
+        setenv("HIW_PROXY", "1", 1)
+        let s = try await SoftFrameSource.make(url: URL(fileURLWithPath: path))
+        s.allowHardware = env["HIW_BENCH_HW"] != "0"
+        Perf.enabled = true; _ = Perf.stats(reset: true)
+        let span = Int(env["HIW_BENCH_SPAN"] ?? "") ?? 6000
+        let stop = LockedCounter(), target = LockedCounter()
+        let ui = Thread { while stop.n == 0 { let t = Perf.now(); _ = s.lookup(target.n); Perf.record("bench.uiLookup", Perf.now() - t); Thread.sleep(forTimeInterval: 1.0 / 120) } }
+        ui.qualityOfService = .userInteractive; ui.start()
+        defer { stop.add() }
+        var i = 0, hit = 0, steps = 0, back = 0, backHit = 0
+        while i < span {
+            i += 6; target.set(i); s.request(i, dir: 1); steps += 1
+            try await Task.sleep(nanoseconds: 8_000_000)
+            if s.lookup(i) != nil { hit += 1 }
+        }
+        // 이어서 거꾸로 (같은 속도)
+        while i > 0 {
+            i -= 6; target.set(i); s.request(i, dir: -1); back += 1
+            try await Task.sleep(nanoseconds: 8_000_000)
+            if s.lookup(i) != nil { backHit += 1 }
+        }
+        print(String(format: "SWIPE fwd hit %d/%d back hit %d/%d %@", hit, steps, backHit, back, Self.tierLine(s)))
+        print(Perf.summary())
+    }
+
     /// 프록시에서 풀어 보여 주던 프레임이 refine 뒤 원본으로 바뀌는가
     func testRefineReplacesProxyFrame() async throws {
         guard let path = ProcessInfo.processInfo.environment["HIW_BENCH_FILE"] else { throw XCTSkip("HIW_BENCH_FILE 없음") }

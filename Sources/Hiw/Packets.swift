@@ -143,7 +143,8 @@ final class SoftwareVideoDecoder {
     private var packet: UnsafeMutablePointer<AVPacket>? = av_packet_alloc()
     private static let tbDen: Int32 = 1_000_000
 
-    init(_ info: VideoStreamInfo) throws {
+    /// threads: 디코딩 스레드 수 (0 = 코어 수만큼)
+    init(_ info: VideoStreamInfo, threads: Int = 0) throws {
         let id: AVCodecID
         switch info.codec {
         case .h264: id = AV_CODEC_ID_H264
@@ -173,7 +174,7 @@ final class SoftwareVideoDecoder {
             info.extradata.copyBytes(to: buf, count: n)
             c.pointee.extradata = buf; c.pointee.extradata_size = Int32(n)
         }
-        c.pointee.thread_count = 0
+        c.pointee.thread_count = Int32(threads)
         c.pointee.pkt_timebase = AVRational(num: 1, den: Self.tbDen)
         let rc = avcodec_open2(c, codec, nil)
         guard rc >= 0 else { throw FFError("디코더를 열지 못했습니다", rc) }
@@ -219,9 +220,9 @@ final class SoftwareVideoReader {
     let decoder: SoftwareVideoDecoder
     let scaler: FFScaler
 
-    init(url: URL, maxWidth: Int, openTimeout: Double? = FFDeadline.seconds) throws {
+    init(url: URL, maxWidth: Int, openTimeout: Double? = FFDeadline.seconds, threads: Int = 0) throws {
         source = try openVideoSource(url, timeout: openTimeout)
-        decoder = try SoftwareVideoDecoder(source.info)
+        decoder = try SoftwareVideoDecoder(source.info, threads: threads)
         scaler = FFScaler(sourceWidth: source.info.width, sourceHeight: source.info.height, rotation: source.info.rotation, maxWidth: maxWidth)
     }
 

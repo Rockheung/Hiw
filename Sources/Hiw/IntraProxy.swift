@@ -32,6 +32,16 @@ final class IntraProxy: @unchecked Sendable {
     private var decoderFormat: CMFormatDescription?
     private let decodeLock = NSLock()
     private var colors: [String: Any]?           // 원본 프레임의 색 정보 (해제한 프레임에 다시 붙인다)
+    /// 프록시 크기. 넣는 프레임이 이와 다르면 압축 전에 줄인다 (원본 디코딩 한 번으로 여러 단계를 만든다)
+    let width: Int, height: Int
+    private var scaler: VTPixelTransferSession?      // encodeQueue 에서만
+    // MARK: 디스크로 넘치기 — 메모리 용량을 넘으면 버리는 대신 압축된 바이트를 그대로 임시 파일에 (spill 이 있을 때)
+    private let spill: ProxySpill?
+    private var spilling: [Int: CMSampleBuffer] = [:]      // 파일에 쓰는 중 (lock)
+    private var disk: [Int: (offset: Int64, length: Int)] = [:]      // 파일에 있는 것 (lock)
+    private var diskFormat: CMFormatDescription?
+    /// 구간별 들어 있는 장 수 (메모리 + 파일, lock): 구간 전체가 있는지 빨리 본다
+    private var perGOP: [Int: Int] = [:]
 
     /// 메모리 용량: 실제 메모리의 1/16, 256MB~1GB
     static var defaultBudget: Int {
@@ -46,8 +56,9 @@ final class IntraProxy: @unchecked Sendable {
     var codecLabel: String { codec == .prores ? "prores lt" : "jpeg" }
 
     /// prefer: 시험용으로 형식을 정한다 (없으면 하드웨어 유무로). HIW_PROXY_CODEC=jpeg|prores 로도 정할 수 있다.
-    init?(width: Int, height: Int, budget: Int = IntraProxy.defaultBudget, prefer: Codec? = nil) {
+    init?(width: Int, height: Int, budget: Int = IntraProxy.defaultBudget, prefer: Codec? = nil, spill: ProxySpill? = nil) {
         self.budget = budget
+        self.width = width; self.height = height; self.spill = spill
         let src: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                                   kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height]
         func make(_ type: CMVideoCodecType, hardware: Bool) -> VTCompressionSession? {
@@ -75,9 +86,26 @@ final class IntraProxy: @unchecked Sendable {
         if let encoder { VTCompressionSessionInvalidate(encoder) }
         if let decoder { VTDecompressionSessionInvalidate(decoder) }
         if let transfer { VTPixelTransferSessionInvalidate(transfer) }
+        if let scaler { VTPixelTransferSessionInvalidate(scaler) }
     }
 
-    var count: Int { lock.lock(); defer { lock.unlock() }; return store.count }
+    var count: Int { lock.lock(); defer { lock.unlock() }; return store.count + spilling.count + disk.count }
+    /// 파일로 넘긴 장 수·바이트
+    var diskCount: Int { lock.lock(); defer { lock.unlock() }; return disk.count }
+    var diskBytes: Int { spill?.size ?? 0 }
+    var spills: Bool { spill != nil }
+    var backlog: Int { lock.lock(); defer { lock.unlock() }; return inFlight }
+    /// lock 안에서: 어디든(메모리·쓰는 중·파일) 들어 있는가
+    private func held(_ i: Int) -> Bool { store[i] != nil || spilling[i] != nil || disk[i] != nil }
+    /// lock 안에서: 새로 들어왔다 / 아주 빠졌다 (구간별 장 수)
+    private func noteIn(_ i: Int) { let g = Self.gop(i, keys: _keyFrames); perGOP[g, default: 0] += 1 }
+    private func noteOut(_ i: Int) { let g = Self.gop(i, keys: _keyFrames); if let n = perGOP[g] { perGOP[g] = n > 1 ? n - 1 : nil } }
+    /// 구간 g (키프레임 번호 기준) 에 들어 있는 장 수
+    func stored(inGOP g: Int) -> Int { lock.lock(); defer { lock.unlock() }; return perGOP[g] ?? 0 }
+    /// 메모리 압박: 용량을 줄이고 그만큼 넘긴다(파일) 또는 버린다
+    func shrink(_ factor: Double) {
+        lock.lock(); budget = max(Int(Double(budget) * factor), 16 << 20); if bytes > budget { evict() }; lock.unlock()
+    }
     var usedBytes: Int { lock.lock(); defer { lock.unlock() }; return bytes }
     /// 한 장의 평균 크기 (아직 없으면 추정)
     func averageBytes(fallback: Int) -> Int {
@@ -85,14 +113,14 @@ final class IntraProxy: @unchecked Sendable {
         return store.isEmpty ? fallback : max(bytes / store.count, 1)
     }
     /// 들어 있거나 압축 중인가 (다시 맡기지 않으려고)
-    func contains(_ idx: Int) -> Bool { lock.lock(); defer { lock.unlock() }; return store[idx] != nil || pending.contains(idx) }
+    func contains(_ idx: Int) -> Bool { lock.lock(); defer { lock.unlock() }; return held(idx) || pending.contains(idx) }
     /// 압축이 끝나 바로 꺼낼 수 있는가
-    func has(_ idx: Int) -> Bool { lock.lock(); defer { lock.unlock() }; return store[idx] != nil }
+    func has(_ idx: Int) -> Bool { lock.lock(); defer { lock.unlock() }; return held(idx) }
     /// [lo, hi) 의 모든 프레임을 바로 꺼낼 수 있는가 (압축 중인 것은 없는 것으로 친다: 실패하면 원본을 다시 디코딩해야 하므로)
     func covers(_ lo: Int, _ hi: Int) -> Bool {
         guard hi > lo else { return false }
         lock.lock(); defer { lock.unlock() }
-        for i in lo..<hi where store[i] == nil { return false }
+        for i in lo..<hi where !held(i) { return false }
         return true
     }
 
@@ -104,7 +132,7 @@ final class IntraProxy: @unchecked Sendable {
     func add(_ idx: Int, _ pb: CVPixelBuffer, generation gen0: Int? = nil) {
         lock.lock()
         if let gen0, gen0 != generation { lock.unlock(); return }
-        if store[idx] != nil || pending.contains(idx) || inFlight >= Self.maxPending { lock.unlock(); return }
+        if held(idx) || pending.contains(idx) || inFlight >= Self.maxPending { lock.unlock(); return }
         pending.insert(idx)
         inFlight += 1
         if colors == nil { colors = CVBufferCopyAttachments(pb, .shouldPropagate) as? [String: Any] }
@@ -117,20 +145,20 @@ final class IntraProxy: @unchecked Sendable {
     private func encode(_ idx: Int, _ pb: CVPixelBuffer, _ gen: Int) {
         defer { lock.lock(); inFlight -= 1; lock.unlock() }
         lock.lock(); let stale = gen != generation; lock.unlock()
-        guard !stale, let encoder else { lock.lock(); if gen == generation { pending.remove(idx) }; lock.unlock(); return }
-        let rc = VTCompressionSessionEncodeFrame(encoder, imageBuffer: pb, presentationTimeStamp: CMTime(value: Int64(idx), timescale: 1),
+        guard !stale, let encoder, let src = fit(pb) else { lock.lock(); if gen == generation { pending.remove(idx) }; lock.unlock(); return }
+        let rc = VTCompressionSessionEncodeFrame(encoder, imageBuffer: src, presentationTimeStamp: CMTime(value: Int64(idx), timescale: 1),
                                                  duration: .invalid, frameProperties: nil, infoFlagsOut: nil) { [weak self] status, _, sample in
             guard let self else { return }
             self.lock.lock()
             if gen == self.generation { self.pending.remove(idx) }
-            guard gen == self.generation, status == noErr, let sample, self.store[idx] == nil else { self.lock.unlock(); return }
+            guard gen == self.generation, status == noErr, let sample, !self.held(idx) else { self.lock.unlock(); return }
             if self.store.isEmpty, let fmt = CMSampleBufferGetFormatDescription(sample) {
                 DispatchQueue.global(qos: .utility).async { [weak self] in
                     guard let self else { return }
                     self.decodeLock.lock(); _ = self.session(for: fmt); self.decodeLock.unlock()
                 }
             }
-            self.store[idx] = sample
+            self.store[idx] = sample; self.noteIn(idx)
             self.bytes += CMSampleBufferGetTotalSampleSize(sample)
             if self.bytes > self.budget { self.evict() }
             let notify = self.onStored
@@ -140,11 +168,28 @@ final class IntraProxy: @unchecked Sendable {
         if rc != noErr { lock.lock(); if gen == generation { pending.remove(idx) }; lock.unlock() }
     }
 
+    /// encodeQueue 에서: 프록시 크기로 줄인다 (GPU). 같은 크기면 그대로
+    private func fit(_ pb: CVPixelBuffer) -> CVPixelBuffer? {
+        if CVPixelBufferGetWidth(pb) == width && CVPixelBufferGetHeight(pb) == height { return pb }
+        if scaler == nil { VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &scaler) }
+        guard let scaler else { return nil }
+        var o: CVPixelBuffer?
+        let attrs = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary
+        CVPixelBufferCreate(nil, width, height, CVPixelBufferGetPixelFormatType(pb), attrs, &o)
+        guard let o, VTPixelTransferSessionTransferImage(scaler, from: pb, to: o) == noErr else { return nil }
+        if let a = CVBufferCopyAttachments(pb, .shouldPropagate) { CVBufferSetAttachments(o, a, .shouldPropagate) }
+        return o
+    }
+
     private var _keyFrames: [Int] = []
     /// 키프레임의 프레임 번호 (정렬). 버릴 순서를 정하는 데 쓴다.
     var keyFrames: [Int] {
         get { lock.lock(); defer { lock.unlock() }; return _keyFrames }
-        set { lock.lock(); _keyFrames = newValue; lock.unlock() }
+        set {
+            lock.lock(); _keyFrames = newValue
+            perGOP = [:]; for i in store.keys { noteIn(i) }; for i in spilling.keys { noteIn(i) }; for i in disk.keys { noteIn(i) }
+            lock.unlock()
+        }
     }
 
     /// 원본에서 다시 디코딩하는 비용 (프레임 수): 자기 구간의 키프레임부터 이 프레임까지. 클수록 오래 걸리므로 오래 남긴다.
@@ -170,20 +215,54 @@ final class IntraProxy: @unchecked Sendable {
         // 버릴 순서: 먼 구간부터, 같은 구간에서는 키프레임에 가까운(싼) 것부터
         // 키프레임을 아직 모르면 프레임 거리로
         let f = _focus
+        // 넘칠 때: 파일이 있으면 압축된 바이트를 그대로 파일로 (먼 것부터), 파일도 가득이면 버린다
         let order = store.keys.map { i in (i, keys.isEmpty ? abs(i - f) : abs(Self.gop(i, keys: keys) - fg), Self.decodeCost(i, keys: keys)) }
             .sorted { a, b in a.1 != b.1 ? a.1 > b.1 : a.2 < b.2 }
         for (k, _, _) in order {
             if bytes <= budget * 9 / 10 { break }
-            if let s = store.removeValue(forKey: k) { bytes -= CMSampleBufferGetTotalSampleSize(s) }
+            guard let s = store.removeValue(forKey: k) else { continue }
+            let n = CMSampleBufferGetTotalSampleSize(s)
+            bytes -= n
+            if let spill, spill.reserve(n) {
+                if diskFormat == nil { diskFormat = CMSampleBufferGetFormatDescription(s) }
+                spilling[k] = s
+                let gen = generation
+                spill.write(s, length: n) { [weak self] off in
+                    guard let self else { return }
+                    self.lock.lock()
+                    if gen == self.generation, self.spilling.removeValue(forKey: k) != nil {
+                        if let off { self.disk[k] = (off, n) } else { self.noteOut(k) }
+                    }
+                    self.lock.unlock()
+                }
+            } else { noteOut(k) }
         }
+    }
+    /// lock 밖에서: 파일에 있는 한 장을 읽어 압축된 상태 그대로 되살린다
+    private func loadDisk(_ idx: Int) -> CMSampleBuffer? {
+        lock.lock(); let e = disk[idx]; let fmt = diskFormat; lock.unlock()
+        guard let e, let fmt, let spill, let data = spill.read(e.offset, e.length) else { return nil }
+        var block: CMBlockBuffer?
+        guard CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: e.length, blockAllocator: nil, customBlockSource: nil,
+                                                 offsetToData: 0, dataLength: e.length, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block) == noErr,
+              let block else { return nil }
+        data.withUnsafeBytes { _ = CMBlockBufferReplaceDataBytes(with: $0.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: e.length) }
+        var sb: CMSampleBuffer?
+        var size = e.length
+        guard CMSampleBufferCreateReady(allocator: nil, dataBuffer: block, formatDescription: fmt, sampleCount: 1, sampleTimingEntryCount: 0,
+                                        sampleTimingArray: nil, sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &sb) == noErr else { return nil }
+        return sb
     }
 
     /// 버리고 다시 (색인이 바뀌어 프레임 번호가 달라졌을 때)
     /// 압축 중인 것도 버린다 (generation 으로 결과를 받지 않는다)
-    func removeAll() { lock.lock(); store.removeAll(); pending.removeAll(); bytes = 0; generation += 1; ready.removeAll(); readyOrder.removeAll(); prefetchList.removeAll(); lock.unlock() }
+    func removeAll() { lock.lock(); store.removeAll(); spilling.removeAll(); disk.removeAll(); perGOP.removeAll(); pending.removeAll(); bytes = 0; generation += 1; ready.removeAll(); readyOrder.removeAll(); prefetchList.removeAll(); lock.unlock() }
     func remove(_ lo: Int, _ hi: Int) {
         lock.lock(); defer { lock.unlock() }
         for k in store.keys where k >= lo && k < hi { if let s = store.removeValue(forKey: k) { bytes -= CMSampleBufferGetTotalSampleSize(s) } }
+        for k in spilling.keys where k >= lo && k < hi { spilling[k] = nil }
+        for k in disk.keys where k >= lo && k < hi { disk[k] = nil }
+        perGOP = [:]; for i in store.keys { noteIn(i) }; for i in spilling.keys { noteIn(i) }; for i in disk.keys { noteIn(i) }
         pending.removeAll()
         generation += 1
         ready.removeAll(); readyOrder.removeAll(); prefetchList.removeAll()
@@ -201,7 +280,7 @@ final class IntraProxy: @unchecked Sendable {
     /// 이 프레임들을 (순서대로) 미리 풀어 둔다. 이전 목록은 버린다 (지난 방향·위치는 필요 없다).
     func prefetch(_ idxs: [Int]) {
         lock.lock()
-        prefetchList = idxs.filter { store[$0] != nil && ready[$0] == nil }
+        prefetchList = idxs.filter { held($0) && ready[$0] == nil }
         let start = !prefetching && !prefetchList.isEmpty
         if start { prefetching = true }
         lock.unlock()
@@ -213,7 +292,7 @@ final class IntraProxy: @unchecked Sendable {
             lock.lock()
             guard !prefetchList.isEmpty else { prefetching = false; lock.unlock(); return }
             let i = prefetchList.removeFirst()
-            let skip = ready[i] != nil || store[i] == nil
+            let skip = ready[i] != nil || !held(i)
             lock.unlock()
             if skip { continue }
             Perf.measure("proxy.prefetch") { _ = decodeOne(i) }
@@ -241,12 +320,20 @@ final class IntraProxy: @unchecked Sendable {
     }
 
     private func decodeOne(_ idx: Int) -> CVPixelBuffer? {
-        lock.lock(); let sample = store[idx]; let colors = self.colors; let hit = ready[idx]; lock.unlock()
-        guard let sample else { return nil }
+        lock.lock(); let mem = store[idx] ?? spilling[idx]; let colors = self.colors; let hit = ready[idx]; let gen0 = generation; lock.unlock()
         if let hit { return hit }
+        guard let sample = mem ?? loadDisk(idx) else {      // 파일에서 읽지 못함: 없는 것으로 (남겨 두면 covers 가 원본 디코딩을 막는다)
+            lock.lock(); if gen0 == generation, disk.removeValue(forKey: idx) != nil { noteOut(idx) }; lock.unlock()
+            return nil
+        }
         // 풀 수 없는 항목은 버린다: 남겨 두면 covers 가 원본 디코딩을 계속 막는다
         func drop() {
-            lock.lock(); if let s = store[idx], s === sample { store[idx] = nil; bytes -= CMSampleBufferGetTotalSampleSize(s) }; let lost = onLost; lock.unlock()
+            lock.lock()
+            if gen0 == generation, held(idx) {
+                if let s = store.removeValue(forKey: idx) { bytes -= CMSampleBufferGetTotalSampleSize(s) }
+                spilling[idx] = nil; disk[idx] = nil; noteOut(idx)
+            }
+            let lost = onLost; lock.unlock()
             lost?(idx)
         }
         guard let fmt = CMSampleBufferGetFormatDescription(sample) else { drop(); return nil }
@@ -279,7 +366,7 @@ final class IntraProxy: @unchecked Sendable {
             if let colors { CVBufferSetAttachments(out, colors as CFDictionary, .shouldPropagate) }
         }
         // 푸는 동안 버려졌으면(색인 변경 등) 돌려주지 않는다: 다른 프레임일 수 있다
-        lock.lock(); let valid = store[idx] === sample; if valid { keepReady(idx, out) }; lock.unlock()
+        lock.lock(); let valid = gen0 == generation && held(idx); if valid { keepReady(idx, out) }; lock.unlock()
         return valid ? out : nil
     }
 
@@ -346,4 +433,175 @@ final class IntraProxy: @unchecked Sendable {
     func flush() {
         encodeQueue.sync { if let encoder { VTCompressionSessionCompleteFrames(encoder, untilPresentationTimeStamp: .invalid) } }
     }
+}
+
+/// 프록시가 넘친 것을 담는 임시 파일 하나 (프록시 하나에 하나, 이 실행에서만 쓰고 닫을 때 지운다).
+/// 모든 파일을 합친 크기는 diskCap (기본 20GB, HIW_PROXY_DISK_GB) 을 넘지 않는다.
+final class ProxySpill: @unchecked Sendable {
+    static let dir: URL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("Hiw/proxy", isDirectory: true)
+    static let diskCap: Int = {
+        if let g = Double(ProcessInfo.processInfo.environment["HIW_PROXY_DISK_GB"] ?? "") { return Int(g * 1e9) }
+        return 20_000_000_000
+    }()
+    private static let total = NSLock()
+    nonisolated(unsafe) private static var used = 0
+    nonisolated(unsafe) private static var cleaned = false
+
+    private let fd: Int32
+    let url: URL
+    private let queue = DispatchQueue(label: "hiw.proxy.spill", qos: .utility)
+    private let lock = NSLock()
+    private var end: Int64 = 0
+    private var reserved = 0
+    var size: Int { lock.lock(); defer { lock.unlock() }; return Int(end) }
+
+    /// source: 원본 파일 (이름에 경로·크기·수정 시각을 넣는다: 원본이 바뀌면 다른 파일)
+    init?(source: URL, tag: String) {
+        Self.cleanOnce()
+        let a = try? FileManager.default.attributesOfItem(atPath: source.path)
+        let key = "\(source.path)|\((a?[.size] as? NSNumber)?.intValue ?? 0)|\((a?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
+        var h: UInt64 = 1469598103934665603
+        for b in key.utf8 { h = (h ^ UInt64(b)) &* 1099511628211 }
+        try? FileManager.default.createDirectory(at: Self.dir, withIntermediateDirectories: true)
+        url = Self.dir.appendingPathComponent(String(format: "%016llx-%@-p%d-%@.bin", h, tag, getpid(), String(UUID().uuidString.prefix(8))))
+        fd = open(url.path, O_RDWR | O_CREAT | O_TRUNC, 0o600)
+        if fd < 0 { return nil }
+    }
+    deinit {
+        close(fd); try? FileManager.default.removeItem(at: url)
+        Self.total.lock(); Self.used -= reserved; Self.total.unlock()
+    }
+    /// 처음 한 번: 지난 실행이 남긴 파일 (비정상 종료) 을 오래된 것부터 지운다 — 남은 합이 상한의 절반 아래가 되게
+    private static func cleanOnce() {
+        total.lock(); defer { total.unlock() }
+        guard !cleaned else { return }
+        cleaned = true
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey]) else { return }
+        var files = items.compactMap { u -> (URL, Date, Int)? in
+            let v = try? u.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+            return (u, v?.contentModificationDate ?? .distantPast, v?.fileSize ?? 0)
+        }.sorted { $0.1 < $1.1 }
+        var sum = files.reduce(0) { $0 + $1.2 }
+        while sum > diskCap / 2, !files.isEmpty { let f = files.removeFirst(); try? fm.removeItem(at: f.0); sum -= f.2 }
+        // 끝난 실행의 파일 (이름의 프로세스 번호가 살아 있지 않음) 은 모두 지운다. 다른 실행이 쓰는 중인 파일은 둔다
+        for f in files {
+            let parts = f.0.deletingPathExtension().lastPathComponent.split(separator: "-")
+            guard let p = parts.first(where: { $0.hasPrefix("p") }).flatMap({ Int32($0.dropFirst()) }) else { try? fm.removeItem(at: f.0); continue }
+            if kill(p, 0) != 0, errno == ESRCH { try? fm.removeItem(at: f.0) }
+        }
+    }
+    /// 자리 잡기: 전체 상한 안이면 true
+    func reserve(_ n: Int) -> Bool {
+        Self.total.lock(); defer { Self.total.unlock() }
+        guard Self.used + n <= Self.diskCap else { return false }
+        Self.used += n
+        lock.lock(); reserved += n; lock.unlock()
+        return true
+    }
+    /// 압축된 바이트를 파일 끝에 붙인다 (비동기). done(오프셋, 실패면 nil)
+    func write(_ s: CMSampleBuffer, length n: Int, done: @escaping @Sendable (Int64?) -> Void) {
+        nonisolated(unsafe) let s = s
+        queue.async { [self] in
+            guard let block = CMSampleBufferGetDataBuffer(s) else { done(nil); return }
+            var buf = [UInt8](repeating: 0, count: n)
+            guard CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: n, destination: &buf) == noErr else { done(nil); return }
+            lock.lock(); let off = end; end += Int64(n); lock.unlock()
+            let w = buf.withUnsafeBytes { pwrite(fd, $0.baseAddress, n, off) }
+            done(w == n ? off : nil)
+        }
+    }
+    func read(_ off: Int64, _ n: Int) -> Data? {
+        var d = Data(count: n)
+        let r = d.withUnsafeMutableBytes { pread(fd, $0.baseAddress, n, off) }
+        return r == n ? d : nil
+    }
+}
+
+/// 해상도 단계별 프록시 (긴 변 480 → 960 → 화면 크기, 최대 1600). 낮은 단계로 파일 전체를 먼저 덮고 남는 자원으로 가까운 곳부터 올린다.
+/// 화면에는 가진 것 중 가장 높은 단계를 쓴다 (원본이 오면 원본으로 바뀐다). 원본 디코딩 한 번이 여러 단계를 함께 채운다.
+final class TieredProxy: @unchecked Sendable {
+    static let edges = [480, 960, 1600]
+    let tiers: [IntraProxy]
+    private let lock = NSLock()
+    private var generation = 0
+    var all: Set<Int> { Set(tiers.indices) }
+
+    /// 메모리 용량 (모든 단계 합): 실제 메모리의 1/8 (32GB 에서 4GB). HIW_PROXY_MEM_MB 로 바꿀 수 있다
+    static var memoryBudget: Int {
+        if let mb = Int(ProcessInfo.processInfo.environment["HIW_PROXY_MEM_MB"] ?? "") { return mb << 20 }
+        return Int(ProcessInfo.processInfo.physicalMemory / 8)
+    }
+
+    init?(width: Int, height: Int, source: URL?, budget: Int = TieredProxy.memoryBudget, prefer: IntraProxy.Codec? = nil) {
+        let long = max(width, height)
+        var sizes: [(Int, Int)] = []
+        for e in Self.edges {
+            let edge = min(e, long)
+            let sc = Double(edge) / Double(long)
+            let w = max(2, Int((Double(width) * sc / 2).rounded()) * 2), h = max(2, Int((Double(height) * sc / 2).rounded()) * 2)
+            if sizes.last.map({ $0 == (w, h) }) ?? false { continue }
+            sizes.append((w, h))
+            if edge == long { break }
+        }
+        // 용량 나눔: 낮은 단계에 덜 (장이 작다), 높은 단계에 더
+        let shares = sizes.count == 1 ? [1.0] : sizes.count == 2 ? [0.4, 0.6] : [0.3, 0.3, 0.4]
+        var made: [IntraProxy] = []
+        for (i, (w, h)) in sizes.enumerated() {
+            let spill = source.flatMap { ProxySpill(source: $0, tag: "t\(i)-\(w)x\(h)") }
+            guard let p = IntraProxy(width: w, height: h, budget: Int(Double(budget) * shares[i]), prefer: prefer, spill: spill) else { return nil }
+            made.append(p)
+        }
+        tiers = made
+        self.shares = shares
+    }
+    private let shares: [Double]
+    /// 단계 t 가 쓸 파일 몫 (바이트, 파일이 없으면 0)
+    func diskShare(_ t: Int) -> Int { tiers[t].spills ? Int(Double(ProxySpill.diskCap) * shares[t]) : 0 }
+    /// 압축이 밀렸다: 미리 채우는 디코딩은 기다린다 (버리지 않게)
+    var backlogged: Bool { tiers.contains { $0.backlog > IntraProxy.maxPending * 3 / 4 } }
+
+    var focus: Int {
+        get { tiers[0].focus }
+        set { for t in tiers { t.focus = newValue } }
+    }
+    var keyFrames: [Int] {
+        get { tiers[0].keyFrames }
+        set { for t in tiers { t.keyFrames = newValue } }
+    }
+    var onStored: ((Int) -> Void)? { didSet { for t in tiers { t.onStored = onStored } } }
+    var onLost: ((Int) -> Void)? { didSet { for t in tiers { t.onLost = onLost } } }
+    /// 가장 낮은 단계의 장 수 (파일 전체 덮기 진행)
+    var count: Int { tiers[0].count }
+    var codecLabel: String { tiers[0].codecLabel }
+    var budget: Int { tiers.reduce(0) { $0 + $1.budget } }
+    var usedBytes: Int { tiers.reduce(0) { $0 + $1.usedBytes } }
+    var diskBytes: Int { tiers.reduce(0) { $0 + $1.diskBytes } }
+    var currentGeneration: Int { lock.lock(); defer { lock.unlock() }; return generation }
+
+    func add(_ idx: Int, _ pb: CVPixelBuffer, generation gen: Int? = nil, tiers mask: Set<Int>? = nil) {
+        if let gen, gen != currentGeneration { return }
+        for (i, t) in tiers.enumerated() where mask?.contains(i) ?? true { t.add(idx, pb) }
+    }
+    /// mask 의 모든 단계에 들어 있거나 압축 중인가
+    func contains(_ idx: Int, tiers mask: Set<Int>? = nil) -> Bool {
+        tiers.indices.allSatisfy { i in !(mask?.contains(i) ?? true) || tiers[i].contains(idx) }
+    }
+    /// 어느 단계에든 있는가
+    func has(_ idx: Int) -> Bool { tiers.contains { $0.has(idx) } }
+    func covers(_ lo: Int, _ hi: Int) -> Bool { tiers.contains { $0.covers(lo, hi) } }
+    /// 가장 높은 단계에서 한 장
+    func image(_ idx: Int) -> CVPixelBuffer? {
+        for t in tiers.reversed() where t.has(idx) { if let pb = t.image(idx) { return pb } }
+        return nil
+    }
+    /// 가진 것 중 가장 높은 단계에서 미리 풀어 둔다
+    func prefetch(_ idxs: [Int]) {
+        var per = [[Int]](repeating: [], count: tiers.count)
+        for i in idxs { if let t = tiers.indices.last(where: { tiers[$0].has(i) }) { per[t].append(i) } }
+        for (t, l) in per.enumerated() { tiers[t].prefetch(l) }
+    }
+    func remove(_ lo: Int, _ hi: Int) { lock.lock(); generation += 1; lock.unlock(); for t in tiers { t.remove(lo, hi) } }
+    func removeAll() { lock.lock(); generation += 1; lock.unlock(); for t in tiers { t.removeAll() } }
+    func shrink(_ f: Double) { for t in tiers { t.shrink(f) } }
 }
