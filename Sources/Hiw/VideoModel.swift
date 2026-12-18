@@ -120,7 +120,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         if let soft {
             let ahead = min(Int(1 / soft.frameDur), soft.frameCount - 1)
             for _ in 0..<300 where autoplay && !closed {          // 최대 30초
-                if soft.frame(ahead) != nil { break }
+                if soft.frame(ahead, wait: false) != nil { break }
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
         }
@@ -470,7 +470,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         let i = min(max(idx(at: t), 0), maxIdx)
         wanted = i
         soft.request(i, dir: 1, playing: true)
-        if i != displayedIdx, let pb = soft.frame(i) {
+        if i != displayedIdx, let pb = soft.frame(i, wait: false) {
             display.show(pb); displayedIdx = i; displayedExact = true; ownMode = true      // 재생 중에는 원본으로 바꾸지 않는다
             updateShown(seconds: soft.time(of: i))
         }

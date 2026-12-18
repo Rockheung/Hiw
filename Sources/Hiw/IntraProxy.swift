@@ -295,7 +295,8 @@ final class IntraProxy: @unchecked Sendable {
             let skip = ready[i] != nil || !held(i)
             lock.unlock()
             if skip { continue }
-            Perf.measure("proxy.prefetch") { _ = decodeOne(i) }
+            let pb = Perf.measure("proxy.prefetch") { decodeOne(i) }
+            if pb != nil { lock.lock(); let n = onStored; lock.unlock(); n?(i) }      // 기다리던 화면을 깨운다 (화면은 풀린 것만 꺼낸다)
         }
     }
     /// lock 안에서: 미리 푼 프레임을 넣는다 (넘치면 오래된 것부터)
@@ -310,6 +311,19 @@ final class IntraProxy: @unchecked Sendable {
             guard let j = readyOrder.firstIndex(where: { $0 != _focus }) else { break }
             ready[readyOrder.remove(at: j)] = nil
         }
+    }
+
+    /// 미리 풀어 둔 것만 (화면 스레드용: 풀지 않는다)
+    func ready(_ idx: Int) -> CVPixelBuffer? { lock.lock(); defer { lock.unlock() }; return ready[idx] }
+    /// 이 프레임을 가장 먼저 풀게 한다 (목록의 나머지는 그대로)
+    func want(_ idx: Int) {
+        lock.lock()
+        guard held(idx), ready[idx] == nil else { lock.unlock(); return }
+        prefetchList.removeAll { $0 == idx }; prefetchList.insert(idx, at: 0)
+        let start = !prefetching
+        if start { prefetching = true }
+        lock.unlock()
+        if start { prefetchQueue.async { [weak self] in self?.prefetchLoop() } }
     }
 
     /// 한 장을 돌려준다. 미리 풀어 두었으면 바로, 아니면 여기서 푼다 (동기). 없으면 nil.
@@ -592,6 +606,16 @@ final class TieredProxy: @unchecked Sendable {
     /// 가장 높은 단계에서 한 장
     func image(_ idx: Int) -> CVPixelBuffer? {
         for t in tiers.reversed() where t.has(idx) { if let pb = t.image(idx) { return pb } }
+        return nil
+    }
+    /// 화면 스레드용: 이미 풀어 둔 것 중 가장 높은 단계. 가진 단계가 아직 안 풀렸으면 먼저 풀게 하고 (다 풀리면 onStored 로 깨운다)
+    /// 그동안은 더 낮은 단계에 풀린 것이 있으면 그것을, 없으면 nil (화면은 지금 프레임을 둔다). 여기서 풀지 않는다.
+    func readyImage(_ idx: Int) -> CVPixelBuffer? {
+        var asked = false
+        for t in tiers.reversed() where t.has(idx) {
+            if let pb = t.ready(idx) { return pb }
+            if !asked { t.want(idx); asked = true }
+        }
         return nil
     }
     /// 가진 것 중 가장 높은 단계에서 미리 풀어 둔다

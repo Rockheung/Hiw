@@ -252,7 +252,7 @@ final class SoftFrameSource: @unchecked Sendable {
         let k = gopIndex(forFrame: idx)
         lock.lock(); let pb = gops[k]?.frames[idx]; lock.unlock()
         if let pb { return (pb, true) }
-        return frame(idx).map { ($0, false) }
+        return frame(idx, wait: false).map { ($0, false) }      // 화면 스레드: 프록시는 미리 풀린 것만
     }
 
     /// 목표 프레임을 원본에서 디코딩한다 (입력이 멈췄는데 프록시 프레임을 보고 있을 때). 이미 원본을 디코딩 중이면 그대로 둔다.
@@ -274,11 +274,13 @@ final class SoftFrameSource: @unchecked Sendable {
         schedule()
     }
 
-    func frame(_ idx: Int) -> CVPixelBuffer? {
+    /// wait: false 면 프록시는 미리 풀어 둔 것만 꺼낸다 (화면 스레드에서 풀지 않는다. 풀리면 onFrames 로 다시 묻는다)
+    func frame(_ idx: Int, wait: Bool = true) -> CVPixelBuffer? {
         let k = gopIndex(forFrame: idx)
         lock.lock(); let pb = gops[k]?.frames[idx]; let px = proxy; lock.unlock()
         if let pb { return pb }
         guard let px, px.has(idx) else { return nil }
+        if !wait { return px.readyImage(idx) }
         if let img = Perf.measure("lookup.proxyImage", { px.image(idx) }) { return img }
         // 프록시에서 풀지 못해 버렸다: 그 구간을 원본에서 다시 디코딩 (화면은 디코딩이 끝나면 onFrames 로 다시 묻는다)
         request(idx, dir: 0)
@@ -411,7 +413,8 @@ final class SoftFrameSource: @unchecked Sendable {
         evict(keep: Set(want))
         // 프록시에만 있는 프레임을 진행 방향으로 미리 풀어 둔다 (화면에 띄울 때 꺼내기만 하게). 멈춰 있으면 양쪽 몇 장.
         if let px = proxy {
-            let ahead = dir == 0 ? [1, -1, 2, -2] : (1...6).map { $0 * (dir > 0 ? 1 : -1) }      // 링(4장 이상)을 넘지 않게
+            // 화면 스레드는 풀지 않으므로 진행 방향으로 넉넉히 (링은 약 96MB: 화면 크기 4K 세로면 14장)
+            let ahead = dir == 0 ? [1, -1, 2, -2, 3, -3] : (1...10).map { $0 * (dir > 0 ? 1 : -1) } + [-dir]
             px.prefetch(([0] + ahead).map { idx + $0 }.filter { i in
                 i >= 0 && gops[gopIndex(forFrame: i)]?.frames[i] == nil
             })
