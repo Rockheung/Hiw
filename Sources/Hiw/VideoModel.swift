@@ -16,7 +16,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
 
 @MainActor final class VideoModel: ObservableObject {
     let url: URL
-    let asset: AVURLAsset
+    private(set) var asset: AVAsset      // 시간표 보정 파일이면 참조 영상 (RetimeMovie)
     let player: AVPlayer
     let output: AVPlayerItemVideoOutput
     let display = FrameDisplay()
@@ -163,7 +163,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             var skipped = false          // 인덱스가 없어 분석을 건너뜀
             // AVFoundation 은 조각난 mp4 를 열 때 조각 색인을 끝까지 훑는다 (네트워크 저장소에서는 수십 초~수 분).
             // 1.5초 안에 못 열면 기다리지 않고 FFmpeg 경로로 (FFmpeg 도 느리면 색인 없이 빠르게 연다).
-            let asset = self.asset
+            var asset = self.asset
             let tracks = await withTimeout(SoftFrameSource.quickOpen) { try? await asset.loadTracks(withMediaType: .video) }
             trace("tracks \(tracks == nil ? "timeout" : "ok")")
             if tracks == nil {
@@ -193,7 +193,20 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                    [kCMVideoCodecType_H264, kCMVideoCodecType_HEVC].contains(CMFormatDescriptionGetMediaSubType(fd)) {
                     let url = self.url
                     if await Task.detached(operation: { TimestampRepair.step(for: url) != nil }).value {
-                        useSoft = true; trace("retime: B 프레임인데 pts == dts → 소프트 경로")
+                        // 네이티브: 표시 순서로 다시 짠 참조 영상(원본 바이트를 가리킨다)을 AVPlayer 로 — 하드웨어 디코딩·재생·탐색 그대로.
+                        // 만들지 못하면 (POC 종류 등) FFmpeg 경로에서 시각을 다시 매긴다
+                        let built = await Task.detached { () -> UncheckedBox<AVMutableMovie>? in
+                            (try? await RetimeMovie.build(url: url)).map(UncheckedBox.init)
+                        }.value
+                        if let movie = built?.value {
+                            asset = movie; self.asset = movie
+                            let item = AVPlayerItem(asset: movie)
+                            player.currentItem?.remove(output); item.add(output)
+                            player.replaceCurrentItem(with: item); observeEnd(item)
+                            trace("retime: 참조 영상으로 AVPlayer")
+                        } else {
+                            useSoft = true; trace("retime: B 프레임인데 pts == dts → 소프트 경로")
+                        }
                     }
                 }
             } else {
@@ -633,3 +646,6 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         bulletTime = false; clock.bulletTime = false; soft?.bullet = false; mediaRate = 0; belowSince = nil
     }
 }
+
+/// 보내도 되는 것을 아는 값 (만든 뒤 한 스레드에서만 쓴다)
+struct UncheckedBox<T>: @unchecked Sendable { let value: T }
