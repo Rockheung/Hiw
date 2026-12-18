@@ -66,6 +66,69 @@ final class ProxyBench: XCTestCase {
         print(Perf.summary())
     }
 
+    /// 빠른 스와이프(bullet 아님) 뒤, 가 보지 않은 구간으로 거꾸로 키프레임을 넘는다 (수동 실행).
+    /// 화면처럼 목표가 없으면 목표 구간 키프레임을 대신 찾는다. 메인 스레드 lookup 비용은 bench.lookup.
+    func testSwipeThenColdBackward() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let path = env["HIW_BENCH_FILE"] else { throw XCTSkip("HIW_BENCH_FILE 없음") }
+        setenv("HIW_PROXY", "1", 1)
+        let s = try await SoftFrameSource.make(url: URL(fileURLWithPath: path))
+        s.allowHardware = env["HIW_BENCH_HW"] == "1"
+        while !s.indexed { try await Task.sleep(nanoseconds: 50_000_000) }
+        s.bullet = false
+        let top = Int(env["HIW_BENCH_TOP"] ?? "") ?? 21000, bottom = Int(env["HIW_BENCH_BOTTOM"] ?? "") ?? 20400
+        Perf.enabled = true; _ = Perf.stats(reset: true)
+        let lookups = LockedCounter()
+        // 화면 틱: 목표를 찾고, 없으면 키프레임 (softTick 처럼). 걸린 시간 기록
+        func tick(_ i: Int, dir: Int) -> Bool {
+            let t0 = Perf.now(); let r = s.lookup(i); Perf.record("bench.lookup", Perf.now() - t0); lookups.add()
+            if r != nil { return true }
+            if dir != 0, let key = s.keyframeIndex(of: wanted(i)) { let t1 = Perf.now(); _ = s.lookup(key); Perf.record("bench.lookup", Perf.now() - t1) }
+            return false
+        }
+        func wanted(_ i: Int) -> Int { i }
+        // 화면 스레드 흉내: 120Hz 로 지금 목표를 찾는다 (디코딩 스레드와 잠금을 다투는지)
+        let target = LockedCounter(), stop = LockedCounter()
+        let ui = Thread {
+            while stop.n == 0 {
+                let t0 = Perf.now(); _ = s.lookup(target.n); Perf.record("bench.uiLookup", Perf.now() - t0)
+                Thread.sleep(forTimeInterval: 1.0 / 120)
+            }
+        }
+        ui.qualityOfService = .userInteractive; ui.start()
+        defer { stop.add() }
+        // 1) 빠른 스와이프: 8ms 마다 6 프레임씩 정방향 (보이든 말든 다음 목표로)
+        var i = bottom, skipped = 0
+        while i < top {
+            i = min(i + 6, top); target.set(i); s.request(i, dir: 1)
+            if !tick(i, dir: 1) { skipped += 1 }
+            try await Task.sleep(nanoseconds: 8_000_000)
+        }
+        // 2) 가 보지 않은 앞쪽 구간: bottom 보다 두 구간 앞 키프레임 + 5 로 가서 한 장씩 거꾸로 (앞 구간 키프레임을 넘는다)
+        let kf = s.keyframes
+        let kb = s.keyframes.lastIndex(where: { s.frameIndex(round: $0) <= bottom }) ?? 0
+        guard kb >= 2 else { throw XCTSkip("앞 구간 없음") }
+        let start = s.frameIndex(round: kf[kb - 1]) + 5
+        var waits: [Double] = []
+        var j = start
+        for step in 0..<20 {
+            let d = step == 0 ? 0 : -1
+            if step > 0 { j -= 1 }
+            let t0 = Date()
+            target.set(j); s.request(j, dir: d)
+            while !tick(j, dir: d) {
+                if Date().timeIntervalSince(t0) > 60 { XCTFail("프레임 \(j) 60초"); break }
+                try await Task.sleep(nanoseconds: 4_000_000)
+            }
+            let w = Date().timeIntervalSince(t0); waits.append(w)
+            Perf.record("bench.latency", w)
+            if w > 0.05 { print(String(format: "LATE cold idx=%d wait=%.3f exact=%d", j, w, s.lookup(j)?.exact == true ? 1 : 0)) }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        print(String(format: "BENCH swipe: skipped=%d lookups=%d cold max=%.3fs sum=%.2fs", skipped, lookups.n, waits.max() ?? 0, waits.reduce(0, +)))
+        print(Perf.summary())
+    }
+
     /// 프록시에서 풀어 보여 주던 프레임이 refine 뒤 원본으로 바뀌는가
     func testRefineReplacesProxyFrame() async throws {
         guard let path = ProcessInfo.processInfo.environment["HIW_BENCH_FILE"] else { throw XCTSkip("HIW_BENCH_FILE 없음") }
@@ -198,4 +261,11 @@ final class ProxyBench: XCTestCase {
         let both = Double(n) / Date().timeIntervalSince(t0)
         print(String(format: "SPEED decode %.1f fps, decode+convert(%dx%d) %.1f fps", dec, w, h, both))
     }
+}
+
+final class LockedCounter: @unchecked Sendable {
+    private let l = NSLock(); private var v = 0
+    func add() { l.lock(); v += 1; l.unlock() }
+    func set(_ x: Int) { l.lock(); v = x; l.unlock() }
+    var n: Int { l.lock(); defer { l.unlock() }; return v }
 }

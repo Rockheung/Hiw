@@ -264,7 +264,7 @@ final class SoftFrameSource: @unchecked Sendable {
         lock.lock(); let pb = gops[k]?.frames[idx]; let px = proxy; lock.unlock()
         if let pb { return pb }
         guard let px, px.has(idx) else { return nil }
-        if let img = px.image(idx) { return img }
+        if let img = Perf.measure("lookup.proxyImage", { px.image(idx) }) { return img }
         // 프록시에서 풀지 못해 버렸다: 그 구간을 원본에서 다시 디코딩 (화면은 디코딩이 끝나면 onFrames 로 다시 묻는다)
         request(idx, dir: 0)
         return nil
@@ -325,9 +325,12 @@ final class SoftFrameSource: @unchecked Sendable {
     func request(_ idx: Int, dir: Int, playing: Bool = false) {
         let k = gopIndex(forFrame: idx)
         let keyframes = self.keyframes
+        // 재생·탐색을 시작하면 바로 (bullet time 이 아니어도): 지나가며 디코딩한 프레임을 모두 넣어 둔다.
+        // 프록시(압축 세션)를 만드는 데 약 80ms: 잠금 밖에서 만든다. 잠금 안에서 만들면 그동안 화면 스레드의 lookup 이 기다린다.
+        lock.lock(); let makeProxy = proxy == nil && needsProxy(keyframes); lock.unlock()
+        let made = makeProxy ? IntraProxy(width: outW, height: outH) : nil
         lock.lock(); defer { lock.unlock() }
-        // 재생·탐색을 시작하면 바로 (bullet time 이 아니어도): 지나가며 디코딩한 프레임을 모두 넣어 둔다
-        if proxy == nil, needsProxy(keyframes), let p = IntraProxy(width: outW, height: outH) {
+        if proxy == nil, let p = made {
             p.keyFrames = keyframes.map { frameIndex(round: $0) }
             // 기다리던 프레임(지금 보는 위치 근처)이 프록시에 들어오면 화면을 깨운다
             // 프록시가 풀지 못해 버린 프레임 (미리 풀다가): 지금 목표 근처면 다시 요청해 원본에서 디코딩하게 한다
