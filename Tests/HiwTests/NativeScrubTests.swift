@@ -109,3 +109,44 @@ final class NativeScrubTests: XCTestCase {
         print(Perf.summary())
     }
 }
+
+/// VideoModel 에 붙인 네이티브 탐색: 스텝 지연과 재생 넘기기 (HIW_NATIVE_FILE, 수동)
+@MainActor final class NativeModelTests: XCTestCase {
+    func testStepAndHandoff() async throws {
+        guard let path = ProcessInfo.processInfo.environment["HIW_NATIVE_FILE"] else { throw XCTSkip("HIW_NATIVE_FILE 없음") }
+        UserDefaults.standard.set(false, forKey: "play.autoplay")
+        let m = VideoModel(url: URL(fileURLWithPath: path))
+        defer { m.close() }
+        let t0 = Date()
+        while (m.loading || m.keyframes.count < 6 || m.scanning) && Date().timeIntervalSince(t0) < 20 { try await Task.sleep(nanoseconds: 20_000_000) }
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        func settle(_ want: Int) async -> Double {
+            let s = Date()
+            while m.displayedIdx != want, Date().timeIntervalSince(s) < 5 { try? await Task.sleep(nanoseconds: 1_000_000) }
+            return Date().timeIntervalSince(s) * 1000
+        }
+        m.seek(toKeyframe: 5)
+        try await Task.sleep(nanoseconds: 800_000_000)
+        let base = m.displayedIdx
+        XCTAssertGreaterThan(base, 0)
+        m.step(60); _ = await settle(base + 60)
+        var back: [Double] = []
+        for i in 1...20 { m.step(-1); back.append(await settle(base + 60 - i)) }
+        let sorted = back.sorted()
+        print(String(format: "MODEL back-1 med %.0f max %.0f ms (frame %d)", sorted[sorted.count / 2], sorted.last!, m.displayedIdx))
+        // 재생 넘기기: 보던 프레임 시각에서 AVPlayer 가 이어 재생한다
+        let shownT = Double(m.displayedIdx) * m.debugFrameDur
+        m.toggle()
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        let pt = m.player.currentTime().seconds
+        print(String(format: "MODEL handoff shown≈%.2fs player %.2fs rate %.1f ownMode %d", shownT, pt, m.player.rate, m.ownMode ? 1 : 0))
+        XCTAssertGreaterThan(m.player.rate, 0)
+        XCTAssertEqual(pt, shownT + 1, accuracy: 0.6)
+        m.toggle()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let paused = m.player.currentTime().seconds
+        _ = await settle(max(m.displayedIdx, 0))
+        try await Task.sleep(nanoseconds: 500_000_000)
+        print(String(format: "MODEL pause at %.2fs → native frame %d (%.2fs)", paused, m.displayedIdx, Double(m.displayedIdx) * m.debugFrameDur))
+    }
+}
