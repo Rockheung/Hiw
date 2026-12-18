@@ -40,8 +40,9 @@ final class SoftFrameSource: @unchecked Sendable {
         var startedBackground = false   // 미리 채우기로 엔진 자리를 잡았다 (도중에 지금 볼 구간이 돼도 bgBusy 는 이것으로 돌려준다)
         var rank = 0                // 미리 채우는 순서 (backgroundPlan 의 순서)
         var partial = false         // 미리 채우던 중 넘겨받음: 앞부분은 프록시에만 있을 수 있다
+        var paused = false          // 디코딩을 잠시 멈춤 (디코더 상태·받은 프레임은 그대로, 풀리면 이어서): 앞 구간에 CPU 를 넘길 때
     }
-    private let lock = NSLock()
+    private let lock = UnfairLock()      // 화면 스레드가 기다리면 쥐고 있는 (낮은 우선순위) 디코딩 스레드의 우선순위를 올린다 (NSLock 은 안 함)
     private var gops: [Int: GOP] = [:]
     private var lru: [Int] = []
     private var idle: [SoftwareVideoReader] = []      // 열어 둔 파일/디코더 재사용
@@ -356,7 +357,8 @@ final class SoftFrameSource: @unchecked Sendable {
         // 반대쪽은 방금 지나온 구간이라 대개 프록시에 있다 — 같이 디코딩하면 CPU 를 나눠 진행 방향 쪽이 느려진다.
         let margin = _bullet ? Double.infinity : 150 * frameDur
         let next = dir >= 0 && k + 1 < keyframes.count && time(of: idx) + margin >= keyframes[k + 1]
-        let prev = dir <= 0 && k > 0 && time(of: idx) - margin <= keyframes[k]
+        // 멈춰 있으면(dir 0) 위치와 무관하게 앞 구간도: 거꾸로 키프레임을 넘을 때가 가장 비싸다 (앞 구간 전체 디코딩, 4K AV1 약 1.7초)
+        let prev = dir <= 0 && k > 0 && (dir == 0 || time(of: idx) - margin <= keyframes[k])
         if dir <= 0 { if next { want.append(k + 1) }; if prev { want.append(k - 1) } }      // 멈춰 있으면 뒤쪽 먼저 (역방향이 비싸다)
         else { if prev { want.append(k - 1) }; if next { want.append(k + 1) } }
         let bg = playing ? [] : backgroundPlan(k, keyframes).filter { !want.contains($0) }
@@ -423,6 +425,8 @@ final class SoftFrameSource: @unchecked Sendable {
     // MARK: 엔진 자리 (동시 디코딩 상한: 하드웨어 1, 소프트웨어 2)
     // 빠르게 탐색해도 구간마다 디코더를 새로 띄우지 않는다. 자리가 없으면 기다리고, 기다리는 동안 필요 없어진 구간은 시작하지 않는다.
     static let maxSoftware = 2
+    /// 멈춰 있을 때 지금 구간을 잠시 멈추고 앞 구간으로 넘어가기 전에 목표 뒤로 받아 둘 프레임 수 (60fps 에서 0.25초: 재생을 시작하면 디코딩이 그 사이에 따라잡는다)
+    static let aheadBeforeHold = 15
     private var hwUsable: Bool { !hwBroken && allowHardware }
     /// lock 안에서
     private func free(_ hw: Bool) -> Bool { hw ? hwUsable && hwBusy == 0 : swBusy < Self.maxSoftware }
@@ -460,7 +464,17 @@ final class SoftFrameSource: @unchecked Sendable {
         // 소프트웨어 디코더 하나가 코어를 거의 다 쓰므로 같이 돌리면 지금 볼 구간이 절반 속도가 된다 (하드웨어 엔진은 따로라 괜찮다).
         let cur = gops[current]
         // 지금 볼 구간을 소프트웨어가 디코딩 중이거나 소프트웨어로 갈 차례일 때만 (못 시작하고 남은 구간·하드웨어가 맡은 구간은 막지 않는다)
-        let curPending = cur.map { c in
+        // 멈췄거나 거꾸로 가는 중이고 목표 프레임이 이미 나왔으면 막지 않는다: 남은 디코딩은 목표보다 뒤(앞으로 갈 때만 필요한) 프레임이고,
+        // 거꾸로 키프레임을 넘으면 앞 구간을 처음부터 끝까지 디코딩해야 해서 늦게 시작할수록 기다림이 길어진다.
+        let targetShown = lastRequest.map { r in r.1 <= 0 && cur?.frames[r.0] != nil } ?? false
+        // 그리고 앞 구간이 아직이면 지금 구간의 나머지는 잠시 멈춘다 (CPU 를 나눠 쓰면 앞 구간이 절반 속도가 된다).
+        // 멈춘 디코더는 자리와 상태를 그대로 두고 기다리므로 앞으로 돌아가도 키프레임부터 다시 디코딩하지 않는다. 앞 구간이 끝나면(schedule) 풀린다.
+        let prevG = current > 0 ? gops[current - 1] : nil
+        // 멈춰 있을 때(dir 0)는 목표 뒤로 aheadBeforeHold 장을 받아 둔 뒤에 멈춘다: 바로 앞으로 가거나 재생해도 기다리지 않게
+        let lead = lastRequest.map { r in r.1 < 0 || cur?.frames[r.0 + Self.aheadBeforeHold] != nil } ?? false
+        let hold = targetShown && lead && (prevG.map { !$0.done && !$0.cancelled && !$0.background } ?? false)
+        for g in gops.values { g.paused = hold && g === cur }
+        let curPending = !targetShown && cur.map { c in
             !c.done && !c.cancelled && (c.engines.contains(false) || (c.waiting && !(hwFaster && hwUsable)))
         } ?? false
         for (k, g) in order {
@@ -527,6 +541,7 @@ final class SoftFrameSource: @unchecked Sendable {
         var beyond = 0
         nonisolated(unsafe) var got = 0
         let ok = reader.run(from: start, keepGoing: { t, _ in
+            holdIfPaused(gop)
             lock.lock(); let c = gop.cancelled || gop.done; lock.unlock()
             if c { return false }
             // 다음 키프레임 뒤로 몇 패킷 더: 열린 GOP 에서 앞 구간에 보이는 프레임이 뒤늦게 디코딩되는 경우 대비
@@ -541,7 +556,7 @@ final class SoftFrameSource: @unchecked Sendable {
             let px = !gop.cancelled ? self.proxy : nil      // 취소된 구간은 넣지 않는다 (색인이 바뀌었을 수 있다)
             let pgen = px?.currentGeneration
             if !gop.cancelled, gop.frames[idx] == nil {
-                if !gop.background { gop.frames[idx] = pb }
+                if !gop.background { gop.frames[idx] = pb; if let r = self.lastRequest?.0, idx == r || idx == r + Self.aheadBeforeHold { self.schedule() } }
                 got += 1
             }
             let n = got
@@ -560,6 +575,15 @@ final class SoftFrameSource: @unchecked Sendable {
         return fine
     }
 
+    /// 멈춘 구간이면 풀리거나 취소될 때까지 기다린다 (디코딩 스레드에서, 잠금 밖)
+    private func holdIfPaused(_ gop: GOP) {
+        while true {
+            lock.lock(); let p = gop.paused && !gop.cancelled && !gop.done; lock.unlock()
+            if !p { return }
+            usleep(5_000)
+        }
+    }
+
     private func decodeSoftware(_ k: Int, _ gop: GOP) {
         let keyframes = self.keyframes, count = frameCount, tail = openTail(k)
         guard keyframes.indices.contains(k) else { return }
@@ -575,6 +599,7 @@ final class SoftFrameSource: @unchecked Sendable {
         var n = 0
         var wasBackground = gop.background
         reader.decode(from: start) { t, f in
+            holdIfPaused(gop)
             let idx = frameIndex(round: t)
             if idx >= hi { return false }
             if tail, t > time(of: count - 1) + frameDur * 0.5 { return false }      // 아직 색인되지 않은 프레임
@@ -587,7 +612,9 @@ final class SoftFrameSource: @unchecked Sendable {
             lock.unlock()
             // 이미 디코딩한 프레임은 취소됐더라도 저장한다 (빠른 탐색에서는 키프레임 한 장이 나오기 전에 목표가 다음 구간으로 넘어가곤 한다)
             if idx >= lo, !have, let pb = reader.scaler.convert(f) {
-                lock.lock(); if !gop.background { gop.frames[idx] = pb }; lock.unlock()
+                lock.lock()
+                if !gop.background { gop.frames[idx] = pb; if let r = lastRequest?.0, idx == r || idx == r + Self.aheadBeforeHold { schedule() } }      // 목표가 나왔다: 앞 구간을 바로 시작할 수 있다
+                lock.unlock()
                 n += 1; if n == 1 || n % 6 == 0 || c { onFrames?() }      // 첫 프레임은 바로 알린다
                 px?.add(idx, pb, generation: pgen)
             }
@@ -651,4 +678,13 @@ actor Gate {
     func leave() {
         if waiters.isEmpty { running -= 1 } else { waiters.removeFirst().resume() }
     }
+}
+
+/// os_unfair_lock: 기다리는 스레드의 우선순위를 쥔 스레드에 넘긴다. 같은 스레드에서 풀어야 하고 재진입하면 멈춘다 (NSLock 과 같은 쓰임).
+final class UnfairLock: @unchecked Sendable {
+    private let p: UnsafeMutablePointer<os_unfair_lock>
+    init() { p = .allocate(capacity: 1); p.initialize(to: os_unfair_lock()) }
+    deinit { p.deinitialize(count: 1); p.deallocate() }
+    @inline(__always) func lock() { os_unfair_lock_lock(p) }
+    @inline(__always) func unlock() { os_unfair_lock_unlock(p) }
 }

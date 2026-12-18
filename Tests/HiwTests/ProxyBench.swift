@@ -122,9 +122,15 @@ final class ProxyBench: XCTestCase {
             }
             let w = Date().timeIntervalSince(t0); waits.append(w)
             Perf.record("bench.latency", w)
+            if step == 0 { try await Task.sleep(nanoseconds: UInt64((Double(env["HIW_BENCH_IDLE"] ?? "") ?? 0) * 1e9)) }      // 멈춰 있는 시간
             if w > 0.05 { print(String(format: "LATE cold idx=%d wait=%.3f exact=%d", j, w, s.lookup(j)?.exact == true ? 1 : 0)) }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
+        // 3) 다시 앞으로: 처음 구간의 뒤쪽 (멈춰 둔 나머지를 이어서 디코딩하는가)
+        let back = start + (Int(env["HIW_BENCH_FWD"] ?? "") ?? 40)
+        let tf = Date(); target.set(back); s.request(back, dir: 1)
+        while !tick(back, dir: 1) { try await Task.sleep(nanoseconds: 4_000_000) }
+        print(String(format: "BENCH forward-return idx=%d wait=%.3fs", back, Date().timeIntervalSince(tf)))
         print(String(format: "BENCH swipe: skipped=%d lookups=%d cold max=%.3fs sum=%.2fs", skipped, lookups.n, waits.max() ?? 0, waits.reduce(0, +)))
         print(Perf.summary())
     }
