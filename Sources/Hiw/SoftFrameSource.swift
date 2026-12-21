@@ -635,7 +635,8 @@ final class SoftFrameSource: @unchecked Sendable {
         for g in gops.values { g.paused = hold && g === cur }
         // 네이티브 (세션 여럿): 화면 쪽 디코딩이 도는 동안 미리 채우기 세션은 잠시 멈춘다 (하드웨어 디코더를 나눠 쓰면 지금 볼 구간이 절반 속도)
         let busyFront = gops.values.contains { !$0.background && !$0.cancelled && !$0.done && !$0.paused && ($0.waiting || !$0.engines.isEmpty) }
-        if (maxHardware > 1 && busyFront) || swiping { for g in gops.values where g.background && g.engines.contains(true) { g.paused = true } }
+        // 디코드 엔진은 하나: 화면 쪽 디코딩이 도는 동안만 미리 채우기를 멈춘다. 스와이프 중이라도 화면 쪽이 쉬면 엔진을 놀리지 않는다
+        if maxHardware > 1, busyFront { for g in gops.values where g.background && g.engines.contains(true) { g.paused = true } }
         var bgSoft = gops.values.filter { $0.background && $0.engines.contains(false) && !$0.accel }.count
         var accelBusy = gops.values.filter { $0.accel && !$0.engines.isEmpty }.count
         let curPending = !targetShown && cur.map { c in
@@ -643,9 +644,11 @@ final class SoftFrameSource: @unchecked Sendable {
         } ?? false
         for (k, g) in order {
             if g.background {      // 미리 채우기: 하드웨어는 늘, 소프트웨어는 화면 쪽 일이 없을 때 한 구간만
-                if swiping { continue }      // 스와이프 중에는 새로 시작하지 않는다
+                if busyFront { continue }      // 화면 쪽 디코딩이 엔진을 쓰는 동안은 새로 시작하지 않는다
                 // 네이티브 (세션 여럿): 하나는 화면 쪽 몫으로 늘 비워 둔다 (미리 채우는 구간이 끝나기를 기다리지 않게)
-                let bgHW = maxHardware > 1 ? hwBusy < maxHardware - 1 : !(foreground && hwFaster)
+                // 엔진은 하나: 실제로 디코딩 중인 하드웨어 세션(멈춰 둔 세션은 빼고)이 없을 때 한 구간
+                let activeHW = gops.values.filter { $0.engines.contains(true) && !$0.paused && !$0.done && !$0.cancelled }.count
+                let bgHW = maxHardware > 1 ? activeHW == 0 : !(foreground && hwFaster)
                 if hwUsable, free(true), bgHW { start(k, g, hw: true) }
                 else if retimed, accelBusy == 0, free(false) { g.accel = true; start(k, g, hw: false); accelBusy += 1 }      // 보정 파일: 가속 몫 하나는 늘 (CPU 를 다투지 않는다)
                 else if !foreground, bgSoft == 0, free(false) { start(k, g, hw: false); bgSoft += 1 }
@@ -677,6 +680,7 @@ final class SoftFrameSource: @unchecked Sendable {
         defer {
             lock.lock()
             gop.engines.remove(hw); gop.engines.remove(false)
+            PTrace.log("done gop=\(k) bg=\(gop.background) hw=\(hw) cancelled=\(gop.cancelled)")
             if gop.startedBackground { bgBusy -= 1; gop.startedBackground = false }
             if gop.background, gop.done, !gop.cancelled { filled[k] = ((filled[k]?.0 ?? []).union(gop.tiers ?? Set(0..<(proxy?.tiers.count ?? 1))), Date()) }
             if gop.background, gops[k] === gop { gops[k] = nil }      // 프레임은 프록시에만 있다: 다음에 필요하면 프록시에서, 프록시가 버렸으면 다시 디코딩
