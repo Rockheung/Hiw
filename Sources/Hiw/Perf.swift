@@ -82,6 +82,8 @@ final class SwipeLatency {
     struct Summary {
         var shown: [Double] = [], missed: [Double] = []
         var span = 0.0, behind = 0.0, gapTime = 0.0, maxGap = 0
+        /// 화면 갱신 한 번 동안 목표가 움직인 만큼(그리자마자 떠도 생기는 차이)을 뺀 차이: 줄일 수 있는 지연
+        var excessTime = 0.0, maxExcess = 0
         var refresh = 0.0
     }
     private(set) var current = Summary()
@@ -92,6 +94,14 @@ final class SwipeLatency {
     private var target = -1, at = 0.0          // 지금 목표와 요청 시각 (0 = 이미 뜸)
     private var screen = -1                    // 화면에 떠 있는 프레임
     private var mark = 0.0                     // 마지막으로 누적한 시각
+    private var history: [(t: Double, idx: Int)] = []      // 최근 화면 갱신 한 번 동안의 목표 (요청 시각순)
+    /// 지금부터 화면 갱신 한 번 전까지 목표가 움직인 프레임 수
+    private func motion(at t: Double) -> Int {
+        guard current.refresh > 0, target >= 0 else { return 0 }
+        history.removeAll { $0.t < t - current.refresh * 2 }
+        let then = history.last(where: { $0.t <= t - current.refresh })?.idx ?? history.first?.idx ?? target
+        return abs(target - then)
+    }
 
     private func advance(to t: Double) {
         guard mark > 0, t > mark else { mark = max(mark, t); return }
@@ -101,6 +111,10 @@ final class SwipeLatency {
             current.behind += dt
             current.gapTime += Double(abs(target - screen)) * dt
             current.maxGap = max(current.maxGap, abs(target - screen))
+            // 기준 시각은 지금 (t 는 화면 갱신 목표 시각이라 미래: 그 기준으로 재면 움직임이 0 으로 잡힌다)
+            let ex = max(0, abs(target - screen) - motion(at: Perf.now()))
+            current.excessTime += Double(ex) * dt
+            current.maxExcess = max(current.maxExcess, ex)
         }
         mark = t
     }
@@ -112,6 +126,7 @@ final class SwipeLatency {
         // 못 뜬 목표: 화면 갱신 한 번보다 오래 머문 것만 (그보다 짧으면 입력이 갱신보다 잦아 원래 띄울 수 없다)
         if target >= 0, at > 0, now - at >= current.refresh, current.refresh > 0 { current.missed.append(now - at) }
         target = idx; at = now
+        history.append((now, idx))
     }
     /// 표시 계층이 알려 준: 프레임 idx 가 화면에 뜬 시각
     func onScreen(_ idx: Int, at t: Double, refresh: Double) {
@@ -123,13 +138,14 @@ final class SwipeLatency {
     func gestureEnded() {
         advance(to: Perf.now())
         guard !current.shown.isEmpty || !current.missed.isEmpty else { current = Summary(); mark = 0; return }
-        last = current; current = Summary(); target = -1; at = 0; mark = 0
+        last = current; current = Summary(); target = -1; at = 0; mark = 0; history = []
         func pct(_ v: [Double], _ p: Double) -> Double { v.isEmpty ? 0 : v.sorted()[min(v.count - 1, Int(Double(v.count) * p))] * 1000 }
         let l = last
-        let line = String(format: "swipe latency: refresh %.1fms | shown %d p50 %.1fms p95 %.1fms max %.1fms | missed %d p50 %.1fms | behind %.0f%% of %.2fs, gap avg %.1f max %d frames",
+        let line = String(format: "swipe latency: refresh %.1fms | shown %d p50 %.1fms p95 %.1fms max %.1fms | missed %d p50 %.1fms | behind %.0f%% of %.2fs, gap avg %.1f max %d frames | beyond refresh motion avg %.1f max %d",
                           l.refresh * 1000, l.shown.count, pct(l.shown, 0.5), pct(l.shown, 0.95), pct(l.shown, 1),
                           l.missed.count, pct(l.missed, 0.5),
-                          l.span > 0 ? l.behind / l.span * 100 : 0, l.span, l.behind > 0 ? l.gapTime / l.behind : 0, l.maxGap)
+                          l.span > 0 ? l.behind / l.span * 100 : 0, l.span, l.behind > 0 ? l.gapTime / l.behind : 0, l.maxGap,
+                          l.behind > 0 ? l.excessTime / l.behind : 0, l.maxExcess)
         FileHandle.standardError.write((line + "\n").data(using: .utf8)!)
         PTrace.log(line)
         Self.file?.write("\(Date()) \(line)\n".data(using: .utf8)!)

@@ -362,6 +362,9 @@ final class IntraProxy: @unchecked Sendable {
     private var _readyCap = 8
 
     /// 이 프레임들을 (순서대로) 미리 풀어 둔다. 이전 목록은 버린다 (지난 방향·위치는 필요 없다).
+    /// 마지막으로 잰 한 장 풀기 시간 (초, 0 = 아직)
+    private var lastDecode = 0.0
+    var decodeSeconds: Double { lock.lock(); defer { lock.unlock() }; return lastDecode }
     func prefetch(_ idxs: [Int]) {
         lock.lock()
         prefetchList = idxs.filter { held($0) && ready[$0] == nil }
@@ -447,6 +450,7 @@ final class IntraProxy: @unchecked Sendable {
         }
         VTDecompressionSessionWaitForAsynchronousFrames(decoder)
         Perf.record("proxy.decode", Perf.now() - t0)
+        lock.lock(); lastDecode = Perf.now() - t0; lock.unlock()
         guard rc == noErr, var out else { drop(); return nil }
         // ProRes 는 10비트 4:2:2 로 풀어 여기서 반올림해 8비트 4:2:0 으로 바꾼다 (M1 Max, 4K 실측):
         // - 4:2:0 으로 바로 풀면 VideoToolbox 변환에 밝기 이득 오차 (Y 192 에서 +0.8)
@@ -738,6 +742,8 @@ final class TieredProxy: @unchecked Sendable {
         return nil
     }
     /// 가진 것 중 가장 높은 단계에서 미리 풀어 둔다
+    /// 한 장 풀기 시간 (가진 단계 중 가장 긴 값)
+    var decodeSeconds: Double { tiers.map(\.decodeSeconds).max() ?? 0 }
     func prefetch(_ idxs: [Int]) {
         var per = [[Int]](repeating: [], count: tiers.count)
         for i in idxs { if let t = tiers.indices.last(where: { tiers[$0].has(i) }) { per[t].append(i) } }

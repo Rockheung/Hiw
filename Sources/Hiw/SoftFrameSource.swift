@@ -61,7 +61,8 @@ final class SoftFrameSource: @unchecked Sendable {
     private var hwBusy = 0, swBusy = 0
     private var planCenter = -1                       // 미리 채우기 계획을 짠 중심 구간
     private var lastReq: (idx: Int, at: Double)?      // 직전 요청 (스와이프 속도 측정)
-    private(set) var scrubFPS = 0.0                   // 지금 스와이프 속도 (프레임/초, 직전 두 요청에서 잰 값)
+    private(set) var scrubFPS = 0.0
+    private var reqStep = 0, reqInterval = 0.0        // 직전 두 요청 사이의 프레임 차·시간                   // 지금 스와이프 속도 (프레임/초, 직전 두 요청에서 잰 값)
     private var hwFPS = 0.0, swFPS = 0.0         // 이 파일에서 엔진별로 잰 디코딩 속도 (프레임/초, 평활)
 
     // MARK: 부분 인트라 프록시
@@ -473,7 +474,7 @@ final class SoftFrameSource: @unchecked Sendable {
         let neighbors = dir == 0 || playing || targetReady || outrun
         // 스와이프 속도: 직전 요청과의 프레임 차 ÷ 시간
         let now = ProcessInfo.processInfo.systemUptime
-        if let l = lastReq, now > l.at { scrubFPS = Double(abs(idx - l.idx)) / (now - l.at) }
+        if let l = lastReq, now > l.at { scrubFPS = Double(abs(idx - l.idx)) / (now - l.at); reqStep = idx - l.idx; reqInterval = now - l.at }
         lastReq = (idx, now)
         // 이웃 GOP 를 언제 준비하나: 지금 속도로 경계에 닿는 시간 ≤ 이웃 구간을 디코딩하는 시간(이 파일에서 잰 속도)이면 지금.
         // 아직 속도를 재지 못했으면(0) 바로 준비한다
@@ -517,8 +518,12 @@ final class SoftFrameSource: @unchecked Sendable {
         evict(keep: Set(want))
         // 프록시에만 있는 프레임을 진행 방향으로 미리 풀어 둔다 (화면에 띄울 때 꺼내기만 하게). 멈춰 있으면 양쪽 몇 장.
         if let px = proxy {
-            // 화면 스레드는 풀지 않으므로 진행 방향으로 넉넉히 (링은 약 96MB: 화면 크기 4K 세로면 14장)
-            let ahead = dir == 0 ? [1, -1, 2, -2, 3, -3] : (1...10).map { $0 * (dir > 0 ? 1 : -1) } + [-dir]
+            // 다음 요청들이 올 자리를 예측해 미리 푼다: 지금 요청 간격·프레임 차가 이어진다고 보고,
+            // 한 장 푸는 시간(잰 값) 동안 올 요청 수만큼 (풀기가 요청보다 느리면 그만큼 앞의 자리부터 겹쳐 둔다)
+            let d = px.decodeSeconds
+            let count = dir == 0 || reqInterval <= 0 || d <= 0 ? 1 : Int((d / reqInterval).rounded(.up)) + 1
+            let step = dir == 0 ? 1 : (reqStep != 0 ? reqStep : dir)
+            let ahead = dir == 0 ? [1, -1] : (1...count).map { $0 * step }
             px.prefetch(([0] + ahead).map { idx + $0 }.filter { i in
                 i >= 0 && gops[gopIndex(forFrame: i)]?.frames[i] == nil
             })
