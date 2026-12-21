@@ -130,6 +130,7 @@ final class SwipeLatency {
     }
     /// 표시 계층이 알려 준: 프레임 idx 가 화면에 뜬 시각
     func onScreen(_ idx: Int, at t: Double, refresh: Double) {
+        PTrace.log("screen \(idx) target=\(target) vsyncIn=\(String(format: "%.1f", (t - Perf.now()) * 1000))")
         advance(to: t)
         screen = idx
         current.refresh = refresh

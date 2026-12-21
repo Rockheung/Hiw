@@ -506,6 +506,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     private var standInAt = 0.0            // 키프레임을 대신 띄운 시각 (측정용, 0 = 없음)
     private func softTick() {
         guard let soft, wanted >= 0, !isPlaying, !(wanted == displayedIdx && displayedExact) else { return }
+        if PTrace.on { PTrace.log("tick want=\(wanted) shown=\(displayedIdx) proxyHas=\(soft.proxyHas(wanted))") }
         defer { markStandIn() }
         if let (pb, exact) = Perf.measure("main.lookup", { soft.lookup(wanted) }) {
             if wanted == displayedIdx, !exact { return }      // 같은 프록시 프레임: 원본을 기다린다

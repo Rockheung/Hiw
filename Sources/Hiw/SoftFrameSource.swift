@@ -116,6 +116,8 @@ final class SoftFrameSource: @unchecked Sendable {
         lock.lock(); let p = proxy; lock.unlock()
         return p?.tiers.map { ($0.count, $0.usedBytes, $0.diskBytes) } ?? []
     }
+    /// 추적용: 프록시에 이 프레임이 있는가 (풀렸는지와 무관)
+    func proxyHas(_ i: Int) -> Bool { lock.lock(); let p = proxy; lock.unlock(); return p?.has(i) ?? false }
     /// 프록시 압축 형식 (표시용). 프록시가 아직 없으면 nil
     var proxyCodec: String? { lock.lock(); let p = proxy; lock.unlock(); return p?.codecLabel }
 
