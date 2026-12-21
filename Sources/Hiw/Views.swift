@@ -749,7 +749,7 @@ struct PlayerPane: View {
         ZStack {
             if item.isVideo {
                 VideoDetail(url: item.url, rotation: rotation, fill: fill, zoom: $zoom, over: over, standIn: $standIn,
-                            onConverted: { onNav(MediaItem(url: $0, isVideo: true)) }).id(item.url)
+                            onConverted: { onNav(MediaItem(url: $0, isVideo: true)) }, onEdge: { go($0) }).id(item.url)
             } else { ImageDetail(url: item.url, rotation: rotation, fill: fill, zoom: $zoom).id(item.url) }
         }
         .overlay(alignment: .top) {      // 그리드와 같은 요소·크기: 좌상단 형식·코덱, 우상단 해상도·비트레이트
@@ -870,12 +870,13 @@ struct VideoDetail: View {
     let over: Bool          // 커서가 영상 영역 위에 있는가
     @Binding var standIn: String?     // 대신 띄운 프레임 표시 (상단 형식 칩 옆, MediaDetail 이 그린다)
     let onConverted: (URL) -> Void
+    var onEdge: (Int) -> Void = { _ in }      // 재생 경계 너머로 스와이프: 이전/다음 파일
     @State private var navigating = false       // 방금 탐색함
     @State private var nearBottom = false       // 커서가 아래쪽에 있음
-    init(url: URL, rotation: Int, fill: Bool, zoom: Binding<ZoomState>, over: Bool, standIn: Binding<String?>, onConverted: @escaping (URL) -> Void) {
+    init(url: URL, rotation: Int, fill: Bool, zoom: Binding<ZoomState>, over: Bool, standIn: Binding<String?>, onConverted: @escaping (URL) -> Void, onEdge: @escaping (Int) -> Void = { _ in }) {
         _m = StateObject(wrappedValue: VideoModel(url: url)); self.rotation = rotation; self.fill = fill; _zoom = zoom; self.over = over
         _standIn = standIn
-        self.onConverted = onConverted
+        self.onConverted = onConverted; self.onEdge = onEdge
     }
     /// 아래쪽 판(탐색 바): 마우스가 아래쪽에 있거나, 키로 탐색하거나, 스와이프하는 동안
     private var controls: Bool { navigating || nearBottom || m.swipeStrip }
@@ -975,7 +976,7 @@ struct VideoDetail: View {
             default: break
             }
         }
-        .onScrollX(enabled: over) { dx, shift, t in m.scrub(dx: dx, shift: shift, time: t) }
+        .onScrollX(enabled: over) { dx, shift, t in m.onEdge = onEdge; m.scrub(dx: dx, shift: shift, time: t) }
         .onDisappear { m.player.pause() }
     }
 }

@@ -643,8 +643,19 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         let factor = ScrubSettings.gain(speed: scrubSpeed, floor: floor) / (shift ? ScrubSettings.shiftDivisor : 1)
         clock.scrubbing = true; clock.scrubFactor = factor; clock.scrubFloor = floor            // 탐색 바 손잡이 크기로 강도를 보여 준다
         let step = Double(dx) * ScrubSettings.secondsPerPoint * factor
+        // 재생 경계: 이미 처음/끝에 닿은 채로 같은 방향으로 더 밀면 (사진 넘기기와 같은 거리) 이전/다음 파일로
+        let end = max(duration - 0.001, 0)
+        let atEdge = (dx < 0 && scrubTime <= 0) || (dx > 0 && scrubTime >= end)
+        if atEdge, duration > 0 {
+            edgePush += Double(dx)
+            if abs(edgePush) >= Self.edgeDistance, Date().timeIntervalSince(lastEdgeNav) > 0.5 {
+                lastEdgeNav = Date(); edgePush = 0
+                onEdge?(dx > 0 ? 1 : -1)
+                return
+            }
+        } else { edgePush = 0 }
         scrubTime += step
-        scrubTime = min(max(scrubTime, 0), max(duration - 0.001, 0))
+        scrubTime = min(max(scrubTime, 0), end)
         current = -1
         let i = idx(at: scrubTime)
         if i == lastFrame { return }
@@ -652,6 +663,13 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         swipeFrameChanged()
         present(i, dir: dx > 0 ? 1 : (dx < 0 ? -1 : dir))
     }
+
+    /// 재생 경계에서 더 민 거리 (pt). 사진 스와이프의 한 장 거리와 같다
+    static let edgeDistance = 30.0
+    private var edgePush = 0.0
+    private var lastEdgeNav = Date.distantPast
+    /// 경계 너머로 밀었다: -1 이전 파일, +1 다음 파일
+    var onEdge: ((Int) -> Void)?
 
     // MARK: 스와이프 중 가운데 키프레임 줄
     // 프레임이 계속 바뀌는 상태가 디바운스(gestureQuiet)보다 길어지면 그 시간에 걸쳐 흐려지고 (완전히 사라지지는 않음),
