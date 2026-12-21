@@ -58,6 +58,26 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     private var proxyMapTimer: Timer?
     static let proxyMapBuckets = 400
     /// 1초마다 메인 스레드 밖에서 다시 센다 (프록시가 있는 경로만)
+    /// 측정용 자동 스와이프: HIW_AUTOSWIPE="대기초:dx:횟수:간격ms;..." (dx 는 손가락 이동 pt, 양수 = 앞으로). 제스처 층을 거치지 않고 scrub 을 부른다
+    private func startAutoSwipe() {
+        guard let spec = ProcessInfo.processInfo.environment["HIW_AUTOSWIPE"] else { return }
+        let steps = spec.split(separator: ";").compactMap { p -> (Double, CGFloat, Int, Double)? in
+            let f = p.split(separator: ":").compactMap { Double($0) }
+            return f.count == 4 ? (f[0], CGFloat(f[1]), Int(f[2]), f[3] / 1000) : nil
+        }
+        Task { @MainActor [weak self] in
+            for (wait, dx, n, gap) in steps {
+                try? await Task.sleep(nanoseconds: UInt64(wait * 1e9))
+                PTrace.log("autoswipe dx=\(dx) n=\(n) gap=\(gap)")
+                for _ in 0..<n {
+                    guard let self, !self.closed else { return }
+                    self.scrub(dx: dx, shift: false)
+                    try? await Task.sleep(nanoseconds: UInt64(gap * 1e9))
+                }
+            }
+        }
+    }
+
     private func startProxyMap() {
         proxyMapTimer?.invalidate()
         proxyMapTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
@@ -258,7 +278,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                     sfs.onFrames = { [weak self] in DispatchQueue.main.async { self?.softTick() } }
                     // 나머지 색인은 뒤에서: 늘어날 때마다 키프레임 줄·탐색 바 길이를 갱신
                     sfs.onIndex = { [weak self] in DispatchQueue.main.async { self?.softIndexed() } }
-                    soft = sfs; startProxyMap()
+                    soft = sfs; startProxyMap(); startAutoSwipe()
                     softIndexed()
                     loading = false
                     problem = nil      // FFmpeg 로 보는 것은 안내하지 않는다 (느린 구간은 화면 구석의 로딩 표시가 알린다)
@@ -310,7 +330,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         // 지금까지 AVPlayer 격자로 그린 프레임 번호는 버린다 (격자가 바뀐다)
         poller?.invalidate(); poller = nil; pending = nil
         let at = currentSeconds()
-        soft = sfs; native = true; startProxyMap()
+        soft = sfs; native = true; startProxyMap(); startAutoSwipe()
         frameDur = sfs.frameDur
         displayedIdx = -1; lastFrame = -1
         if wanted >= 0 { wanted = sfs.index(at: at) }
