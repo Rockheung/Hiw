@@ -62,3 +62,36 @@ enum Perf {
         }.joined(separator: "\n")
     }
 }
+
+/// 스와이프 목표 프레임 지연 (늘 켜져 있다). 목표마다 요청 → 화면에 뜰 때까지의 시간,
+/// 뜨기 전에 다음 목표로 바뀌었으면 바뀔 때까지의 시간(못 뜬 목표)과 그때 화면과 목표의 프레임 차를 모은다.
+/// 제스처가 끝나면 한 줄로 요약해 stderr 와 추적 파일에 남기고, 지난 제스처 값은 last 로 읽는다.
+@MainActor
+final class SwipeLatency {
+    struct Summary { var shown: [Double] = []; var missed: [Double] = []; var gap: [Int] = [] }
+    private(set) var current = Summary()
+    private(set) var last = Summary()
+    private var target = -1, at = 0.0
+
+    func requested(_ idx: Int, displayed: Int) {
+        guard idx != target else { return }
+        let now = Perf.now()
+        if target >= 0 { current.missed.append(now - at); if displayed >= 0 { current.gap.append(abs(target - displayed)) } }
+        target = idx; at = now
+    }
+    func shown(_ idx: Int) {
+        guard idx == target, at > 0 else { return }
+        current.shown.append(Perf.now() - at); at = 0
+    }
+    func gestureEnded() {
+        guard !current.shown.isEmpty || !current.missed.isEmpty else { return }
+        last = current; current = Summary(); target = -1; at = 0
+        func pct(_ v: [Double], _ p: Double) -> Double { v.isEmpty ? 0 : v.sorted()[min(v.count - 1, Int(Double(v.count) * p))] * 1000 }
+        let g = last.gap.sorted()
+        let line = String(format: "swipe latency: shown %d p50 %.1fms p95 %.1fms max %.1fms | missed %d p50 %.1fms | gap p50 %d max %d",
+                          last.shown.count, pct(last.shown, 0.5), pct(last.shown, 0.95), pct(last.shown, 1),
+                          last.missed.count, pct(last.missed, 0.5), g.isEmpty ? 0 : g[g.count / 2], g.last ?? 0)
+        FileHandle.standardError.write((line + "\n").data(using: .utf8)!)
+        PTrace.log(line)
+    }
+}

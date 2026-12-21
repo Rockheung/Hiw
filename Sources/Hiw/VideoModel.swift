@@ -43,6 +43,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                 guard let self else { return }
                 if TrackpadContact.holding, !self.closed { self.armGestureTimer(); return }
                 self.gestureTimer = nil
+                self.latency.gestureEnded()
                 self.endSwipeStrip()
                 self.clock.scrubbing = false; self.clock.scrubFactor = 1; self.clock.scrubFloor = 1
                 if self.gestureResume, !self.closed, !self.isPlaying { self.gestureResume = false; self.toggle() }
@@ -389,6 +390,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             if Perf.enabled, wanted >= 0, displayedIdx != wanted { Perf.record("req.skipped", 0) }      // 보이기 전에 다음 목표로 바뀐 요청 (개수만)
             requestedAt = Perf.now()
         }
+        if d != 0 { latency.requested(i, displayed: displayedIdx) }
         wanted = i; dir = d
         // 탐색 바·시각은 늘 그리려는 목표 프레임 (화면에 무엇이 떠 있든: 기다리는 동안에도 손잡이가 손가락을 따라간다)
         updateShown(seconds: soft?.time(of: i) ?? midTime(i).seconds)
@@ -478,6 +480,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     // MARK: 소프트웨어 디코딩 경로
     /// 정지/스크럽 중: 요청한 프레임이 캐시에 있으면 그린다. 없으면 이전 프레임 유지(디코딩이 끝나면 다시 호출됨).
     private var requestedAt = 0.0          // 지금 목표를 요청한 시각 (측정용)
+    let latency = SwipeLatency()           // 스와이프 목표 프레임 지연 (늘)
     private var standInAt = 0.0            // 키프레임을 대신 띄운 시각 (측정용, 0 = 없음)
     private func softTick() {
         guard let soft, wanted >= 0, !isPlaying, !(wanted == displayedIdx && displayedExact) else { return }
@@ -488,6 +491,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             if wanted != displayedIdx { Perf.record(exact ? "latency.exact" : "latency.proxy", Perf.now() - requestedAt) }      // 요청 → 목표 프레임 표시
             if standInAt > 0 { Perf.record("standin.wait", Perf.now() - standInAt); standInAt = 0 }      // 키프레임 대기 → 목표 프레임
             displayedIdx = wanted; displayedExact = exact; ownMode = true
+            latency.shown(wanted)
             standInProxied = !exact
             updateShown(seconds: soft.time(of: wanted))
         }

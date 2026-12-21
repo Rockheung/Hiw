@@ -59,6 +59,8 @@ final class SoftFrameSource: @unchecked Sendable {
     private var maxHardware = 1
     var allowHardware = true                    // false: 소프트웨어만 (비교 시험용)
     private var hwBusy = 0, swBusy = 0
+    private var lastReq: (idx: Int, at: Double)?      // 직전 요청 (스와이프 속도 측정)
+    private(set) var scrubFPS = 0.0                   // 지금 스와이프 속도 (프레임/초, 직전 두 요청에서 잰 값)
     private var hwFPS = 0.0, swFPS = 0.0         // 이 파일에서 엔진별로 잰 디코딩 속도 (프레임/초, 평활)
 
     // MARK: 부분 인트라 프록시
@@ -459,11 +461,23 @@ final class SoftFrameSource: @unchecked Sendable {
         // 손이 이미 떠난 구간을 계속 푸는 몫이 컸다 (추적: 스와이프 중 프록시에 넣은 프레임의 1/4 이 이웃 구간 화면 쪽 디코딩)
         let targetReady = gops[k]?.frames[idx] != nil || (proxy?.has(idx) ?? false)
         let neighbors = dir == 0 || playing || targetReady
-        // 이웃 GOP 를 일찍 준비 (4K AV1 은 GOP 하나 디코딩에 수 초): 경계까지 150 프레임 안이면 진행 방향 쪽 이웃을.
-        let margin = 150 * frameDur
-        let next = neighbors && dir >= 0 && k + 1 < keyframes.count && time(of: idx) + margin >= keyframes[k + 1]
-        // 멈춰 있으면(dir 0) 위치와 무관하게 앞 구간도: 거꾸로 키프레임을 넘을 때가 가장 비싸다 (앞 구간 전체 디코딩, 4K AV1 약 1.7초)
-        let prev = neighbors && dir <= 0 && k > 0 && (dir == 0 || time(of: idx) - margin <= keyframes[k])
+        // 스와이프 속도: 직전 요청과의 프레임 차 ÷ 시간
+        let now = ProcessInfo.processInfo.systemUptime
+        if let l = lastReq, now > l.at { scrubFPS = Double(abs(idx - l.idx)) / (now - l.at) }
+        lastReq = (idx, now)
+        // 이웃 GOP 를 언제 준비하나: 지금 속도로 경계에 닿는 시간 ≤ 이웃 구간을 디코딩하는 시간(이 파일에서 잰 속도)이면 지금.
+        // 아직 속도를 재지 못했으면(0) 바로 준비한다
+        func reachBeforeDecoded(_ g: Int, framesToEdge: Int) -> Bool {
+            guard keyframes.indices.contains(g) else { return false }
+            let (lo, hi) = range(g, keyframes)
+            let fps = playing ? 1 / frameDur : scrubFPS
+            guard decodeFPS > 0, fps > 0 else { return true }
+            return Double(max(framesToEdge, 0)) / fps <= Double(hi - lo) / decodeFPS
+        }
+        let (curLo, curHi) = range(k, keyframes)
+        let next = neighbors && dir >= 0 && k + 1 < keyframes.count && reachBeforeDecoded(k + 1, framesToEdge: curHi - idx)
+        // 멈춰 있으면(dir 0) 위치와 무관하게 앞 구간도: 거꾸로 키프레임을 넘을 때가 가장 비싸다 (앞 구간 전체 디코딩)
+        let prev = neighbors && dir <= 0 && k > 0 && (dir == 0 || reachBeforeDecoded(k - 1, framesToEdge: idx - curLo))
         if dir <= 0 { if next { want.append(k + 1) }; if prev { want.append(k - 1) } }      // 멈춰 있으면 뒤쪽 먼저 (역방향이 비싸다)
         else { if prev { want.append(k - 1) }; if next { want.append(k + 1) } }
         // 미리 채우는 중인 구간은 (이웃이 되지 않는 한) 그대로 둔다: 배정 규칙(schedule)이 화면 쪽 일을 위해 소프트웨어 엔진에서 내린다
