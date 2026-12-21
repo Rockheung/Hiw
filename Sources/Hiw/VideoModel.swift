@@ -51,6 +51,24 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         }
     }
     @Published var keyframes: [CMTime] = []
+    /// 탐색 바의 프록시 지도: 칸마다 가진 가장 높은 단계 (-1 없음). proxyTiers 는 단계 수 (0 이면 프록시 없음)
+    @Published var proxyMap: [Int8] = []
+    @Published var proxyTiers = 0
+    private var proxyMapTimer: Timer?
+    static let proxyMapBuckets = 400
+    /// 1초마다 메인 스레드 밖에서 다시 센다 (프록시가 있는 경로만)
+    private func startProxyMap() {
+        proxyMapTimer?.invalidate()
+        proxyMapTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let soft = self.soft else { return }
+                Task.detached(priority: .utility) {
+                    let r = soft.proxyCoverage(buckets: VideoModel.proxyMapBuckets)
+                    await MainActor.run { if r.map != self.proxyMap { self.proxyMap = r.map }; if r.tiers != self.proxyTiers { self.proxyTiers = r.tiers } }
+                }
+            }
+        }
+    }
     @Published var current = -1
     @Published var shown = -1          // 필름스트립 강조/스크롤 대상 (현재 시각 이하의 가장 가까운 키프레임)
     @Published var loading = true
@@ -135,7 +153,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     }
 
     /// 화면을 떠날 때: 대기 중인 자동 재생을 취소하고 소리를 멈춘다.
-    func close() { closed = true; stillTimer?.invalidate(); scanTask?.cancel(); soft?.stopIndexing(); gestureTimer?.invalidate(); gestureTimer = nil; gestureResume = false; pausePlayback(); stopPlayTimer() }
+    func close() { closed = true; proxyMapTimer?.invalidate(); proxyMapTimer = nil; stillTimer?.invalidate(); scanTask?.cancel(); soft?.stopIndexing(); gestureTimer?.invalidate(); gestureTimer = nil; gestureResume = false; pausePlayback(); stopPlayTimer() }
     private func pausePlayback() { handoff += 1; player.pause(); audio?.pause(); clock.playing = false }
     private var poller: Timer?
     private var pollDeadline = Date.distantPast
@@ -235,7 +253,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                     sfs.onFrames = { [weak self] in DispatchQueue.main.async { self?.softTick() } }
                     // 나머지 색인은 뒤에서: 늘어날 때마다 키프레임 줄·탐색 바 길이를 갱신
                     sfs.onIndex = { [weak self] in DispatchQueue.main.async { self?.softIndexed() } }
-                    soft = sfs
+                    soft = sfs; startProxyMap()
                     softIndexed()
                     loading = false
                     problem = nil      // FFmpeg 로 보는 것은 안내하지 않는다 (느린 구간은 화면 구석의 로딩 표시가 알린다)
@@ -287,7 +305,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         // 지금까지 AVPlayer 격자로 그린 프레임 번호는 버린다 (격자가 바뀐다)
         poller?.invalidate(); poller = nil; pending = nil
         let at = currentSeconds()
-        soft = sfs; native = true
+        soft = sfs; native = true; startProxyMap()
         frameDur = sfs.frameDur
         displayedIdx = -1; lastFrame = -1
         if wanted >= 0 { wanted = sfs.index(at: at) }

@@ -91,6 +91,28 @@ struct SeekBar: View {
             ZStack(alignment: .leading) {
                 Capsule().fill(.white.opacity(0.28)).frame(height: h)
                 if let x = hoverX { Capsule().fill(.white.opacity(0.25)).frame(width: min(max(x, 0), w), height: h) }
+                // 프록시 지도: 프록시가 있는 구간. 원본에 가까운 단계일수록 지금 색(강조색), 작은 단계일수록 밝게
+                if m.proxyTiers > 0, !m.proxyMap.isEmpty {
+                    let map = m.proxyMap, top = max(m.proxyTiers - 1, 1)
+                    Canvas { c, size in
+                        let bw = size.width / CGFloat(map.count)
+                        let y = (size.height - h) / 2
+                        var b = 0
+                        while b < map.count {
+                            let t = map[b]; var e = b + 1
+                            while e < map.count && map[e] == t { e += 1 }
+                            if t >= 0 {
+                                let r = CGRect(x: CGFloat(b) * bw, y: y, width: CGFloat(e - b) * bw, height: h)
+                                let light = 0.65 * (1 - Double(t) / Double(top))      // 맨 위 단계 0 … 가장 낮은 단계 0.65
+                                c.fill(Path(r), with: .color(.accentColor.opacity(0.55)))
+                                if light > 0 { c.fill(Path(r), with: .color(.white.opacity(light))) }
+                            }
+                            b = e
+                        }
+                    }
+                    .frame(height: g.size.height).clipShape(Capsule().size(width: w, height: h).offset(y: (g.size.height - h) / 2))
+                    .allowsHitTesting(false)
+                }
                 Capsule().fill(Color.accentColor).frame(width: played, height: h)
                 // 키프레임 눈금 (너무 촘촘하면 생략)
                 if active, m.keyframes.count > 1, CGFloat(m.keyframes.count) * 4 < w {

@@ -88,6 +88,12 @@ final class SoftFrameSource: @unchecked Sendable {
     /// 시험 비교용: HIW_PROXY=0 이면 프록시를 쓰지 않는다
     static var proxyEnabled: Bool { ProcessInfo.processInfo.environment["HIW_PROXY"] != "0" }
     var proxyFrames: Int { lock.lock(); let p = proxy; lock.unlock(); return p?.count ?? 0 }
+    /// 탐색 바의 프록시 지도 (칸마다 가장 높은 단계, -1 = 없음)와 단계 수
+    func proxyCoverage(buckets: Int) -> (map: [Int8], tiers: Int) {
+        lock.lock(); let p = proxy, n = pts.count; lock.unlock()
+        guard let p else { return ([], 0) }
+        return (p.coverage(frames: n, buckets: buckets), p.tiers.count)
+    }
     /// 측정용: 단계별 (장 수, 메모리 바이트, 파일 바이트)
     var proxyTiers: [(count: Int, memory: Int, disk: Int)] {
         lock.lock(); let p = proxy; lock.unlock()

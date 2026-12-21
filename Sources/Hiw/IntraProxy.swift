@@ -90,6 +90,8 @@ final class IntraProxy: @unchecked Sendable {
     }
 
     var count: Int { lock.lock(); defer { lock.unlock() }; return store.count + spilling.count + disk.count }
+    /// 가진 프레임 번호 (메모리·파일). 탐색 바의 프록시 지도용
+    func heldIndices() -> [Int] { lock.lock(); defer { lock.unlock() }; return Array(store.keys) + Array(spilling.keys) + Array(disk.keys) }
     /// 파일로 넘긴 장 수·바이트
     var diskCount: Int { lock.lock(); defer { lock.unlock() }; return disk.count }
     var diskBytes: Int { spill?.size ?? 0 }
@@ -608,6 +610,22 @@ final class TieredProxy: @unchecked Sendable {
     var onLost: ((Int) -> Void)? { didSet { for t in tiers { t.onLost = onLost } } }
     /// 가장 낮은 단계의 장 수 (파일 전체 덮기 진행)
     var count: Int { tiers[0].count }
+    /// 탐색 바용 지도: 프레임 n 개를 buckets 칸으로 나눠, 칸마다 그 칸 프레임의 절반 이상을 덮는 가장 높은 단계 (없으면 -1)
+    func coverage(frames n: Int, buckets: Int) -> [Int8] {
+        guard n > 0, buckets > 0 else { return [] }
+        var total = [Int](repeating: 0, count: buckets)
+        for i in 0..<n { total[min(i * buckets / n, buckets - 1)] += 1 }
+        var best = [Int8](repeating: -1, count: buckets)
+        var atLeast = [Int](repeating: 0, count: buckets)      // 이 단계 이상이 덮는 프레임 수 (높은 단계부터 내려가며 누적)
+        var seen = Set<Int>()
+        for t in tiers.indices.reversed() {
+            for i in tiers[t].heldIndices() where i < n && seen.insert(i).inserted {
+                atLeast[min(i * buckets / n, buckets - 1)] += 1
+            }
+            for b in 0..<buckets where best[b] < 0 && total[b] > 0 && atLeast[b] * 2 >= total[b] { best[b] = Int8(t) }
+        }
+        return best
+    }
     var codecLabel: String { tiers[0].codecLabel }
     var budget: Int { tiers.reduce(0) { $0 + $1.budget } }
     var usedBytes: Int { tiers.reduce(0) { $0 + $1.usedBytes } }
