@@ -76,7 +76,7 @@ final class SoftFrameSource: @unchecked Sendable {
     static let swipeQuiet = 0.3        // 색인 전에 알게 된 중심 (초)
     /// 미리 채우기로 끝까지 디코딩한 구간 → (단계, 시각). 압축이 밀려 아직 저장되지 않았어도 잠시 다시 고르지 않는다 (같은 구간을 두 번 디코딩하던 문제)
     private var filled: [Int: (Set<Int>, Date)] = [:]
-    static let filledGrace = 15.0
+    static let filledGrace = 2.0      // 압축 대기열이 비는 동안만 (그 뒤 프레임이 버려졌으면 다시 고른다)
     private var _indexedSnapshot = false
     /// 가장 낮은 단계로 파일 전체를 덮는 중 (lock): 그동안은 가장 낮은 단계만 만든다. 화면 쪽 디코딩은 맨 위 단계도 (어차피 디코딩한 프레임)
     private var firstPass = true
@@ -408,7 +408,6 @@ final class SoftFrameSource: @unchecked Sendable {
         // 아직 시작하지 않은 미리 채우기는 버리고 지금 위치로 다시 짠다 (예전 계획이 남아 새 계획에 밀리거나 엉뚱한 곳을 채우지 않게)
         for (k, g) in gops where g.background && g.waiting && !g.cancelled {
             g.cancelled = true; gops[k] = nil
-            if let n = fillTries[k] { fillTries[k] = n - 1 }
         }
         let queued = gops.values.filter { $0.background && !$0.cancelled && !$0.done }.count
         guard queued < 2 else { return }
@@ -418,7 +417,6 @@ final class SoftFrameSource: @unchecked Sendable {
         let d = lastRequest?.1 ?? 0
         let k = gopIndex(forFrame: focusIdx ?? lastRequest?.0 ?? 0)
         for (r, (g, mask)) in fillPlan(k, d, kf, limit: 2 - queued).enumerated() {
-            fillTries[g, default: 0] += 1
             touch(g, background: true, rank: r, tiers: mask, kf)
         }
     }
@@ -682,6 +680,7 @@ final class SoftFrameSource: @unchecked Sendable {
             gop.engines.remove(hw); gop.engines.remove(false)
             PTrace.log("done gop=\(k) bg=\(gop.background) hw=\(hw) cancelled=\(gop.cancelled)")
             if gop.startedBackground { bgBusy -= 1; gop.startedBackground = false }
+            if gop.background, gop.done, !gop.cancelled { fillTries[k, default: 0] += 1 }      // 끝까지 디코딩한 시도만 센다 (취소는 세지 않는다)
             if gop.background, gop.done, !gop.cancelled { filled[k] = ((filled[k]?.0 ?? []).union(gop.tiers ?? Set(0..<(proxy?.tiers.count ?? 1))), Date()) }
             if gop.background, gops[k] === gop { gops[k] = nil }      // 프레임은 프록시에만 있다: 다음에 필요하면 프록시에서, 프록시가 버렸으면 다시 디코딩
             refill()
