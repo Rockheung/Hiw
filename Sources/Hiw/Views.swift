@@ -881,7 +881,7 @@ struct VideoDetail: View {
     private var controls: Bool { navigating || nearBottom || m.swipeStrip }
     private static let sheetHeight: CGFloat = 110
 
-    /// 영상 아래에 뜨는 어두운 판: 안내/변환, 파일 이름, 재생 조작 (키프레임 줄은 스와이프할 때 가운데에)
+    /// 영상 아래에 뜨는 어두운 판: 안내/변환, 파일 이름, 재생 조작 (키프레임 줄은 스와이프 중 커서가 아래쪽에 있을 때)
     private var sheet: some View {
         VStack(alignment: .leading, spacing: 4) {
             if let pr = m.problem {
@@ -903,6 +903,10 @@ struct VideoDetail: View {
                         }.controlSize(.small).disabled(m.converting)
                     }
                 }.padding(.horizontal, 8)
+            }
+            // 키프레임 줄: 스와이프 중이고 커서가 탐색 바가 뜨는 아래쪽에 있을 때만 (평소에는 영상을 가리지 않게)
+            if m.swipeStrip && nearBottom {
+                CenterKeyframeStrip(m: m).transition(.move(edge: .bottom).combined(with: .opacity))
             }
             HStack {
                 Text(m.url.lastPathComponent).lineLimit(1)
@@ -927,12 +931,8 @@ struct VideoDetail: View {
             .frame(width: g.size.width, height: g.size.height)
             .zoomable($zoom)
             .overlay(alignment: .bottom) { sheet.opacity(controls ? 1 : 0).allowsHitTesting(controls) }
-            .overlay(alignment: .center) {      // 스와이프 중: 가운데 반투명 키프레임 줄
-                if m.swipeStrip {
-                    CenterKeyframeStrip(m: m).opacity(m.swipeStripFaded ? CenterKeyframeStrip.fadedOpacity : 1).allowsHitTesting(false).transition(.opacity)
-                }
-            }
             .animation(.easeOut(duration: 0.18), value: controls)
+            .animation(.easeOut(duration: 0.15), value: m.swipeStrip && nearBottom)
             .contentShape(Rectangle())
             .onContinuousHover { phase in
                 if case .active(let p) = phase { nearBottom = p.y > g.size.height - Self.sheetHeight } else { nearBottom = false }
