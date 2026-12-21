@@ -109,7 +109,8 @@ final class SwipeLatency {
         let now = Perf.now()
         if mark == 0 { mark = now }
         advance(to: now)
-        if target >= 0, at > 0 { current.missed.append(now - at) }
+        // 못 뜬 목표: 화면 갱신 한 번보다 오래 머문 것만 (그보다 짧으면 입력이 갱신보다 잦아 원래 띄울 수 없다)
+        if target >= 0, at > 0, now - at >= current.refresh, current.refresh > 0 { current.missed.append(now - at) }
         target = idx; at = now
     }
     /// 표시 계층이 알려 준: 프레임 idx 가 화면에 뜬 시각

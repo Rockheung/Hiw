@@ -467,7 +467,10 @@ final class SoftFrameSource: @unchecked Sendable {
         // 스와이프 중(dir ≠ 0)에는 지금 목표가 나오기 전까지 이웃 구간을 디코딩하지 않는다: 이웃이 목표 구간과 하드웨어·CPU 를 나눠 쓰고,
         // 손이 이미 떠난 구간을 계속 푸는 몫이 컸다 (추적: 스와이프 중 프록시에 넣은 프레임의 1/4 이 이웃 구간 화면 쪽 디코딩)
         let targetReady = gops[k]?.frames[idx] != nil || (proxy?.has(idx) ?? false)
-        let neighbors = dir == 0 || playing || targetReady
+        // 손이 디코딩보다 빠르면(잰 스와이프 속도 > 잰 디코딩 속도) 지금 구간에서는 목표를 따라잡지 못한다: 손이 닿을 이웃도 같이 시작한다
+        // (동시 디코더 수와 무관하게 총 처리량은 같다 — DecodeThroughputTests — 따라잡지 못할 나머지 대신 손이 닿을 구간 앞부분을 푼다)
+        let outrun = dir != 0 && decodeFPS > 0 && scrubFPS > decodeFPS
+        let neighbors = dir == 0 || playing || targetReady || outrun
         // 스와이프 속도: 직전 요청과의 프레임 차 ÷ 시간
         let now = ProcessInfo.processInfo.systemUptime
         if let l = lastReq, now > l.at { scrubFPS = Double(abs(idx - l.idx)) / (now - l.at) }

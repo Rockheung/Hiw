@@ -12,7 +12,10 @@ final class SwipeLatencyTests: XCTestCase {
         l.onScreen(15, at: Perf.now() + 0.010, refresh: 1.0 / 120)   // 대신 띄운 프레임
         l.onScreen(20, at: Perf.now() + 0.030, refresh: 1.0 / 120)   // 목표
         l.requested(30)
+        usleep(20_000)                                   // 화면 갱신(8.3ms)보다 오래 머문 목표
         l.requested(40)                                  // 30 은 못 뜸
+        l.requested(41)                                  // 갱신보다 짧게 머문 40 은 못 뜬 것으로 세지 않는다
+        l.requested(40)
         l.onScreen(40, at: Perf.now() + 0.050, refresh: 1.0 / 120)
         l.gestureEnded()
         let s = l.last
