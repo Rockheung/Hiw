@@ -63,7 +63,7 @@ final class SoftFrameSource: @unchecked Sendable {
 
     // MARK: 부분 인트라 프록시
     // 키프레임 간격이 길어 역방향으로 키프레임을 넘을 때 앞 구간 전체를 디코딩하는 시간이 체감될 만한 파일이면 저절로 켜진다 (needsProxy).
-    // 켜지면 디코딩한 프레임을 모두 프록시에도 넣고, 재생 중이 아니면(멈춤·스와이프·bullet time) 지금 위치 주변(뒤쪽 우선)을 남는 엔진으로 미리 채운다 (backgroundPlan):
+    // 켜지면 디코딩한 프레임을 모두 프록시에도 넣고, 재생 중이 아니면(멈춤·스와이프) 지금 위치 주변(뒤쪽 우선)을 남는 엔진으로 미리 채운다 (backgroundPlan):
     // 손이 쉬는 동안 채워 두면 처음 가는 구간을 거꾸로 넘을 때의 대기가 없어진다.
     private var proxy: TieredProxy?
     private var pressure: DispatchSourceMemoryPressure?
@@ -78,15 +78,6 @@ final class SoftFrameSource: @unchecked Sendable {
     private var bgIdle: [SoftwareVideoReader] = []      // 미리 채우기 전용 (스레드를 코어의 7할로)
     /// 미리 채우기 소프트웨어 디코더의 스레드 수: 코어의 5할
     static let fillThreads = max(1, ProcessInfo.processInfo.activeProcessorCount * 5 / 10)      // 압축·파일 쓰기 몫을 남겨 전체 7할 안으로
-    /// bullet time (VideoModel 이 알려 준다): 이웃 구간을 거리와 무관하게 미리 디코딩하고, 프록시 범위를 넓힌다
-    var bullet: Bool {
-        get { lock.lock(); defer { lock.unlock() }; return _bullet }
-        set {
-            lock.lock(); defer { lock.unlock() }
-            _bullet = newValue
-        }
-    }
-    private var _bullet = false
     private var bgBusy = 0
     private var current = -1          // 지금 볼 구간 (마지막 request)
     private var lastRequest: (Int, Int)?
@@ -407,7 +398,7 @@ final class SoftFrameSource: @unchecked Sendable {
     func request(_ idx: Int, dir: Int, playing: Bool = false) {
         let k = gopIndex(forFrame: idx)
         let keyframes = self.keyframes
-        // 재생·탐색을 시작하면 바로 (bullet time 이 아니어도): 지나가며 디코딩한 프레임을 모두 넣어 둔다.
+        // 재생·탐색을 시작하면 바로 : 지나가며 디코딩한 프레임을 모두 넣어 둔다.
         // 프록시(압축 세션)를 만드는 데 약 80ms: 잠금 밖에서 만든다. 잠금 안에서 만들면 그동안 화면 스레드의 lookup 이 기다린다.
         lock.lock(); let makeProxy = proxy == nil && needsProxy(keyframes); lock.unlock()
         let made = makeProxy ? newProxy(keyframes) : nil
@@ -417,10 +408,8 @@ final class SoftFrameSource: @unchecked Sendable {
         proxy?.focus = idx
         // 순서가 우선순위: 지금 볼 구간을 먼저 등록하고(이웃이 먼저 엔진 자리를 차지하지 않게), 이웃은 나중에 등록한 쪽이 먼저 (진행 방향 쪽)
         var want = [k]
-        // 이웃 GOP 를 일찍 준비 (4K AV1 은 GOP 하나 디코딩에 수 초). bullet time 에서는 진행 방향 쪽을 거리와 무관하게:
-        // 프레임 단위로 보는데, 역방향으로 키프레임을 넘으면 앞 구간을 끝까지 디코딩해야 목표 프레임이 나온다.
-        // 반대쪽은 방금 지나온 구간이라 대개 프록시에 있다 — 같이 디코딩하면 CPU 를 나눠 진행 방향 쪽이 느려진다.
-        let margin = _bullet ? Double.infinity : 150 * frameDur
+        // 이웃 GOP 를 일찍 준비 (4K AV1 은 GOP 하나 디코딩에 수 초): 경계까지 150 프레임 안이면 진행 방향 쪽 이웃을.
+        let margin = 150 * frameDur
         let next = dir >= 0 && k + 1 < keyframes.count && time(of: idx) + margin >= keyframes[k + 1]
         // 멈춰 있으면(dir 0) 위치와 무관하게 앞 구간도: 거꾸로 키프레임을 넘을 때가 가장 비싸다 (앞 구간 전체 디코딩, 4K AV1 약 1.7초)
         let prev = dir <= 0 && k > 0 && (dir == 0 || time(of: idx) - margin <= keyframes[k])

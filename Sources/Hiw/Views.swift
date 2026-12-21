@@ -891,7 +891,7 @@ struct VideoDetail: View {
                     if let e = m.convertError { Text(e).font(.caption2).foregroundStyle(.red).lineLimit(2) }
                     Spacer()
                     if m.converting { ProgressView().controlSize(.small) }
-                    // 디코딩하지 못하는 코덱은 변환 없이 FFmpeg 로 보고, bullet time 의 프록시는 저절로 만든다 (SoftFrameSource)
+                    // 디코딩하지 못하는 코덱은 변환 없이 FFmpeg 로 보고, 프록시는 저절로 만든다 (SoftFrameSource)
                     if !m.undecodable {
                         Button("열화 없이 변환") {
                             m.converting = true; m.convertError = nil
@@ -929,7 +929,7 @@ struct VideoDetail: View {
             .overlay(alignment: .bottom) { sheet.opacity(controls ? 1 : 0).allowsHitTesting(controls) }
             .overlay(alignment: .center) {      // 스와이프 중: 가운데 반투명 키프레임 줄
                 if m.swipeStrip {
-                    CenterKeyframeStrip(m: m).opacity(m.bulletTime ? 0 : m.swipeStripFaded ? CenterKeyframeStrip.fadedOpacity : 1).allowsHitTesting(false).transition(.opacity)
+                    CenterKeyframeStrip(m: m).opacity(m.swipeStripFaded ? CenterKeyframeStrip.fadedOpacity : 1).allowsHitTesting(false).transition(.opacity)
                 }
             }
             .animation(.easeOut(duration: 0.18), value: controls)

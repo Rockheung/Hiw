@@ -468,13 +468,13 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             standInProxied = !exact
             updateShown(seconds: soft.time(of: wanted))
         }
-        // 목표 프레임이 아직이면: 빠른 스와이프(bullet time 아님)에서는 목표 구간의 키프레임을 띄워 두고 기다린다.
+        // 목표 프레임이 아직이면: 앞으로 스와이프할 때는 목표 구간의 키프레임을 띄워 두고 기다린다.
         // 목표는 그대로 (디코딩은 계속 목표를 향한다). 키프레임은 구간 디코딩이 가장 먼저 내놓는 프레임이라 바로 나온다.
-        // 다른 중간 프레임은 띄우지 않는다. bullet time 에서는 키프레임이 멀어 띄우지 않고 지금 프레임을 둔다.
+        // 다른 중간 프레임은 띄우지 않는다.
         // 거꾸로 갈 때는 띄우지 않는다: 목표 구간의 키프레임은 목표보다 앞이라 화면이 뒤로 튀었다가 목표에서 다시 앞으로 튄다.
         // 마지막으로 그린 목표 프레임을 그대로 둔다. 정방향이라도 키프레임이 지금 그린 프레임보다 앞이면(같은 구간 안) 띄우지 않는다:
         // 대신 띄우는 프레임은 스와이프 반대 방향으로 움직이지 않는다.
-        else if dir > 0, !bulletTime, let key = soft.keyframeIndex(of: wanted), key > displayedIdx, let (pb, _) = soft.lookup(key) {
+        else if dir > 0, let key = soft.keyframeIndex(of: wanted), key > displayedIdx, let (pb, _) = soft.lookup(key) {
             display.show(pb)
             displayedIdx = key; displayedExact = false; ownMode = true; standInProxied = false
             if Perf.enabled, standInAt == 0 { standInAt = Perf.now(); Perf.record("standin.shown", 0) }
@@ -625,7 +625,6 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         let factor = ScrubSettings.gain(speed: scrubSpeed, floor: floor) / (shift ? ScrubSettings.shiftDivisor : 1)
         clock.scrubbing = true; clock.scrubFactor = factor; clock.scrubFloor = floor            // 탐색 바 손잡이 크기로 강도를 보여 준다
         let step = Double(dx) * ScrubSettings.secondsPerPoint * factor
-        updateBulletTime(step: step, dt: dt, shift: shift, now: time)
         scrubTime += step
         scrubTime = min(max(scrubTime, 0), max(duration - 0.001, 0))
         current = -1
@@ -641,39 +640,6 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     // 손가락은 그대로인데 프레임 변화가 디바운스만큼 멈추면 같은 시간에 걸쳐 다시 보인다. 제스처가 끝나면 사라진다.
     @Published var swipeStrip = false
     @Published var swipeStripFaded = false
-    // MARK: bullet time — 손가락을 댄 채 실제 재생(1×)보다 느리게 탐색하는 상태. 탐색 바 손잡이가 커지고 가운데 키프레임 줄은 숨는다.
-    // 들어감: 손가락이 닿은 상태에서 탐색 속도 < bulletEnter 가 디바운스(gestureQuiet) 동안 유지 (Shift 정밀 탐색은 바로)
-    // 나옴: 탐색 속도 > bulletExit (히스테리시스: 기준 근처에서 깜빡이지 않게), 또는 손을 뗌 (관성 구간은 bullet time 이 아니다)
-    // 기준은 영상마다 그 영상의 스와이프 곡선에서 구한다 (곡선의 하한이 프레임레이트로 정해지므로 고정 배속은 영상마다 의미가 달라진다):
-    // 이득이 가능한 범위의 하위 bulletEnterFraction(25%)이 되는 손가락 속도에서의 탐색 속도로 들어가고, 하위 35% 에서 나온다.
-    // 설정 키: scrub.bulletEnterFraction / scrub.bulletExitFraction
-    static var bulletEnterFraction: Double { let v = UserDefaults.standard.double(forKey: "scrub.bulletEnterFraction"); return v > 0 ? v : 0.25 }
-    static var bulletExitFraction: Double { let v = UserDefaults.standard.double(forKey: "scrub.bulletExitFraction"); return v > 0 ? v : 0.35 }
-    /// 곡선 위치 q(0 = 가장 느림 … 1 = 기준 이득)에 해당하는 탐색 속도 (영상 초 / 실제 초)
-    private func bulletRate(_ q: Double) -> Double {
-        let floor = ScrubSettings.slowFactor(frameDur: frameDur)
-        // 이득 = floor + (1 − floor)·(1 − e^−(v/v0)^p) → (1 − e^−x) = q 인 손가락 속도 v
-        let v = ScrubSettings.curveSpeed * pow(-log(1 - min(max(q, 0.001), 0.999)), 1 / ScrubSettings.curveExponent)
-        return v * ScrubSettings.secondsPerPoint * (floor + (1 - floor) * q)
-    }
-    var bulletEnter: Double { bulletRate(Self.bulletEnterFraction) }
-    var bulletExit: Double { bulletRate(Self.bulletExitFraction) }
-    @Published var bulletTime = false
-    private var mediaRate = 0.0              // 탐색 속도: 영상 초 / 실제 초 (평활)
-    private var belowSince: Double?
-    private func updateBulletTime(step: Double, dt: Double, shift: Bool, now: Double) {
-        let inst = abs(step) / dt
-        mediaRate = mediaRate == 0 ? inst : mediaRate * 0.6 + inst * 0.4
-        var on = bulletTime
-        if !TrackpadContact.fingersDown { on = false; belowSince = nil }
-        else if shift { on = true }
-        else if on { if mediaRate > bulletExit { on = false; belowSince = nil } }
-        else if mediaRate < bulletEnter {
-            if belowSince == nil { belowSince = now }
-            if now - belowSince! >= Self.gestureQuiet { on = true }
-        } else { belowSince = nil }
-        if on != bulletTime { withAnimation(PlaybackClock.knobAnimation) { bulletTime = on; clock.bulletTime = on }; soft?.bullet = on }
-    }
     private var changeRunStart: Double?
     private var stillTimer: Timer?
     private func swipeFrameChanged() {
@@ -696,7 +662,6 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         guard swipeStrip else { return }
         withAnimation(.easeOut(duration: Self.gestureQuiet)) { swipeStrip = false }
         swipeStripFaded = false
-        bulletTime = false; clock.bulletTime = false; soft?.bullet = false; mediaRate = 0; belowSince = nil
     }
 }
 
