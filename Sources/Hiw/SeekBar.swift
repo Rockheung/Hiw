@@ -91,7 +91,7 @@ struct SeekBar: View {
             ZStack(alignment: .leading) {
                 Capsule().fill(.white.opacity(0.28)).frame(height: h)
                 if let x = hoverX { Capsule().fill(.white.opacity(0.25)).frame(width: min(max(x, 0), w), height: h) }
-                Capsule().fill(Color.accentColor).frame(width: played, height: h)
+                // 재생한 쪽을 강조색으로 칠하지 않는다: 막대의 색은 프록시 지도만 (위치는 손잡이로)
                 // 프록시 지도 (재생 위치 앞뒤 모두): 프록시가 있는 구간. 원본에 가까운 단계일수록 지금 색(강조색), 작은 단계일수록 밝게
                 if m.proxyTiers > 0, !m.proxyMap.isEmpty {
                     let map = m.proxyMap, top = max(m.proxyTiers - 1, 1)
@@ -113,9 +113,6 @@ struct SeekBar: View {
                     }
                     .frame(height: g.size.height).clipShape(Capsule().size(width: w, height: h).offset(y: (g.size.height - h) / 2))
                     .allowsHitTesting(false)
-                }
-                if m.proxyTiers > 0, !m.proxyMap.isEmpty {      // 재생한 쪽은 살짝 어둡게 (지도는 보이게)
-                    Capsule().fill(.black.opacity(0.3)).frame(width: played, height: h).allowsHitTesting(false)
                 }
                 // 키프레임 눈금 (너무 촘촘하면 생략)
                 if active, m.keyframes.count > 1, CGFloat(m.keyframes.count) * 4 < w {
