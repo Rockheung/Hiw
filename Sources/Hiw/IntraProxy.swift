@@ -529,6 +529,8 @@ final class IntraProxy: @unchecked Sendable {
 
     /// 압축 중인 것을 모두 끝낸다 (시험용)
     func flush() {
+        // GPU 축소·압축 줄에 넘어간 것까지 기다린다
+        while true { lock.lock(); let n = inFlight; lock.unlock(); if n == 0 { break }; usleep(1_000) }
         lock.lock(); let ls = lanes; lock.unlock()
         encodeQueue.sync { if let encoder { VTCompressionSessionCompleteFrames(encoder, untilPresentationTimeStamp: .invalid) } }
         for l in ls { l.queue.sync { VTCompressionSessionCompleteFrames(l.session, untilPresentationTimeStamp: .invalid) } }
