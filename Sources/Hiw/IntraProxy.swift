@@ -27,7 +27,6 @@ final class IntraProxy: @unchecked Sendable {
     private var encoder: VTCompressionSession?
     private let encodeQueue = DispatchQueue(label: "hiw.proxy.encode", qos: .utility)
     /// 압축을 기다리는 장 수 상한: 넘치면 새 프레임은 받지 않는다 (디코딩이 압축보다 빠를 때 원본 프레임이 쌓이지 않게)
-    static let maxPending = 48
     private var decoder: VTDecompressionSession?
     private var decoderFormat: CMFormatDescription?
     private let decodeLock = NSLock()
@@ -97,11 +96,17 @@ final class IntraProxy: @unchecked Sendable {
     var diskBytes: Int { spill?.size ?? 0 }
     var spills: Bool { spill != nil }
     var backlog: Int { lock.lock(); defer { lock.unlock() }; return inFlight }
+    /// 압축을 기다리는 원본이 이 단계 메모리 용량의 남은 자리를 다 썼는가 (더 받으면 넘친다)
+    var backlogFull: Bool { lock.lock(); defer { lock.unlock() }; return inFlightBytes > 0 && inFlightBytes >= budget - bytes }
     /// lock 안에서: 어디든(메모리·쓰는 중·파일) 들어 있는가
     private func held(_ i: Int) -> Bool { store[i] != nil || spilling[i] != nil || disk[i] != nil }
     /// lock 안에서: 새로 들어왔다 / 아주 빠졌다 (구간별 장 수)
     private func noteIn(_ i: Int) { let g = Self.gop(i, keys: _keyFrames); perGOP[g, default: 0] += 1 }
-    private func noteOut(_ i: Int) { let g = Self.gop(i, keys: _keyFrames); if let n = perGOP[g] { perGOP[g] = n > 1 ? n - 1 : nil } }
+    private func noteOut(_ i: Int) {
+        let g = Self.gop(i, keys: _keyFrames); if let n = perGOP[g] { perGOP[g] = n > 1 ? n - 1 : nil }
+        if PTrace.on { droppedLog[g, default: 0] += 1 }
+    }
+    private var droppedLog: [Int: Int] = [:]      // 추적: 이번 evict 에서 버린 장 수 (구간별)
     /// 구간 g (키프레임 번호 기준) 에 들어 있는 장 수
     func stored(inGOP g: Int) -> Int { lock.lock(); defer { lock.unlock() }; return perGOP[g] ?? 0 }
     /// 메모리 압박: 용량을 줄이고 그만큼 넘긴다(파일) 또는 버린다
@@ -128,13 +133,22 @@ final class IntraProxy: @unchecked Sendable {
 
     /// 지금 세대. 프레임 번호를 정할 때 함께 읽어 add 에 넘기면, 그 사이에 버려졌을 때(색인 변경) 받지 않는다.
     var currentGeneration: Int { lock.lock(); defer { lock.unlock() }; return generation }
+    private var inFlightBytes = 0      // 압축을 기다리는 원본의 바이트 (상한 = 이 단계 메모리 용량의 남은 자리)
     private var inFlight = 0      // 압축 맡기기를 기다리며 원본을 붙잡고 있는 장 수 (세대와 무관하게 실제 보유량)
 
     /// 압축해 넣는다 (비동기). 이미 있으면 무시. generation: 프레임 번호를 정할 때 읽은 세대 (다르면 무시)
     func add(_ idx: Int, _ pb: CVPixelBuffer, generation gen0: Int? = nil) {
         lock.lock()
         if let gen0, gen0 != generation { lock.unlock(); return }
-        if held(idx) || pending.contains(idx) || inFlight >= Self.maxPending { lock.unlock(); return }
+        if held(idx) || pending.contains(idx) { lock.unlock(); return }
+        let size = CVPixelBufferGetDataSize(pb)
+        // 상한은 장 수가 아니라 메모리: 이 단계 용량에서 이미 쓴 만큼을 뺀 자리까지 원본을 붙잡고 압축을 기다린다
+        if inFlight > 0, inFlightBytes + size > budget - bytes {
+            lock.unlock()
+            PTrace.log("full w=\(width) idx=\(idx) inFlight=\(inFlight)")      // 메모리 자리가 없어 버림
+            return
+        }
+        inFlightBytes += size
         pending.insert(idx)
         inFlight += 1
         if colors == nil { colors = CVBufferCopyAttachments(pb, .shouldPropagate) as? [String: Any] }
@@ -145,7 +159,8 @@ final class IntraProxy: @unchecked Sendable {
     }
 
     private func encode(_ idx: Int, _ pb: CVPixelBuffer, _ gen: Int) {
-        defer { lock.lock(); inFlight -= 1; lock.unlock() }
+        let size = CVPixelBufferGetDataSize(pb)
+        defer { lock.lock(); inFlight -= 1; inFlightBytes -= size; lock.unlock() }
         lock.lock(); let stale = gen != generation; lock.unlock()
         guard !stale, let encoder, let src = fit(pb) else { lock.lock(); if gen == generation { pending.remove(idx) }; lock.unlock(); return }
         let rc = VTCompressionSessionEncodeFrame(encoder, imageBuffer: src, presentationTimeStamp: CMTime(value: Int64(idx), timescale: 1),
@@ -153,7 +168,10 @@ final class IntraProxy: @unchecked Sendable {
             guard let self else { return }
             self.lock.lock()
             if gen == self.generation { self.pending.remove(idx) }
-            guard gen == self.generation, status == noErr, let sample, !self.held(idx) else { self.lock.unlock(); return }
+            guard gen == self.generation, status == noErr, let sample, !self.held(idx) else {
+                self.lock.unlock(); PTrace.log("encfail w=\(self.width) idx=\(idx) status=\(status) stale=\(gen != self.generation)"); return
+            }
+            PTrace.log("stored w=\(self.width) idx=\(idx)")
             if self.store.isEmpty, let fmt = CMSampleBufferGetFormatDescription(sample) {
                 DispatchQueue.global(qos: .utility).async { [weak self] in
                     guard let self else { return }
@@ -214,6 +232,12 @@ final class IntraProxy: @unchecked Sendable {
     /// 2. 같은 거리 안에서는 다시 디코딩하는 비용이 큰 순 (자기 구간 키프레임에서 먼 순: 역방향으로 넘을 때 가장 오래 걸린다)
     private func evict() {
         let keys = _keyFrames, fg = Self.gop(_focus, keys: keys)
+        defer {
+            if PTrace.on, !droppedLog.isEmpty {
+                PTrace.log("evict w=\(width) focus=\(_focus) gop=\(fg) mem=\(bytes >> 20)/\(budget >> 20)MB dropped=\(droppedLog.sorted { $0.key < $1.key }.map { "\($0.key):\($0.value)" }.joined(separator: ","))")
+                droppedLog = [:]
+            }
+        }
         // 버릴 순서: 먼 구간부터, 같은 구간에서는 키프레임에 가까운(싼) 것부터
         // 키프레임을 아직 모르면 프레임 거리로
         let f = _focus
@@ -596,7 +620,7 @@ final class TieredProxy: @unchecked Sendable {
     /// 단계 t 가 쓸 파일 몫 (바이트, 파일이 없으면 0)
     func diskShare(_ t: Int) -> Int { tiers[t].spills ? Int(Double(ProxySpill.diskCap) * shares[t]) : 0 }
     /// 압축이 밀렸다: 미리 채우는 디코딩은 기다린다 (버리지 않게)
-    var backlogged: Bool { tiers.contains { $0.backlog > IntraProxy.maxPending * 3 / 4 } }
+    var backlogged: Bool { tiers.contains { $0.backlogFull } }
 
     var focus: Int {
         get { tiers[0].focus }
