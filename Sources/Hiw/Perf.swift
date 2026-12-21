@@ -1,5 +1,22 @@
 import Foundation
 
+/// 디버그 추적: HIW_TRACE_PROXY=<파일> 이면 재생 위치·요청·구간 시작·프록시 저장을 한 줄씩 남긴다 (시각 ms, 종류, 값…)
+enum PTrace {
+    static let on = ProcessInfo.processInfo.environment["HIW_TRACE_PROXY"] != nil
+    private static let q = DispatchQueue(label: "hiw.ptrace")
+    private static let fh: FileHandle? = {
+        guard let p = ProcessInfo.processInfo.environment["HIW_TRACE_PROXY"] else { return nil }
+        FileManager.default.createFile(atPath: p, contents: nil)
+        return FileHandle(forWritingAtPath: p)
+    }()
+    private static let t0 = ProcessInfo.processInfo.systemUptime
+    static func log(_ s: @autoclosure () -> String) {
+        guard on else { return }
+        let line = String(format: "%.1f ", (ProcessInfo.processInfo.systemUptime - t0) * 1000) + s() + "\n"
+        q.async { fh?.write(line.data(using: .utf8)!) }
+    }
+}
+
 /// 성능 측정 (개발용). HIW_PERF=1 일 때만 기록하고 5초마다 이름별 분포(p50/p95/최대, ms)를 stderr 로 낸다.
 /// 시험에서는 enabled 를 켜고 summary() 로 읽는다.
 enum Perf {

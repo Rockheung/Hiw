@@ -403,6 +403,7 @@ final class SoftFrameSource: @unchecked Sendable {
     /// playing: 재생 중 (미리 채우기를 하지 않는다: 재생 디코딩과 CPU 를 나누지 않게)
     func request(_ idx: Int, dir: Int, playing: Bool = false) {
         let k = gopIndex(forFrame: idx)
+        PTrace.log("req \(idx) dir=\(dir) gop=\(k) playing=\(playing)")
         let keyframes = self.keyframes
         // 재생·탐색을 시작하면 바로 : 지나가며 디코딩한 프레임을 모두 넣어 둔다.
         // 프록시(압축 세션)를 만드는 데 약 80ms: 잠금 밖에서 만든다. 잠금 안에서 만들면 그동안 화면 스레드의 lookup 이 기다린다.
@@ -532,6 +533,7 @@ final class SoftFrameSource: @unchecked Sendable {
     }      // 보정 파일: 가속 미리 채우기 몫 하나 더
     /// lock 안에서: 자리를 잡고 디코딩 시작
     private func start(_ k: Int, _ g: GOP, hw: Bool) {
+        PTrace.log("start gop=\(k) bg=\(g.background) hw=\(hw) tiers=\(String(describing: g.tiers))")
         if hw { hwBusy += 1 } else { swBusy += 1 }
         if g.background { bgBusy += 1; g.startedBackground = true }
         g.waiting = false
@@ -679,6 +681,7 @@ final class SoftFrameSource: @unchecked Sendable {
             self.lock.unlock()
             if n % 6 == 0 { self.onFrames?() }
             px?.add(idx, pb, generation: pgen, tiers: mask)
+            if PTrace.on, px != nil { PTrace.log("add \(idx) tiers=\(String(describing: mask)) bg=\(gop.background) hw=1") }
         }
         lock.lock()
         let cancelled = gop.cancelled
@@ -739,6 +742,7 @@ final class SoftFrameSource: @unchecked Sendable {
                 lock.unlock()
                 n += 1; if n == 1 || n % 6 == 0 || c { onFrames?() }      // 첫 프레임은 바로 알린다
                 px?.add(idx, pb, generation: pgen, tiers: bg ? mask : fgTiers)
+                if PTrace.on, px != nil { PTrace.log("add \(idx) tiers=\(String(describing: (bg ? mask : fgTiers))) bg=\(bg) hw=0") }
                 if bg, let px { while px.backlogged, !gop.cancelled { usleep(2_000) } }      // 압축이 밀리면 기다린다 (버리지 않게)
             }
             return !c

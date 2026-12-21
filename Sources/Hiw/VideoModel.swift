@@ -177,6 +177,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 20), queue: .main) { [weak self] t in
             MainActor.assumeIsolated {
                 guard let self, self.soft == nil || self.native else { return }
+                if PTrace.on, self.player.timeControlStatus != .paused { PTrace.log("pos \(String(format: "%.3f", t.seconds)) frame=\(self.idx(at: t.seconds)) avplayer") }
                 self.clock.playing = self.player.timeControlStatus != .paused
                 if self.clock.playing, !self.ownMode { self.updateShown(seconds: t.seconds) }
             }
@@ -379,6 +380,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
 
     // MARK: 표시: 요청 → 시크 → 출력 폴링 → 방향 필터 → 직접 그리기
     private func present(_ i0: Int, dir d: Int) {
+        PTrace.log("present \(i0) dir=\(d)")
         let i = min(max(i0, 0), maxIdx)
         pausePlayback()
         if i != wanted {
