@@ -6,9 +6,19 @@ enum PTrace {
     private static let q = DispatchQueue(label: "hiw.ptrace")
     private static let fh: FileHandle? = {
         guard let p = ProcessInfo.processInfo.environment["HIW_TRACE_PROXY"] else { return nil }
-        FileManager.default.createFile(atPath: p, contents: nil)
-        return FileHandle(forWritingAtPath: p)
+        return appendHandle(p, header: "trace")
     }()
+    /// 덧붙여 쓴다 (다시 띄워도 지난 기록을 지우지 않는다). 실행마다 머리줄
+    static func appendHandle(_ p: String, header: String) -> FileHandle? {
+        if !FileManager.default.fileExists(atPath: p) {
+            try? FileManager.default.createDirectory(atPath: (p as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+            FileManager.default.createFile(atPath: p, contents: nil)
+        }
+        guard let h = FileHandle(forWritingAtPath: p) else { return nil }
+        h.seekToEndOfFile()
+        h.write("=== \(header) \(Date()) pid \(ProcessInfo.processInfo.processIdentifier) \(CommandLine.arguments.dropFirst().joined(separator: " "))\n".data(using: .utf8)!)
+        return h
+    }
     private static let t0 = ProcessInfo.processInfo.systemUptime
     static func log(_ s: @autoclosure () -> String) {
         guard on else { return }
@@ -76,6 +86,9 @@ final class SwipeLatency {
     }
     private(set) var current = Summary()
     private(set) var last = Summary()
+    /// 늘 남기는 기록: ~/Library/Logs/Hiw/swipe-latency.log (덧붙임)
+    private static let file: FileHandle? = PTrace.appendHandle(
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Hiw/swipe-latency.log").path, header: "swipe latency")
     private var target = -1, at = 0.0          // 지금 목표와 요청 시각 (0 = 이미 뜸)
     private var screen = -1                    // 화면에 떠 있는 프레임
     private var mark = 0.0                     // 마지막으로 누적한 시각
@@ -118,5 +131,6 @@ final class SwipeLatency {
                           l.span > 0 ? l.behind / l.span * 100 : 0, l.span, l.behind > 0 ? l.gapTime / l.behind : 0, l.maxGap)
         FileHandle.standardError.write((line + "\n").data(using: .utf8)!)
         PTrace.log(line)
+        Self.file?.write("\(Date()) \(line)\n".data(using: .utf8)!)
     }
 }
