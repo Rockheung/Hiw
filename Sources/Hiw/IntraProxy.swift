@@ -25,6 +25,25 @@ final class IntraProxy: @unchecked Sendable {
     /// 풀지 못해 버렸을 때 (어느 스레드에서나). 원본을 다시 디코딩하게 한다.
     var onLost: ((Int) -> Void)?
     private var encoder: VTCompressionSession?
+    /// 압축 줄: 세션 하나 + 직렬 큐. 모든 줄이 바쁘고 기다리는 프레임이 있으면 줄을 하나 더 연다 (상한: 코어의 7할).
+    /// 세션 수에 따라 처리량이 는다 (1600x2844 ProRes LT: 1개 270fps, 2개 498, 4개 771 — ProResThroughputTests)
+    private final class Lane { let session: VTCompressionSession; let queue: DispatchQueue; var busy = 0
+        init(_ s: VTCompressionSession, _ q: DispatchQueue) { session = s; queue = q } }
+    private var lanes: [Lane] = []                 // lock 안에서
+    private var makeSession: (() -> VTCompressionSession?)?
+    private static let maxLanes = max(1, ProcessInfo.processInfo.activeProcessorCount * 7 / 10)
+    private func lane() -> Lane? {
+        lock.lock(); defer { lock.unlock() }
+        if lanes.isEmpty, let encoder { lanes.append(Lane(encoder, encodeQueue)) }
+        guard var best = lanes.min(by: { $0.busy < $1.busy }) else { return nil }
+        // 가장 한가한 줄에도 하나가 돌고 하나가 기다린다: 줄을 하나 더
+        if best.busy > 1, lanes.count < Self.maxLanes, let s = makeSession?() {
+            best = Lane(s, DispatchQueue(label: "hiw.proxy.encode.\(lanes.count)", qos: .utility)); lanes.append(best)
+            PTrace.log("lane w=\(width) n=\(lanes.count)")
+        }
+        best.busy += 1
+        return best
+    }
     private let encodeQueue = DispatchQueue(label: "hiw.proxy.encode", qos: .utility)
     /// 압축을 기다리는 장 수 상한: 넘치면 새 프레임은 받지 않는다 (디코딩이 압축보다 빠를 때 원본 프레임이 쌓이지 않게)
     private var decoder: VTDecompressionSession?
@@ -78,10 +97,16 @@ final class IntraProxy: @unchecked Sendable {
         }
         guard let (c, s) = chosen else { return nil }
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanFalse)
+        let hw = want != .prores
+        makeSession = c == .prores ? {
+            guard let n = make(proresType, hardware: hw) else { return nil }
+            VTSessionSetProperty(n, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanFalse); return n
+        } : nil
         codec = c
         encoder = s
     }
     deinit {
+        for l in lanes where l.session !== encoder { VTCompressionSessionInvalidate(l.session) }
         if let encoder { VTCompressionSessionInvalidate(encoder) }
         if let decoder { VTDecompressionSessionInvalidate(decoder) }
         if let transfer { VTPixelTransferSessionInvalidate(transfer) }
@@ -165,19 +190,23 @@ final class IntraProxy: @unchecked Sendable {
         lock.lock(); let stale = gen != generation; lock.unlock()
         let dropPending: @Sendable () -> Void = { [weak self] in guard let self else { return }; self.lock.lock(); if gen == self.generation { self.pending.remove(idx) }; self.lock.unlock() }
         guard !stale, encoder != nil else { dropPending(); release(); return }
-        if CVPixelBufferGetWidth(pb) == width && CVPixelBufferGetHeight(pb) == height { submit(idx, pb, gen); release(); return }
+        if CVPixelBufferGetWidth(pb) == width && CVPixelBufferGetHeight(pb) == height, let l = lane() {
+            l.queue.async { [weak self] in guard let self else { release(); return }; self.submit(idx, pb, gen, l.session); self.lock.lock(); l.busy -= 1; self.lock.unlock(); release() }
+            return
+        }
         let w = width, h = height, t0 = Perf.now()
         GPUScaler.shared.scale(pb, width: w, height: h) { [weak self] small in
             Perf.record("proxy.fit.\(w)", Perf.now() - t0)
             guard let self else { release(); return }
             let out = small ?? self.encodeQueue.sync { self.fit(pb) }
-            if let out { self.encodeQueue.async { self.submit(idx, out, gen); release() } } else { dropPending(); release() }
+            if let out, let l = self.lane() {
+                l.queue.async { self.submit(idx, out, gen, l.session); self.lock.lock(); l.busy -= 1; self.lock.unlock(); release() }
+            } else { dropPending(); release() }
         }
     }
 
-    private func submit(_ idx: Int, _ src: CVPixelBuffer, _ gen: Int) {
+    private func submit(_ idx: Int, _ src: CVPixelBuffer, _ gen: Int, _ encoder: VTCompressionSession) {
         let w = width
-        guard let encoder else { lock.lock(); if gen == generation { pending.remove(idx) }; lock.unlock(); return }
         let encAt = Perf.now()
         defer { Perf.record("proxy.submit.\(w)", Perf.now() - encAt) }
         let rc = VTCompressionSessionEncodeFrame(encoder, imageBuffer: src, presentationTimeStamp: CMTime(value: Int64(idx), timescale: 1),
@@ -500,7 +529,9 @@ final class IntraProxy: @unchecked Sendable {
 
     /// 압축 중인 것을 모두 끝낸다 (시험용)
     func flush() {
+        lock.lock(); let ls = lanes; lock.unlock()
         encodeQueue.sync { if let encoder { VTCompressionSessionCompleteFrames(encoder, untilPresentationTimeStamp: .invalid) } }
+        for l in ls { l.queue.sync { VTCompressionSessionCompleteFrames(l.session, untilPresentationTimeStamp: .invalid) } }
     }
 }
 
