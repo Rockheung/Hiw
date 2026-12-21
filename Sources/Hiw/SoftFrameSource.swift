@@ -68,6 +68,15 @@ final class SoftFrameSource: @unchecked Sendable {
     private var proxy: TieredProxy?
     private var pressure: DispatchSourceMemoryPressure?
     private var playingNow = false
+    /// 미리 채우기의 중심 프레임: 마지막 요청, 또는 (네이티브) AVPlayer 재생 위치 (follow)
+    private var focusIdx: Int?
+    private var focusAt: Double?
+    /// 스와이프 중 (마지막 방향 있는 요청에서 swipeQuiet 안): 미리 채우기를 멈추고 목표 구간에 몰아 준다
+    private var swipingUntil = Date.distantPast
+    static let swipeQuiet = 0.3        // 색인 전에 알게 된 중심 (초)
+    /// 미리 채우기로 끝까지 디코딩한 구간 → (단계, 시각). 압축이 밀려 아직 저장되지 않았어도 잠시 다시 고르지 않는다 (같은 구간을 두 번 디코딩하던 문제)
+    private var filled: [Int: (Set<Int>, Date)] = [:]
+    static let filledGrace = 15.0
     private var _indexedSnapshot = false
     /// 가장 낮은 단계로 파일 전체를 덮는 중 (lock): 그동안은 가장 낮은 단계만 만든다. 화면 쪽 디코딩은 맨 위 단계도 (어차피 디코딩한 프레임)
     private var firstPass = true
@@ -168,7 +177,7 @@ final class SoftFrameSource: @unchecked Sendable {
     }
 
     /// 네이티브 탐색용 (FFmpeg 없이). 색인은 샘플 표에서 한 번에 (디코딩·훑기 없음). 재생은 호출자(AVPlayer) 몫
-    static func makeNative(url: URL, retime: Bool) async throws -> SoftFrameSource {
+    static func makeNative(url: URL, retime: Bool, at: Double = 0) async throws -> SoftFrameSource {
         let table = try await NativeSampleTable.build(url: url, retime: retime)
         guard HWVideoReader.enabled, GPUScaler.shared.available, !table.keys.isEmpty else { throw NativeSampleTable.Bail(why: "하드웨어 경로 꺼짐") }
         let i = table.info
@@ -177,6 +186,7 @@ final class SoftFrameSource: @unchecked Sendable {
                                 knownDuration: table.duration, startTime: table.startTime)
         s.native = table
         s.maxHardware = Int(ProcessInfo.processInfo.environment["HIW_VT_SESSIONS"] ?? "") ?? 2
+        s.focusAt = at      // 미리 채우기는 지금 재생 위치부터 (색인을 넣자마자 채우기 시작)
         s.publish(all: table.visible, keys: table.keys, complete: true)
         s.startFilling()
         return s
@@ -282,6 +292,22 @@ final class SoftFrameSource: @unchecked Sendable {
         return frame(idx, wait: false).map { ($0, false) }      // 화면 스레드: 프록시는 미리 풀린 것만
     }
 
+    /// 기다리는 동안 띄울 프레임: target 에서 from 쪽으로 (from 은 빼고) 훑어 이미 있는 것(원본·풀어 둔 프록시) 중 목표에 가장 가까운 것.
+    /// 디코딩을 새로 시키지 않는다. 화면이 스와이프 반대로 가지 않게 호출자가 from(지금 그린 프레임)을 준다.
+    func nearestAvailable(target: Int, from: Int, limit: Int = 600) -> (CVPixelBuffer, Int, exact: Bool)? {
+        let step = from < target ? -1 : 1
+        var i = target, n = 0
+        lock.lock(); let px = proxy; lock.unlock()
+        while i != from, n < limit {
+            let k = gopIndex(forFrame: i)
+            lock.lock(); let pb = gops[k]?.frames[i]; lock.unlock()
+            if let pb { return (pb, i, true) }
+            if let pb = px?.peekReady(i) { return (pb, i, false) }
+            i += step; n += 1
+        }
+        return nil
+    }
+
     /// 목표 프레임을 원본에서 디코딩한다 (입력이 멈췄는데 프록시 프레임을 보고 있을 때). 이미 원본을 디코딩 중이면 그대로 둔다.
     func refine(_ idx: Int) {
         let k = gopIndex(forFrame: idx)
@@ -361,6 +387,7 @@ final class SoftFrameSource: @unchecked Sendable {
                 let (lo, hi) = range(g, kf)
                 used += hi - lo
                 if used > cap { break }
+                if let (ts, at) = filled[g], ts.contains(t), Date().timeIntervalSince(at) < Self.filledGrace { continue }
                 if tier.stored(inGOP: g) * 100 < (hi - lo) * 95 { missing[g, default: []].insert(t) }
             }
         }
@@ -369,7 +396,7 @@ final class SoftFrameSource: @unchecked Sendable {
         var cand = order.filter { missing[$0]?.contains(t0) ?? false }
         if t0 == 0 {
             func score(_ g: Int) -> Double { let (lo, hi) = range(g, kf); return Double(hi - lo) / (1 + eff(g)) }
-            cand.sort { score($0) > score($1) }
+            cand.sort { $0 == center || ($1 != center && score($0) > score($1)) }      // 지금 위치의 구간은 길이와 무관하게 먼저
         }
         // 첫 바퀴는 가장 낮은 단계만 (전체를 빨리 덮는다). 그 뒤로는 한 번 디코딩에 빠진 단계를 모두
         return cand.prefix(limit).map { ($0, firstPass ? [0] : missing[$0]!) }
@@ -378,15 +405,30 @@ final class SoftFrameSource: @unchecked Sendable {
     /// lock 안에서: 미리 채우기 대기열을 (최대 2 구간) 채우고 배정한다. 재생 중에는 하지 않는다.
     private func refill() {
         guard proxy != nil, !playingNow else { return }
+        // 아직 시작하지 않은 미리 채우기는 버리고 지금 위치로 다시 짠다 (예전 계획이 남아 새 계획에 밀리거나 엉뚱한 곳을 채우지 않게)
+        for (k, g) in gops where g.background && g.waiting && !g.cancelled {
+            g.cancelled = true; gops[k] = nil
+            if let n = fillTries[k] { fillTries[k] = n - 1 }
+        }
         let queued = gops.values.filter { $0.background && !$0.cancelled && !$0.done }.count
         guard queued < 2 else { return }
         let kf = keyframes
+        if focusIdx == nil, let a = focusAt { focusIdx = index(at: a) }
         _indexedSnapshot = indexed
-        let (k, d) = lastRequest.map { (gopIndex(forFrame: $0.0), $0.1) } ?? (0, 0)
+        let d = lastRequest?.1 ?? 0
+        let k = gopIndex(forFrame: focusIdx ?? lastRequest?.0 ?? 0)
         for (r, (g, mask)) in fillPlan(k, d, kf, limit: 2 - queued).enumerated() {
             fillTries[g, default: 0] += 1
             touch(g, background: true, rank: r, tiers: mask, kf)
         }
+    }
+
+    /// 재생 위치를 알린다 (네이티브: AVPlayer 가 재생하는 동안. 디코딩은 하지 않고 미리 채우기의 중심만 옮긴다)
+    func follow(_ idx: Int) {
+        lock.lock(); defer { lock.unlock() }
+        let moved = focusIdx.map { gopIndex(forFrame: $0) != gopIndex(forFrame: idx) } ?? true
+        focusIdx = idx
+        if moved { PTrace.log("follow \(idx) gop=\(gopIndex(forFrame: idx))"); refill(); schedule() }
     }
 
     /// 열자마자 (요청이 없어도) 프록시를 만들고 미리 채우기를 시작한다
@@ -415,16 +457,27 @@ final class SoftFrameSource: @unchecked Sendable {
         proxy?.focus = idx
         // 순서가 우선순위: 지금 볼 구간을 먼저 등록하고(이웃이 먼저 엔진 자리를 차지하지 않게), 이웃은 나중에 등록한 쪽이 먼저 (진행 방향 쪽)
         var want = [k]
+        // 스와이프 중(dir ≠ 0)에는 지금 목표가 나오기 전까지 이웃 구간을 디코딩하지 않는다: 이웃이 목표 구간과 하드웨어·CPU 를 나눠 쓰고,
+        // 손이 이미 떠난 구간을 계속 푸는 몫이 컸다 (추적: 스와이프 중 프록시에 넣은 프레임의 1/4 이 이웃 구간 화면 쪽 디코딩)
+        let targetReady = gops[k]?.frames[idx] != nil || (proxy?.has(idx) ?? false)
+        let neighbors = dir == 0 || playing || targetReady
         // 이웃 GOP 를 일찍 준비 (4K AV1 은 GOP 하나 디코딩에 수 초): 경계까지 150 프레임 안이면 진행 방향 쪽 이웃을.
         let margin = 150 * frameDur
-        let next = dir >= 0 && k + 1 < keyframes.count && time(of: idx) + margin >= keyframes[k + 1]
+        let next = neighbors && dir >= 0 && k + 1 < keyframes.count && time(of: idx) + margin >= keyframes[k + 1]
         // 멈춰 있으면(dir 0) 위치와 무관하게 앞 구간도: 거꾸로 키프레임을 넘을 때가 가장 비싸다 (앞 구간 전체 디코딩, 4K AV1 약 1.7초)
-        let prev = dir <= 0 && k > 0 && (dir == 0 || time(of: idx) - margin <= keyframes[k])
+        let prev = neighbors && dir <= 0 && k > 0 && (dir == 0 || time(of: idx) - margin <= keyframes[k])
         if dir <= 0 { if next { want.append(k + 1) }; if prev { want.append(k - 1) } }      // 멈춰 있으면 뒤쪽 먼저 (역방향이 비싸다)
         else { if prev { want.append(k - 1) }; if next { want.append(k + 1) } }
         // 미리 채우는 중인 구간은 (이웃이 되지 않는 한) 그대로 둔다: 배정 규칙(schedule)이 화면 쪽 일을 위해 소프트웨어 엔진에서 내린다
         let bg = playing ? [] : gops.filter { $0.value.background && !$0.value.cancelled && !want.contains($0.key) }.map(\.key)
-        lastRequest = (idx, dir)
+        lastRequest = (idx, dir); focusIdx = idx
+        swipingUntil = dir != 0 && !playing ? Date().addingTimeInterval(Self.swipeQuiet) : .distantPast
+        if dir != 0, !playing {      // 손이 멈추면 미리 채우기를 다시 연다
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.swipeQuiet + 0.02) { [weak self] in
+                guard let self else { return }
+                self.lock.lock(); if Date() >= self.swipingUntil { self.refill(); self.schedule() }; self.lock.unlock()
+            }
+        }
         for (gk, g) in gops where gk != k { g.urgent = false }      // 지금 볼 구간은 하나
         // 지난 요청의 이웃이었다가 이제 미리 채우기 계획에만 든 구간: 미리 채우기로 내린다 (프레임은 프록시로)
         // 더 이상 필요 없는 GOP 의 진행 중 디코딩은 취소 (받은 프레임은 유지, 필요해지면 다시 시작)
@@ -533,7 +586,7 @@ final class SoftFrameSource: @unchecked Sendable {
     }      // 보정 파일: 가속 미리 채우기 몫 하나 더
     /// lock 안에서: 자리를 잡고 디코딩 시작
     private func start(_ k: Int, _ g: GOP, hw: Bool) {
-        PTrace.log("start gop=\(k) bg=\(g.background) hw=\(hw) tiers=\(String(describing: g.tiers))")
+        PTrace.log("start gop=\(k) frames=\(String(describing: range(k, keyframes))) bg=\(g.background) hw=\(hw) tiers=\(String(describing: g.tiers))")
         if hw { hwBusy += 1 } else { swBusy += 1 }
         if g.background { bgBusy += 1; g.startedBackground = true }
         g.waiting = false
@@ -575,11 +628,14 @@ final class SoftFrameSource: @unchecked Sendable {
         let prevG = current > 0 ? gops[current - 1] : nil
         // 멈춰 있을 때(dir 0)는 목표 뒤로 aheadBeforeHold 장을 받아 둔 뒤에 멈춘다: 바로 앞으로 가거나 재생해도 기다리지 않게
         let lead = lastRequest.map { r in r.1 < 0 || cur?.frames[r.0 + Self.aheadBeforeHold] != nil } ?? false
-        let hold = targetShown && lead && (prevG.map { !$0.done && !$0.cancelled && !$0.background } ?? false)
+        let swiping = Date() < swipingUntil
+        // 거꾸로 스와이프 중 목표가 나왔으면 지금 구간의 나머지(목표 뒤, 다시 볼 일 없는 쪽)는 멈춘다. 손이 멈추면 풀린다
+        let hold = targetShown && ((lead && (prevG.map { !$0.done && !$0.cancelled && !$0.background } ?? false))
+                                   || (swiping && (lastRequest?.1 ?? 0) < 0))
         for g in gops.values { g.paused = hold && g === cur }
         // 네이티브 (세션 여럿): 화면 쪽 디코딩이 도는 동안 미리 채우기 세션은 잠시 멈춘다 (하드웨어 디코더를 나눠 쓰면 지금 볼 구간이 절반 속도)
         let busyFront = gops.values.contains { !$0.background && !$0.cancelled && !$0.done && !$0.paused && ($0.waiting || !$0.engines.isEmpty) }
-        if maxHardware > 1, busyFront { for g in gops.values where g.background && g.engines.contains(true) { g.paused = true } }
+        if (maxHardware > 1 && busyFront) || swiping { for g in gops.values where g.background && g.engines.contains(true) { g.paused = true } }
         var bgSoft = gops.values.filter { $0.background && $0.engines.contains(false) && !$0.accel }.count
         var accelBusy = gops.values.filter { $0.accel && !$0.engines.isEmpty }.count
         let curPending = !targetShown && cur.map { c in
@@ -587,6 +643,7 @@ final class SoftFrameSource: @unchecked Sendable {
         } ?? false
         for (k, g) in order {
             if g.background {      // 미리 채우기: 하드웨어는 늘, 소프트웨어는 화면 쪽 일이 없을 때 한 구간만
+                if swiping { continue }      // 스와이프 중에는 새로 시작하지 않는다
                 // 네이티브 (세션 여럿): 하나는 화면 쪽 몫으로 늘 비워 둔다 (미리 채우는 구간이 끝나기를 기다리지 않게)
                 let bgHW = maxHardware > 1 ? hwBusy < maxHardware - 1 : !(foreground && hwFaster)
                 if hwUsable, free(true), bgHW { start(k, g, hw: true) }
@@ -621,6 +678,7 @@ final class SoftFrameSource: @unchecked Sendable {
             lock.lock()
             gop.engines.remove(hw); gop.engines.remove(false)
             if gop.startedBackground { bgBusy -= 1; gop.startedBackground = false }
+            if gop.background, gop.done, !gop.cancelled { filled[k] = ((filled[k]?.0 ?? []).union(gop.tiers ?? Set(0..<(proxy?.tiers.count ?? 1))), Date()) }
             if gop.background, gops[k] === gop { gops[k] = nil }      // 프레임은 프록시에만 있다: 다음에 필요하면 프록시에서, 프록시가 버렸으면 다시 디코딩
             refill()
             schedule()
@@ -681,7 +739,7 @@ final class SoftFrameSource: @unchecked Sendable {
             self.lock.unlock()
             if n % 6 == 0 { self.onFrames?() }
             px?.add(idx, pb, generation: pgen, tiers: mask)
-            if PTrace.on, px != nil { PTrace.log("add \(idx) tiers=\(String(describing: mask)) bg=\(gop.background) hw=1") }
+            if PTrace.on, px != nil { PTrace.log("add \(idx) gop=\(k) tiers=\(String(describing: mask)) bg=\(gop.background) hw=1") }
         }
         lock.lock()
         let cancelled = gop.cancelled
@@ -742,7 +800,7 @@ final class SoftFrameSource: @unchecked Sendable {
                 lock.unlock()
                 n += 1; if n == 1 || n % 6 == 0 || c { onFrames?() }      // 첫 프레임은 바로 알린다
                 px?.add(idx, pb, generation: pgen, tiers: bg ? mask : fgTiers)
-                if PTrace.on, px != nil { PTrace.log("add \(idx) tiers=\(String(describing: (bg ? mask : fgTiers))) bg=\(bg) hw=0") }
+                if PTrace.on, px != nil { PTrace.log("add \(idx) gop=\(k) tiers=\(String(describing: (bg ? mask : fgTiers))) bg=\(bg) hw=0") }
                 if bg, let px { while px.backlogged, !gop.cancelled { usleep(2_000) } }      // 압축이 밀리면 기다린다 (버리지 않게)
             }
             return !c

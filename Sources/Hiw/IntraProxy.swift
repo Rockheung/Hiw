@@ -650,6 +650,11 @@ final class TieredProxy: @unchecked Sendable {
     }
     /// 화면 스레드용: 이미 풀어 둔 것 중 가장 높은 단계. 가진 단계가 아직 안 풀렸으면 먼저 풀게 하고 (다 풀리면 onStored 로 깨운다)
     /// 그동안은 더 낮은 단계에 풀린 것이 있으면 그것을, 없으면 nil (화면은 지금 프레임을 둔다). 여기서 풀지 않는다.
+    /// 이미 풀어 둔 것만 본다 (풀게 하지 않는다): 대기 화면 고르기용
+    func peekReady(_ idx: Int) -> CVPixelBuffer? {
+        for t in tiers.reversed() { if let pb = t.ready(idx) { return pb } }
+        return nil
+    }
     func readyImage(_ idx: Int) -> CVPixelBuffer? {
         var asked = false
         for t in tiers.reversed() where t.has(idx) {

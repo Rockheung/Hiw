@@ -180,6 +180,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                 if PTrace.on, self.player.timeControlStatus != .paused { PTrace.log("pos \(String(format: "%.3f", t.seconds)) frame=\(self.idx(at: t.seconds)) avplayer") }
                 self.clock.playing = self.player.timeControlStatus != .paused
                 if self.clock.playing, !self.ownMode { self.updateShown(seconds: t.seconds) }
+                if self.native, self.clock.playing, let soft = self.soft { soft.follow(self.idx(at: t.seconds)) }      // 미리 채우기가 재생 위치를 따라간다
             }
         }
         Task {
@@ -296,9 +297,9 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         guard let tracks = try? await asset.loadTracks(withMediaType: .video), let tr = tracks.first,
               let fd = (try? await tr.load(.formatDescriptions))?.first,
               [kCMVideoCodecType_H264, kCMVideoCodecType_HEVC].contains(CMFormatDescriptionGetMediaSubType(fd)) else { return false }
-        let url = self.url
+        let url = self.url, here = player.currentTime().seconds
         guard let box = await Task.detached(operation: { () -> UncheckedBox<SoftFrameSource>? in
-            (try? await SoftFrameSource.makeNative(url: url, retime: retime)).map(UncheckedBox.init)
+            (try? await SoftFrameSource.makeNative(url: url, retime: retime, at: here.isFinite ? here : 0)).map(UncheckedBox.init)
         }).value, !closed else { trace("native: 못 만듦 → AVPlayer 탐색"); return false }
         let sfs = box.value
         scanTask?.cancel(); scanning = false      // 키프레임은 샘플 표에 다 있다
@@ -311,6 +312,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         displayedIdx = -1; lastFrame = -1
         if wanted >= 0 { wanted = sfs.index(at: at) }
         softIndexed()
+        sfs.follow(sfs.index(at: at))      // 미리 채우기는 지금 위치부터 (파일 처음이 아니라)
         trace("native scrub: frames=\(sfs.frameCount) keys=\(sfs.keyframes.count)")
         if !isPlaying, wanted >= 0 { present(wanted, dir: 0) }
         return true
@@ -388,6 +390,8 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             requestedAt = Perf.now()
         }
         wanted = i; dir = d
+        // 탐색 바·시각은 늘 그리려는 목표 프레임 (화면에 무엇이 떠 있든: 기다리는 동안에도 손잡이가 손가락을 따라간다)
+        updateShown(seconds: soft?.time(of: i) ?? midTime(i).seconds)
         if let soft {                    // 소프트 경로: 조작 중에는 재생(소리)을 멈추고 캐시된 프레임만 그린다
             stopPlayTimer()
             refineTimer?.invalidate(); refineTimer = nil      // 입력이 이어지는 동안에는 원본으로 바꾸지 않는다 (멈추면 markStandIn 이 다시 건다)
@@ -419,7 +423,6 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                 display.show(pb)
                 displayedIdx = i
                 ownMode = true
-                updateShown(seconds: disp.seconds)
             }
         }
         if Date() > pollDeadline || (displayedIdx == wanted && !seeking) { poller?.invalidate(); poller = nil }
@@ -494,6 +497,14 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         // 거꾸로 갈 때는 띄우지 않는다: 목표 구간의 키프레임은 목표보다 앞이라 화면이 뒤로 튀었다가 목표에서 다시 앞으로 튄다.
         // 마지막으로 그린 목표 프레임을 그대로 둔다. 정방향이라도 키프레임이 지금 그린 프레임보다 앞이면(같은 구간 안) 띄우지 않는다:
         // 대신 띄우는 프레임은 스와이프 반대 방향으로 움직이지 않는다.
+        // 목표 대신: 지금 그린 프레임과 목표 사이에서 이미 풀린 것 중 목표에 가장 가까운 것 (구간 디코딩이 진행하는 대로 앞으로 넘어간다).
+        // 키프레임만 차례로 넘기는 슬라이드가 되지 않게. 스와이프 방향으로만 움직인다 (지금 그린 프레임은 범위 밖)
+        else if dir != 0, displayedIdx >= 0, displayedIdx != wanted, (dir > 0) == (wanted > displayedIdx),
+                let (pb, i, _) = soft.nearestAvailable(target: wanted, from: displayedIdx) {
+            display.show(pb)
+            displayedIdx = i; displayedExact = false; ownMode = true; standInProxied = false
+            if Perf.enabled, standInAt == 0 { standInAt = Perf.now(); Perf.record("standin.shown", 0) }
+        }
         else if dir > 0, let key = soft.keyframeIndex(of: wanted), key > displayedIdx, let (pb, _) = soft.lookup(key) {
             display.show(pb)
             displayedIdx = key; displayedExact = false; ownMode = true; standInProxied = false
