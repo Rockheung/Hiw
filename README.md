@@ -14,10 +14,14 @@ The app's interface is currently in Korean.
   (⌘L) takes a path or a `smb://`, `afp://`, `nfs://`, `ftp://` or `webdav://` URI and mounts the share through NetFS
   without opening a Finder window. Opening a single file lists its folder, so the neighboring files are one step away.
 - **Frame-accurate seeking**: a keyframe filmstrip, previous/next keyframe and previous/next frame. A seek bar
-  shows hover previews and keyframe ticks.
+  shows hover previews, keyframe ticks and a proxy map (how much of the file is ready for instant seeking, and at
+  what resolution: closer to the original is drawn in the accent color, smaller proxies lighter).
 - **Trackpad scrubbing**: a two-finger swipe scrubs the video. The base gain is 0.05 s per point (observed in
   QuickTime Player), and it falls along a continuous curve as the swipe slows, down to one frame per point at the slowest.
   Hold Shift for 1/6 speed. Playback pauses during a gesture and resumes 0.25 s after it ends.
+  While swiping with the cursor over the bottom controls, a keyframe strip appears above the seek bar.
+  Swiping on past the start or end of a video (30 pt, the same as between images) moves to the previous or next file.
+  The info chip shows the decoder in use, e.g. `mp4 · h264 · hw`.
 - **Pinch to zoom**: pinching first grows the window up to the screen size, then zooms the video around the cursor
   (up to 16384 px), with a haptic "magnet" at the screen-filling point. Drag to pan; press `0` to reset.
 - **Rotate, fill, loop**: rotate in 90° steps, switch between fill and fit, and toggle looping.
@@ -57,7 +61,8 @@ FFmpeg ships inside the app, so nothing else needs to be installed.
     scripts/build-app.sh           # build/Hiw.app, with the libraries bundled
     scripts/release.sh vX.Y.Z      # zip + tag + GitHub release (from main)
 
-Unless decided otherwise, the minor version stays the same and only the patch version goes up (v0.5.0 → v0.5.1).
+Bug fixes raise the patch version (v0.7.0 → v0.7.1); feature additions or removals raise the minor version
+(v0.6.0 → v0.7.0).
 
 ---
 
@@ -76,6 +81,9 @@ Unless decided otherwise, the minor version stays the same and only the patch ve
 2. **Decide by measurement.** Engines and techniques are chosen from numbers measured on real files (throughput,
    CPU, seek latency, frame accuracy), not from guesses.
 3. **Swift only.** The app is Swift plus the bundled FFmpeg; no other language in the build.
+4. **No arbitrary constants in decisions.** Thresholds come from measured values (decode speed, swipe speed, display
+   refresh, memory) or from the file's format, not from guesses. Measuring tools are part of the build (see
+   *Development switches*).
 
 ## Layers
 
@@ -84,7 +92,9 @@ SwiftUI / AppKit  ─ grid, player area, seek bar, menus, settings, gestures
       │
 VideoModel        ─ playback and seek state; picks one of two paths
       ├─ AVFoundation path ─ files macOS opens itself (H.264, HEVC, ProRes in MP4/MOV)
-      │                      AVPlayer + AVPlayerItemVideoOutput; keyframes via AVAssetReader (no decoding)
+      │                      playback: AVPlayer. Swipe scrubbing of H.264/HEVC: SoftFrameSource on the native
+      │                      sample table (no FFmpeg). H.264 with B-frames but no ctts: RetimeMovie rebuilds the
+      │                      presentation order so AVPlayer still plays it in hardware.
       └─ soft path         ─ files macOS can't open (WebM, MKV, AV1 …) → SoftFrameSource
                                  │
                     ┌────────────┴──────────────┐
@@ -93,15 +103,23 @@ VideoModel        ─ playback and seek state; picks one of two paths
          sample table (H.264/HEVC MP4/MOV)   │            + Metal (MPS Lanczos) downscale
                                              └─ software: FFmpeg libavcodec (AV1 = dav1d)
                                                           + swscale downscale
+                                 │
+                    TieredProxy (IntraProxy per tier) ─ decoded frames kept as ProRes 422 LT for instant seeking
 ```
 
 ### Main files
 
 | File | Role |
 |---|---|
-| `Views.swift` | Grid, player area, `VideoModel`, swipe gain curve (`ScrubSettings`) |
+| `Views.swift` | Grid, player area, info chips |
+| `VideoModel.swift` | Playback and seek state, path choice, swipe handling, stand-in frames while waiting |
+| `NativeSource.swift` | Native sample table for MP4/MOV (`AVSampleCursor` + direct reads), packet source without FFmpeg |
+| `RetimeMovie.swift` | H.264 without ctts: POC parsing and a reference movie with corrected presentation times |
+| `IntraProxy.swift` | Proxies: `IntraProxy` (one resolution tier) and `TieredProxy`, memory budget, spill to disk |
+| `Perf.swift` | Measurement: `Perf` (`HIW_PERF`), `PTrace` (`HIW_TRACE_PROXY`), `SwipeLatency` (always on) |
+| `ScrubSettings.swift` | Swipe gain curve |
 | `Packets.swift` | **Packet-source boundary**: `VideoStreamInfo`, `VideoPacket`, `VideoPacketSource`, the FFmpeg source, and a software decoder and reader that take only source packets |
-| `SoftFrameSource.swift` | Soft path: frame grid (array of PTS), GOP cache, engine selection and racing, thumbnails |
+| `SoftFrameSource.swift` | Frame grid (array of PTS), GOP cache, engine selection, proxy fill planning, thumbnails |
 | `HWDecode.swift` | `VTVideoDecoder` (async VideoToolbox), `GPUScaler` (Metal), `HWVideoReader` |
 | `FFReader.swift` | Opening files with FFmpeg (time-bounded analysis), decoders for audio and conversion, swscale downscale and rotation |
 | `FFAudioPlayer.swift` | Audio and the playback clock on the soft path (`AVSampleBufferRenderSynchronizer`) |
@@ -160,6 +178,31 @@ command buffers. The result differs from FFmpeg's Lanczos by 0.05 on average (on
 - Tests: a truncated MKV, and MKV and WebM files with garbage injected mid-stream, display every sampled frame
   without hangs or crashes.
 
+### Proxies
+Seeking backward across a keyframe means decoding the whole previous GOP before its last frame can be shown.
+To make every frame instantly available, Hiw keeps decoded frames as intra-only ProRes 422 LT (hardware encode and
+decode), the same idea as an editor's proxy media.
+
+- Tiers: long edge 480 px, half the display, and the display. The first pass covers the whole file at the smallest
+  tier, then the larger tiers fill in.
+- Frames decoded for viewing or playback go into the proxy too. While a playback or viewing decode runs, the fill
+  pauses (it does not cancel) and resumes when that decode goes idle, so the engines never sit idle.
+- The fill plans from the current position (the AVPlayer position on the native path). Planned segments keep
+  their order, so a segment planned earlier is never starved by later plans.
+- Downscale runs on the GPU asynchronously. Compression sessions are added while frames wait (up to 70% of the
+  cores). Waiting frames are bounded by the tier's free memory, not by a count.
+- Memory: physical RAM / 8 in total; beyond that, frames spill to `~/Library/Caches/Hiw/proxy` (20 GB cap).
+  Eviction keeps the segments nearest the current position, and within a segment the frames farthest from its
+  keyframe (the most expensive to decode again).
+- While waiting for a target frame, the screen shows the decoded frame nearest the target in the swipe direction,
+  never one behind the current frame.
+
+### Swipe latency
+Hiw always records, per swipe, how long each target frame takes to appear on screen (measured at the display's
+refresh, `CADisplayLink`), how many targets were skipped although they lasted longer than one refresh, and how far
+the screen lagged behind the target beyond what one refresh of finger motion explains. Each gesture appends one
+line to `~/Library/Logs/Hiw/swipe-latency.log`.
+
 ## Measurements
 
 M1 Max, 4K test clips, decode plus downscale to 1600 px.
@@ -174,15 +217,44 @@ M1 Max, 4K test clips, decode plus downscale to 1600 px.
 - Swipe seeking (4K H.264): CPU 258% → 23%, with no backward steps, jumps or stalls.
 - Hover previews: CPU 39–48% → 7–11%.
 
+4K60 AV1 (software decode on M1 Max), v0.7.0:
+
+| Measure | Result |
+|---|---|
+| Software decoders running at once (total throughput) | 1: 176 fps, 2: 193, 3: 188, 6: 173 — one decoder is enough |
+| ProRes LT compression sessions (1600×2844) | 1: 270 fps, 2: 498, 4: 771 — sessions scale |
+| Proxy frames dropped during 30 s of playback | 1019 → 1 (wait bounded by memory instead of 48 frames) |
+| Whole file covered at the smallest tier | about 60 s |
+| Fast swipe after coverage: lag beyond refresh motion, avg / max | 1.2–2.8 / 26 frames (was 33 / ~300) |
+
+### Development switches
+
+| Variable | Effect |
+|---|---|
+| `HIW_PERF=1` | Timing distributions (p50/p95/max) on stderr every 5 s; orange Dock icon with a badge |
+| `HIW_TRACE_PROXY=<file>` | One line per event: requests, segment start/done, fill plans, proxy stored/dropped, screen |
+| `HIW_AUTOSWIPE="wait:dx:count:ms;…"` | Drives swipes without a hand, for repeatable measurements |
+| `HIW_PREFETCH_LEGACY=1` | The old fixed proxy prefetch range, for A/B comparison |
+| `HIW_HW=0`, `HIW_NATIVE=0`, `HIW_PROXY=0` | Turn off hardware decoding, native scrubbing, proxies |
+| `HIW_VT_SESSIONS`, `HIW_PROXY_MEM_MB`, `HIW_PROXY_DISK_GB`, `HIW_PROXY_CODEC` | Override sessions, budgets, proxy codec |
+| `HIW_PROBE_TIMEOUT`, `HIW_TRACE` | File-open analysis limit, general trace |
+
+Manual benchmarks: `HIW_BENCH_FILE=<video> swift test -c release --filter DecodeThroughputTests`,
+`HIW_BENCH_PRORES=1 swift test -c release --filter ProResThroughputTests`.
+
 ## Roadmap
 
 1. ~~Async VideoToolbox + Metal downscale in Swift, with software fallback~~ (v0.5.1)
 2. ~~Separate file reading behind a **packet source** boundary~~: the video path (hardware and software decoders,
    keyframe scan, thumbnails, previews, proxies) sees only packets from `VideoPacketSource`. Audio and lossless
    remux still use the FFmpeg container directly.
+   ~~Native sample table for H.264/HEVC in MP4/MOV~~ (v0.6.0): scrubbing these files no longer touches FFmpeg.
 3. **A container parser**: MKV/WebM first, then MP4/MOV. Verify it against FFmpeg packet by packet on the
    same files (position, timestamps, keyframe flag, bytes), and measure open time, keyframe listing and seek latency
    side by side with FFmpeg. Read container indexes directly (MKV Cues, MP4 `stss`) to remove full-file scans.
+   Where FFmpeg is still used today: container reading for formats macOS can't open, software decoding (AV1 via
+   dav1d, VP8, hardware fallback), swscale, soft-path audio (`FFAudioPlayer`), lossless remux, media badges and
+   grid previews for soft-path files, and the retime fallback.
 4. Once the parser passes the test-file collection and the diff checks, demote FFmpeg to the fallback path and
    eventually remove it, which also removes the LGPL obligations. AV1 would use dav1d (BSD), and Opus/Vorbis would
    use libopus/libvorbis directly from C. AAC and similar codecs would use AudioToolbox.
