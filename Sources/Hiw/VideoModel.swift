@@ -170,6 +170,8 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         player = AVPlayer(playerItem: item)
         observeEnd(item)
         TrackpadContact.install()
+        let lat = latency, disp = display
+        display.onScreen = { tag, t in MainActor.assumeIsolated { if tag >= 0 { lat.onScreen(tag, at: t, refresh: disp.refreshInterval) } } }
         player.volume = volume; player.isMuted = muted
         gestureObserver = NotificationCenter.default.addObserver(forName: .hiwGesture, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.gestureActivity() }
@@ -390,7 +392,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             if Perf.enabled, wanted >= 0, displayedIdx != wanted { Perf.record("req.skipped", 0) }      // 보이기 전에 다음 목표로 바뀐 요청 (개수만)
             requestedAt = Perf.now()
         }
-        if d != 0 { latency.requested(i, displayed: displayedIdx) }
+        if d != 0 { latency.requested(i) }
         wanted = i; dir = d
         // 탐색 바·시각은 늘 그리려는 목표 프레임 (화면에 무엇이 떠 있든: 기다리는 동안에도 손잡이가 손가락을 따라간다)
         updateShown(seconds: soft?.time(of: i) ?? midTime(i).seconds)
@@ -422,7 +424,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             else if dir > 0 { ok = i >= displayedIdx && i <= wanted }
             else { ok = i <= displayedIdx && i >= wanted }
             if ok {
-                display.show(pb)
+                display.show(pb, tag: i)
                 displayedIdx = i
                 ownMode = true
             }
@@ -487,11 +489,10 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         defer { markStandIn() }
         if let (pb, exact) = Perf.measure("main.lookup", { soft.lookup(wanted) }) {
             if wanted == displayedIdx, !exact { return }      // 같은 프록시 프레임: 원본을 기다린다
-            Perf.measure("main.show") { display.show(pb) }
+            Perf.measure("main.show") { display.show(pb, tag: wanted) }
             if wanted != displayedIdx { Perf.record(exact ? "latency.exact" : "latency.proxy", Perf.now() - requestedAt) }      // 요청 → 목표 프레임 표시
             if standInAt > 0 { Perf.record("standin.wait", Perf.now() - standInAt); standInAt = 0 }      // 키프레임 대기 → 목표 프레임
             displayedIdx = wanted; displayedExact = exact; ownMode = true
-            latency.shown(wanted)
             standInProxied = !exact
             updateShown(seconds: soft.time(of: wanted))
         }
@@ -505,12 +506,12 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         // 키프레임만 차례로 넘기는 슬라이드가 되지 않게. 스와이프 방향으로만 움직인다 (지금 그린 프레임은 범위 밖)
         else if dir != 0, displayedIdx >= 0, displayedIdx != wanted, (dir > 0) == (wanted > displayedIdx),
                 let (pb, i, _) = soft.nearestAvailable(target: wanted, from: displayedIdx) {
-            display.show(pb)
+            display.show(pb, tag: i)
             displayedIdx = i; displayedExact = false; ownMode = true; standInProxied = false
             if Perf.enabled, standInAt == 0 { standInAt = Perf.now(); Perf.record("standin.shown", 0) }
         }
         else if dir > 0, let key = soft.keyframeIndex(of: wanted), key > displayedIdx, let (pb, _) = soft.lookup(key) {
-            display.show(pb)
+            display.show(pb, tag: key)
             displayedIdx = key; displayedExact = false; ownMode = true; standInProxied = false
             if Perf.enabled, standInAt == 0 { standInAt = Perf.now(); Perf.record("standin.shown", 0) }
             updateShown(seconds: soft.time(of: wanted))      // 탐색 바·시간은 목표(손가락 위치)에 둔다: 대기 프레임으로 튀지 않게
@@ -564,7 +565,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         wanted = i
         soft.request(i, dir: 1, playing: true)
         if i != displayedIdx, let pb = soft.frame(i, wait: false) {
-            display.show(pb); displayedIdx = i; displayedExact = true; ownMode = true      // 재생 중에는 원본으로 바꾸지 않는다
+            display.show(pb, tag: i); displayedIdx = i; displayedExact = true; ownMode = true      // 재생 중에는 원본으로 바꾸지 않는다
             updateShown(seconds: soft.time(of: i))
         }
         if standIn || refineTimer != nil { markStandIn() }
