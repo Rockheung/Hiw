@@ -28,7 +28,11 @@ final class NativeSampleTable: @unchecked Sendable {
         startTime = start; self.duration = duration; self.frameDur = frameDur
         let end = start + duration - 1e-6
         visible = pts.filter { $0 >= start - 1e-6 && $0 < end }.sorted()
-        keys = syncIndex.map { pts[$0] }.filter { $0 >= start - 1e-6 && $0 < end }.sorted()
+        var k = syncIndex.map { pts[$0] }.filter { $0 >= start - 1e-6 && $0 < end }.sorted()
+        // 편집 목록이 첫 키프레임 뒤에서 시작하면 (앞 몇 장을 건너뜀) 첫 화면 프레임이 어느 구간에도 속하지 않는다:
+        // 첫 화면 프레임을 첫 구간의 시작으로 (디코딩은 그 앞의 키프레임부터: seekIndex)
+        if let v0 = visible.first, k.first.map({ $0 > v0 + 1e-6 }) ?? true { k.insert(v0, at: 0) }
+        keys = k
     }
 
     /// 이 Mac 의 하드웨어가 디코딩하는 H.264/HEVC 영상 트랙이면 표를 만든다. retime: 시간표 보정 파일

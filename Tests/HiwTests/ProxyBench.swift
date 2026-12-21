@@ -3,9 +3,9 @@ import XCTest
 @testable import Hiw
 
 /// 불릿 모드 역방향 스텝 측정 (수동 실행). HIW_BENCH_FILE=영상 경로, HIW_BENCH_MODE=old|prefetch|proxy
-/// old: bullet·프록시 없음 (스케줄러 변경은 포함 — 변경 전 코드와 같지 않다) / prefetch: bullet 이웃 구간 미리 디코딩만 / proxy: 부분 인트라 프록시까지
+/// old: 프록시 없음 / prefetch: 이웃 구간 미리 디코딩만 / proxy: 부분 인트라 프록시까지
 final class ProxyBench: XCTestCase {
-    func testBulletBackwardSteps() async throws {
+    func testBackwardSteps() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let path = env["HIW_BENCH_FILE"] else { throw XCTSkip("HIW_BENCH_FILE 없음") }
         let mode = env["HIW_BENCH_MODE"] ?? "proxy"
@@ -13,7 +13,6 @@ final class ProxyBench: XCTestCase {
         let s = try await SoftFrameSource.make(url: URL(fileURLWithPath: path))
         s.allowHardware = env["HIW_BENCH_HW"] == "1"      // 기본은 CPU 전용, 1 이면 하드웨어 엔진도
         while !s.indexed { try await Task.sleep(nanoseconds: 50_000_000) }
-        s.bullet = mode != "old"
         let top = Int(env["HIW_BENCH_TOP"] ?? "") ?? 1210, bottom = Int(env["HIW_BENCH_BOTTOM"] ?? "") ?? 810
         let interval = Double(env["HIW_BENCH_INTERVAL"] ?? "") ?? 0.05
 
@@ -32,15 +31,12 @@ final class ProxyBench: XCTestCase {
             Perf.record("bench.latency", w)
             return w
         }
-        if env["HIW_BENCH_PLAYFIRST"] == "1" {      // 먼저 재생하듯 정방향으로 지나간다 (bullet 아님): 지나간 프레임이 프록시에 남는가
-            s.bullet = false
+        if env["HIW_BENCH_PLAYFIRST"] == "1" {      // 먼저 재생하듯 정방향으로 지나간다: 지나간 프레임이 프록시에 남는가
             var i = bottom
             while i < top { i += 1; s.request(i, dir: 1); while s.frame(i) == nil { try? await Task.sleep(nanoseconds: 2_000_000) } }
             try await Task.sleep(nanoseconds: 500_000_000)
             print(String(format: "BENCH %@ play-first: proxyFrames=%d", mode, s.proxyFrames))
-            s.bullet = mode != "old"
         }
-        if env["HIW_BENCH_BULLET"] == "0" { s.bullet = false }      // 빠른 스와이프 (bullet time 아님)
         _ = await show(top, dir: 0)
         // 손을 멈추고 있는 시간 (그동안 미리 채우기가 돈다)
         let idle = Double(env["HIW_BENCH_IDLE"] ?? "") ?? 0.3
@@ -66,7 +62,7 @@ final class ProxyBench: XCTestCase {
         print(Perf.summary())
     }
 
-    /// 빠른 스와이프(bullet 아님) 뒤, 가 보지 않은 구간으로 거꾸로 키프레임을 넘는다 (수동 실행).
+    /// 빠른 스와이프 뒤, 가 보지 않은 구간으로 거꾸로 키프레임을 넘는다 (수동 실행).
     /// 화면처럼 목표가 없으면 목표 구간 키프레임을 대신 찾는다. 메인 스레드 lookup 비용은 bench.lookup.
     func testSwipeThenColdBackward() async throws {
         let env = ProcessInfo.processInfo.environment
@@ -75,7 +71,6 @@ final class ProxyBench: XCTestCase {
         let s = try await SoftFrameSource.make(url: URL(fileURLWithPath: path))
         s.allowHardware = env["HIW_BENCH_HW"] == "1"
         while !s.indexed { try await Task.sleep(nanoseconds: 50_000_000) }
-        s.bullet = false
         let top = Int(env["HIW_BENCH_TOP"] ?? "") ?? 21000, bottom = Int(env["HIW_BENCH_BOTTOM"] ?? "") ?? 20400
         Perf.enabled = true; _ = Perf.stats(reset: true)
         let lookups = LockedCounter()
@@ -242,7 +237,6 @@ final class ProxyBench: XCTestCase {
         let s = try await SoftFrameSource.make(url: URL(fileURLWithPath: path))
         s.allowHardware = false
         while !s.indexed { try await Task.sleep(nanoseconds: 50_000_000) }
-        s.bullet = true
         let kf = s.keyframes
         let start = s.frameIndex(round: kf[2]) + 5
         // 구간 2 를 거꾸로 지나 구간 1 까지: 지나온 프레임이 프록시에 들어간다

@@ -150,3 +150,46 @@ final class NativeScrubTests: XCTestCase {
         print(String(format: "MODEL pause at %.2fs → native frame %d (%.2fs)", paused, m.displayedIdx, Double(m.displayedIdx) * m.debugFrameDur))
     }
 }
+
+/// 미리 채우기 추적 (HIW_NATIVE_FILE + HIW_TRACE_PROXY, 수동): 재생 위치를 따라가는가, 같은 구간을 두 번 디코딩하지 않는가
+final class NativeFillTraceTests: XCTestCase {
+    func testFillFollowsPlayback() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let path = env["HIW_NATIVE_FILE"] else { throw XCTSkip("HIW_NATIVE_FILE 없음") }
+        let url = URL(fileURLWithPath: path)
+        let at = Double(env["HIW_FILL_AT"] ?? "") ?? 8.27
+        let s = try await SoftFrameSource.makeNative(url: url, retime: TimestampRepair.step(for: url) != nil, at: at)
+        let kf = s.keyframes.map { s.frameIndex(round: $0) }
+        print("FILL first keys", kf.prefix(4), "frame0 t", s.time(of: 0))
+        XCTAssertEqual(kf.first, 0)
+        // 1× 재생처럼 위치를 알린다 (10초)
+        let t0 = Date()
+        while Date().timeIntervalSince(t0) < 10 {
+            s.follow(s.index(at: at + Date().timeIntervalSince(t0)))
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
+    /// 스와이프 추적: 앞으로 600장 · 뒤로 600장 (8ms 마다 3장) 를 세 번, 사이사이 0.3초 쉼
+    func testSwipeTrace() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let path = env["HIW_NATIVE_FILE"] else { throw XCTSkip("HIW_NATIVE_FILE 없음") }
+        let url = URL(fileURLWithPath: path)
+        let native = env["HIW_BENCH_NATIVE"] != "0"
+        let s = native ? try await SoftFrameSource.makeNative(url: url, retime: TimestampRepair.step(for: url) != nil, at: 300)
+                       : try await SoftFrameSource.make(url: url)
+        while !s.indexed { try await Task.sleep(nanoseconds: 50_000_000) }
+        var i = s.index(at: 300), hit = 0, n = 0
+        for _ in 0..<3 {
+            for d in [1, -1] {
+                for _ in 0..<200 {
+                    i += 3 * d; s.request(i, dir: d); n += 1
+                    try await Task.sleep(nanoseconds: 8_000_000)
+                    if s.frame(i, wait: false) != nil { hit += 1 }
+                }
+                try await Task.sleep(nanoseconds: 300_000_000)
+            }
+        }
+        print("SWIPETRACE hit \(hit)/\(n)")
+    }
+}

@@ -7,7 +7,20 @@ final class FrameDisplay {
     let layer = AVSampleBufferDisplayLayer()
     init() { layer.videoGravity = .resize }
 
-    func show(_ pb: CVPixelBuffer) {
+    /// 화면에 실제로 뜬 시각 (표시 계층의 화면 갱신 목표 시각, 초: Perf.now 와 같은 시계)과 그때 넘긴 표지 (프레임 번호, -1 = 없음)
+    var onScreen: ((_ tag: Int, _ at: Double) -> Void)?
+    /// 잰 화면 표시 간격 (초, 0 = 아직). 창이 있는 화면의 실제 갱신 간격
+    private(set) var refreshInterval = 0.0
+    fileprivate var pendingTag: Int?
+    fileprivate weak var link: CADisplayLink?
+    fileprivate func tick(_ l: CADisplayLink) {
+        refreshInterval = l.targetTimestamp - l.timestamp
+        if let tag = pendingTag { pendingTag = nil; onScreen?(tag, l.targetTimestamp) }
+        if pendingTag == nil { l.isPaused = true }
+    }
+
+    func show(_ pb: CVPixelBuffer, tag: Int = -1) {
+        pendingTag = tag; link?.isPaused = false
         var fd: CMVideoFormatDescription?
         CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: pb, formatDescriptionOut: &fd)
         guard let fd else { return }
@@ -39,6 +52,15 @@ final class FrameHostView: NSView {
         layer?.masksToBounds = true
         layer?.addSublayer(display.layer)
     }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        display.link?.invalidate(); display.link = nil
+        guard window != nil else { return }
+        let l = displayLink(target: self, selector: #selector(tick(_:)))      // 창이 있는 화면을 따라간다
+        l.add(to: .main, forMode: .common)
+        display.link = l
+    }
+    @objc private func tick(_ l: CADisplayLink) { display.tick(l) }
     required init?(coder: NSCoder) { fatalError() }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 

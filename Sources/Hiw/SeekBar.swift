@@ -9,17 +9,10 @@ import SwiftUI
     @Published var scrubbing = false        // 스와이프 스크럽 중
     @Published var scrubFactor = 1.0        // 지금 적용 중인 총 이득(속도 곡선 × Shift). 작을수록 촘촘한 탐색
     @Published var scrubFloor = 1.0         // 이 영상에서 가장 느린 배율 (프레임레이트에 따라)
-    @Published var bulletTime = false       // 실제 재생보다 느린 정밀 탐색 중 (VideoModel.bulletTime)
 
-    /// 손잡이 지름: 탐색이 촘촘해질수록 커진다. 이 영상의 가장 느린 배율(1pt = 1프레임)에서 +7pt, Shift 는 그 너머로 약간 더.
+    /// 손잡이 지름 (고정)
     static let knobBase: CGFloat = 13
-    /// bullet time 에서만 커진다 (최소 +3pt). 그 안에서는 탐색이 촘촘할수록 더 커진다.
-    var knobDiameter: CGFloat { bulletTime && scrubbing ? max(Self.knobBase + 3, intensity) : Self.knobBase }
-    private var intensity: CGFloat {
-        guard scrubFloor < 0.999 else { return Self.knobBase + 3 * CGFloat(min(max(-log10(max(scrubFactor, 0.001)), 0), 1)) }
-        let t = log(1 / max(scrubFactor, 0.001)) / log(1 / scrubFloor)           // 0(기준 속도) … 1(가장 느림) … 1 초과(Shift)
-        return Self.knobBase + 7 * CGFloat(min(max(t, 0), 1.4))
-    }
+    var knobDiameter: CGFloat { Self.knobBase }
     static let knobAnimation = Animation.easeOut(duration: 0.12)
 }
 
@@ -98,7 +91,29 @@ struct SeekBar: View {
             ZStack(alignment: .leading) {
                 Capsule().fill(.white.opacity(0.28)).frame(height: h)
                 if let x = hoverX { Capsule().fill(.white.opacity(0.25)).frame(width: min(max(x, 0), w), height: h) }
-                Capsule().fill(Color.accentColor).frame(width: played, height: h)
+                // 재생한 쪽을 강조색으로 칠하지 않는다: 막대의 색은 프록시 지도만 (위치는 손잡이로)
+                // 프록시 지도 (재생 위치 앞뒤 모두): 프록시가 있는 구간. 원본에 가까운 단계일수록 지금 색(강조색), 작은 단계일수록 밝게
+                if m.proxyTiers > 0, !m.proxyMap.isEmpty {
+                    let map = m.proxyMap, top = max(m.proxyTiers - 1, 1)
+                    Canvas { c, size in
+                        let bw = size.width / CGFloat(map.count)
+                        let y = (size.height - h) / 2
+                        var b = 0
+                        while b < map.count {
+                            let t = map[b]; var e = b + 1
+                            while e < map.count && map[e] == t { e += 1 }
+                            if t >= 0 {
+                                let r = CGRect(x: CGFloat(b) * bw, y: y, width: CGFloat(e - b) * bw, height: h)
+                                let light = 0.65 * (1 - Double(t) / Double(top))      // 맨 위 단계 0 … 가장 낮은 단계 0.65
+                                c.fill(Path(r), with: .color(.accentColor.opacity(0.55)))
+                                if light > 0 { c.fill(Path(r), with: .color(.white.opacity(light))) }
+                            }
+                            b = e
+                        }
+                    }
+                    .frame(height: g.size.height).clipShape(Capsule().size(width: w, height: h).offset(y: (g.size.height - h) / 2))
+                    .allowsHitTesting(false)
+                }
                 // 키프레임 눈금 (너무 촘촘하면 생략)
                 if active, m.keyframes.count > 1, CGFloat(m.keyframes.count) * 4 < w {
                     Canvas { c, size in

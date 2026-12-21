@@ -43,6 +43,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                 guard let self else { return }
                 if TrackpadContact.holding, !self.closed { self.armGestureTimer(); return }
                 self.gestureTimer = nil
+                self.latency.gestureEnded()
                 self.endSwipeStrip()
                 self.clock.scrubbing = false; self.clock.scrubFactor = 1; self.clock.scrubFloor = 1
                 if self.gestureResume, !self.closed, !self.isPlaying { self.gestureResume = false; self.toggle() }
@@ -51,6 +52,44 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         }
     }
     @Published var keyframes: [CMTime] = []
+    /// 탐색 바의 프록시 지도: 칸마다 가진 가장 높은 단계 (-1 없음). proxyTiers 는 단계 수 (0 이면 프록시 없음)
+    @Published var proxyMap: [Int8] = []
+    @Published var proxyTiers = 0
+    private var proxyMapTimer: Timer?
+    static let proxyMapBuckets = 400
+    /// 1초마다 메인 스레드 밖에서 다시 센다 (프록시가 있는 경로만)
+    /// 측정용 자동 스와이프: HIW_AUTOSWIPE="대기초:dx:횟수:간격ms;..." (dx 는 손가락 이동 pt, 양수 = 앞으로). 제스처 층을 거치지 않고 scrub 을 부른다
+    private func startAutoSwipe() {
+        guard let spec = ProcessInfo.processInfo.environment["HIW_AUTOSWIPE"] else { return }
+        let steps = spec.split(separator: ";").compactMap { p -> (Double, CGFloat, Int, Double)? in
+            let f = p.split(separator: ":").compactMap { Double($0) }
+            return f.count == 4 ? (f[0], CGFloat(f[1]), Int(f[2]), f[3] / 1000) : nil
+        }
+        Task { @MainActor [weak self] in
+            for (wait, dx, n, gap) in steps {
+                try? await Task.sleep(nanoseconds: UInt64(wait * 1e9))
+                PTrace.log("autoswipe dx=\(dx) n=\(n) gap=\(gap)")
+                for _ in 0..<n {
+                    guard let self, !self.closed else { return }
+                    self.scrub(dx: dx, shift: false)
+                    try? await Task.sleep(nanoseconds: UInt64(gap * 1e9))
+                }
+            }
+        }
+    }
+
+    private func startProxyMap() {
+        proxyMapTimer?.invalidate()
+        proxyMapTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let soft = self.soft else { return }
+                Task.detached(priority: .utility) {
+                    let r = soft.proxyCoverage(buckets: VideoModel.proxyMapBuckets)
+                    await MainActor.run { if r.map != self.proxyMap { self.proxyMap = r.map }; if r.tiers != self.proxyTiers { self.proxyTiers = r.tiers } }
+                }
+            }
+        }
+    }
     @Published var current = -1
     @Published var shown = -1          // 필름스트립 강조/스크롤 대상 (현재 시각 이하의 가장 가까운 키프레임)
     @Published var loading = true
@@ -135,7 +174,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     }
 
     /// 화면을 떠날 때: 대기 중인 자동 재생을 취소하고 소리를 멈춘다.
-    func close() { closed = true; stillTimer?.invalidate(); scanTask?.cancel(); soft?.stopIndexing(); gestureTimer?.invalidate(); gestureTimer = nil; gestureResume = false; pausePlayback(); stopPlayTimer() }
+    func close() { closed = true; proxyMapTimer?.invalidate(); proxyMapTimer = nil; stillTimer?.invalidate(); scanTask?.cancel(); soft?.stopIndexing(); gestureTimer?.invalidate(); gestureTimer = nil; gestureResume = false; pausePlayback(); stopPlayTimer() }
     private func pausePlayback() { handoff += 1; player.pause(); audio?.pause(); clock.playing = false }
     private var poller: Timer?
     private var pollDeadline = Date.distantPast
@@ -151,6 +190,8 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         player = AVPlayer(playerItem: item)
         observeEnd(item)
         TrackpadContact.install()
+        let lat = latency, disp = display
+        display.onScreen = { tag, t in MainActor.assumeIsolated { if tag >= 0 { lat.onScreen(tag, at: t, refresh: disp.refreshInterval) } } }
         player.volume = volume; player.isMuted = muted
         gestureObserver = NotificationCenter.default.addObserver(forName: .hiwGesture, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.gestureActivity() }
@@ -159,8 +200,10 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 20), queue: .main) { [weak self] t in
             MainActor.assumeIsolated {
                 guard let self, self.soft == nil || self.native else { return }
+                if PTrace.on, self.player.timeControlStatus != .paused { PTrace.log("pos \(String(format: "%.3f", t.seconds)) frame=\(self.idx(at: t.seconds)) avplayer") }
                 self.clock.playing = self.player.timeControlStatus != .paused
                 if self.clock.playing, !self.ownMode { self.updateShown(seconds: t.seconds) }
+                if self.native, self.clock.playing, let soft = self.soft { soft.follow(self.idx(at: t.seconds)) }      // 미리 채우기가 재생 위치를 따라간다
             }
         }
         Task {
@@ -235,7 +278,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                     sfs.onFrames = { [weak self] in DispatchQueue.main.async { self?.softTick() } }
                     // 나머지 색인은 뒤에서: 늘어날 때마다 키프레임 줄·탐색 바 길이를 갱신
                     sfs.onIndex = { [weak self] in DispatchQueue.main.async { self?.softIndexed() } }
-                    soft = sfs
+                    soft = sfs; startProxyMap(); startAutoSwipe()
                     softIndexed()
                     loading = false
                     problem = nil      // FFmpeg 로 보는 것은 안내하지 않는다 (느린 구간은 화면 구석의 로딩 표시가 알린다)
@@ -277,9 +320,9 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         guard let tracks = try? await asset.loadTracks(withMediaType: .video), let tr = tracks.first,
               let fd = (try? await tr.load(.formatDescriptions))?.first,
               [kCMVideoCodecType_H264, kCMVideoCodecType_HEVC].contains(CMFormatDescriptionGetMediaSubType(fd)) else { return false }
-        let url = self.url
+        let url = self.url, here = player.currentTime().seconds
         guard let box = await Task.detached(operation: { () -> UncheckedBox<SoftFrameSource>? in
-            (try? await SoftFrameSource.makeNative(url: url, retime: retime)).map(UncheckedBox.init)
+            (try? await SoftFrameSource.makeNative(url: url, retime: retime, at: here.isFinite ? here : 0)).map(UncheckedBox.init)
         }).value, !closed else { trace("native: 못 만듦 → AVPlayer 탐색"); return false }
         let sfs = box.value
         scanTask?.cancel(); scanning = false      // 키프레임은 샘플 표에 다 있다
@@ -287,11 +330,12 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         // 지금까지 AVPlayer 격자로 그린 프레임 번호는 버린다 (격자가 바뀐다)
         poller?.invalidate(); poller = nil; pending = nil
         let at = currentSeconds()
-        soft = sfs; native = true
+        soft = sfs; native = true; startProxyMap(); startAutoSwipe()
         frameDur = sfs.frameDur
         displayedIdx = -1; lastFrame = -1
         if wanted >= 0 { wanted = sfs.index(at: at) }
         softIndexed()
+        sfs.follow(sfs.index(at: at))      // 미리 채우기는 지금 위치부터 (파일 처음이 아니라)
         trace("native scrub: frames=\(sfs.frameCount) keys=\(sfs.keyframes.count)")
         if !isPlaying, wanted >= 0 { present(wanted, dir: 0) }
         return true
@@ -361,13 +405,17 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
 
     // MARK: 표시: 요청 → 시크 → 출력 폴링 → 방향 필터 → 직접 그리기
     private func present(_ i0: Int, dir d: Int) {
+        PTrace.log("present \(i0) dir=\(d)")
         let i = min(max(i0, 0), maxIdx)
         pausePlayback()
         if i != wanted {
             if Perf.enabled, wanted >= 0, displayedIdx != wanted { Perf.record("req.skipped", 0) }      // 보이기 전에 다음 목표로 바뀐 요청 (개수만)
             requestedAt = Perf.now()
         }
+        if d != 0 { latency.requested(i) }
         wanted = i; dir = d
+        // 탐색 바·시각은 늘 그리려는 목표 프레임 (화면에 무엇이 떠 있든: 기다리는 동안에도 손잡이가 손가락을 따라간다)
+        updateShown(seconds: soft?.time(of: i) ?? midTime(i).seconds)
         if let soft {                    // 소프트 경로: 조작 중에는 재생(소리)을 멈추고 캐시된 프레임만 그린다
             stopPlayTimer()
             refineTimer?.invalidate(); refineTimer = nil      // 입력이 이어지는 동안에는 원본으로 바꾸지 않는다 (멈추면 markStandIn 이 다시 건다)
@@ -396,10 +444,9 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             else if dir > 0 { ok = i >= displayedIdx && i <= wanted }
             else { ok = i <= displayedIdx && i >= wanted }
             if ok {
-                display.show(pb)
+                display.show(pb, tag: i)
                 displayedIdx = i
                 ownMode = true
-                updateShown(seconds: disp.seconds)
             }
         }
         if Date() > pollDeadline || (displayedIdx == wanted && !seeking) { poller?.invalidate(); poller = nil }
@@ -455,27 +502,37 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     // MARK: 소프트웨어 디코딩 경로
     /// 정지/스크럽 중: 요청한 프레임이 캐시에 있으면 그린다. 없으면 이전 프레임 유지(디코딩이 끝나면 다시 호출됨).
     private var requestedAt = 0.0          // 지금 목표를 요청한 시각 (측정용)
+    let latency = SwipeLatency()           // 스와이프 목표 프레임 지연 (늘)
     private var standInAt = 0.0            // 키프레임을 대신 띄운 시각 (측정용, 0 = 없음)
     private func softTick() {
         guard let soft, wanted >= 0, !isPlaying, !(wanted == displayedIdx && displayedExact) else { return }
+        if PTrace.on { PTrace.log("tick want=\(wanted) shown=\(displayedIdx) proxyHas=\(soft.proxyHas(wanted))") }
         defer { markStandIn() }
         if let (pb, exact) = Perf.measure("main.lookup", { soft.lookup(wanted) }) {
             if wanted == displayedIdx, !exact { return }      // 같은 프록시 프레임: 원본을 기다린다
-            Perf.measure("main.show") { display.show(pb) }
+            Perf.measure("main.show") { display.show(pb, tag: wanted) }
             if wanted != displayedIdx { Perf.record(exact ? "latency.exact" : "latency.proxy", Perf.now() - requestedAt) }      // 요청 → 목표 프레임 표시
             if standInAt > 0 { Perf.record("standin.wait", Perf.now() - standInAt); standInAt = 0 }      // 키프레임 대기 → 목표 프레임
             displayedIdx = wanted; displayedExact = exact; ownMode = true
             standInProxied = !exact
             updateShown(seconds: soft.time(of: wanted))
         }
-        // 목표 프레임이 아직이면: 빠른 스와이프(bullet time 아님)에서는 목표 구간의 키프레임을 띄워 두고 기다린다.
+        // 목표 프레임이 아직이면: 앞으로 스와이프할 때는 목표 구간의 키프레임을 띄워 두고 기다린다.
         // 목표는 그대로 (디코딩은 계속 목표를 향한다). 키프레임은 구간 디코딩이 가장 먼저 내놓는 프레임이라 바로 나온다.
-        // 다른 중간 프레임은 띄우지 않는다. bullet time 에서는 키프레임이 멀어 띄우지 않고 지금 프레임을 둔다.
+        // 다른 중간 프레임은 띄우지 않는다.
         // 거꾸로 갈 때는 띄우지 않는다: 목표 구간의 키프레임은 목표보다 앞이라 화면이 뒤로 튀었다가 목표에서 다시 앞으로 튄다.
         // 마지막으로 그린 목표 프레임을 그대로 둔다. 정방향이라도 키프레임이 지금 그린 프레임보다 앞이면(같은 구간 안) 띄우지 않는다:
         // 대신 띄우는 프레임은 스와이프 반대 방향으로 움직이지 않는다.
-        else if dir > 0, !bulletTime, let key = soft.keyframeIndex(of: wanted), key > displayedIdx, let (pb, _) = soft.lookup(key) {
-            display.show(pb)
+        // 목표 대신: 지금 그린 프레임과 목표 사이에서 이미 풀린 것 중 목표에 가장 가까운 것 (구간 디코딩이 진행하는 대로 앞으로 넘어간다).
+        // 키프레임만 차례로 넘기는 슬라이드가 되지 않게. 스와이프 방향으로만 움직인다 (지금 그린 프레임은 범위 밖)
+        else if dir != 0, displayedIdx >= 0, displayedIdx != wanted, (dir > 0) == (wanted > displayedIdx),
+                let (pb, i, _) = soft.nearestAvailable(target: wanted, from: displayedIdx) {
+            display.show(pb, tag: i)
+            displayedIdx = i; displayedExact = false; ownMode = true; standInProxied = false
+            if Perf.enabled, standInAt == 0 { standInAt = Perf.now(); Perf.record("standin.shown", 0) }
+        }
+        else if dir > 0, let key = soft.keyframeIndex(of: wanted), key > displayedIdx, let (pb, _) = soft.lookup(key) {
+            display.show(pb, tag: key)
             displayedIdx = key; displayedExact = false; ownMode = true; standInProxied = false
             if Perf.enabled, standInAt == 0 { standInAt = Perf.now(); Perf.record("standin.shown", 0) }
             updateShown(seconds: soft.time(of: wanted))      // 탐색 바·시간은 목표(손가락 위치)에 둔다: 대기 프레임으로 튀지 않게
@@ -529,7 +586,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         wanted = i
         soft.request(i, dir: 1, playing: true)
         if i != displayedIdx, let pb = soft.frame(i, wait: false) {
-            display.show(pb); displayedIdx = i; displayedExact = true; ownMode = true      // 재생 중에는 원본으로 바꾸지 않는다
+            display.show(pb, tag: i); displayedIdx = i; displayedExact = true; ownMode = true      // 재생 중에는 원본으로 바꾸지 않는다
             updateShown(seconds: soft.time(of: i))
         }
         if standIn || refineTimer != nil { markStandIn() }
@@ -625,9 +682,19 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         let factor = ScrubSettings.gain(speed: scrubSpeed, floor: floor) / (shift ? ScrubSettings.shiftDivisor : 1)
         clock.scrubbing = true; clock.scrubFactor = factor; clock.scrubFloor = floor            // 탐색 바 손잡이 크기로 강도를 보여 준다
         let step = Double(dx) * ScrubSettings.secondsPerPoint * factor
-        updateBulletTime(step: step, dt: dt, shift: shift, now: time)
+        // 재생 경계: 이미 처음/끝에 닿은 채로 같은 방향으로 더 밀면 (사진 넘기기와 같은 거리) 이전/다음 파일로
+        let end = max(duration - 0.001, 0)
+        let atEdge = (dx < 0 && scrubTime <= 0) || (dx > 0 && scrubTime >= end)
+        if atEdge, duration > 0 {
+            edgePush += Double(dx)
+            if abs(edgePush) >= Self.edgeDistance, Date().timeIntervalSince(lastEdgeNav) > 0.5 {
+                lastEdgeNav = Date(); edgePush = 0
+                onEdge?(dx > 0 ? 1 : -1)
+                return
+            }
+        } else { edgePush = 0 }
         scrubTime += step
-        scrubTime = min(max(scrubTime, 0), max(duration - 0.001, 0))
+        scrubTime = min(max(scrubTime, 0), end)
         current = -1
         let i = idx(at: scrubTime)
         if i == lastFrame { return }
@@ -636,44 +703,18 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         present(i, dir: dx > 0 ? 1 : (dx < 0 ? -1 : dir))
     }
 
+    /// 재생 경계에서 더 민 거리 (pt). 사진 스와이프의 한 장 거리와 같다
+    static let edgeDistance = 30.0
+    private var edgePush = 0.0
+    private var lastEdgeNav = Date.distantPast
+    /// 경계 너머로 밀었다: -1 이전 파일, +1 다음 파일
+    var onEdge: ((Int) -> Void)?
+
     // MARK: 스와이프 중 가운데 키프레임 줄
     // 프레임이 계속 바뀌는 상태가 디바운스(gestureQuiet)보다 길어지면 그 시간에 걸쳐 흐려지고 (완전히 사라지지는 않음),
     // 손가락은 그대로인데 프레임 변화가 디바운스만큼 멈추면 같은 시간에 걸쳐 다시 보인다. 제스처가 끝나면 사라진다.
     @Published var swipeStrip = false
     @Published var swipeStripFaded = false
-    // MARK: bullet time — 손가락을 댄 채 실제 재생(1×)보다 느리게 탐색하는 상태. 탐색 바 손잡이가 커지고 가운데 키프레임 줄은 숨는다.
-    // 들어감: 손가락이 닿은 상태에서 탐색 속도 < bulletEnter 가 디바운스(gestureQuiet) 동안 유지 (Shift 정밀 탐색은 바로)
-    // 나옴: 탐색 속도 > bulletExit (히스테리시스: 기준 근처에서 깜빡이지 않게), 또는 손을 뗌 (관성 구간은 bullet time 이 아니다)
-    // 기준은 영상마다 그 영상의 스와이프 곡선에서 구한다 (곡선의 하한이 프레임레이트로 정해지므로 고정 배속은 영상마다 의미가 달라진다):
-    // 이득이 가능한 범위의 하위 bulletEnterFraction(25%)이 되는 손가락 속도에서의 탐색 속도로 들어가고, 하위 35% 에서 나온다.
-    // 설정 키: scrub.bulletEnterFraction / scrub.bulletExitFraction
-    static var bulletEnterFraction: Double { let v = UserDefaults.standard.double(forKey: "scrub.bulletEnterFraction"); return v > 0 ? v : 0.25 }
-    static var bulletExitFraction: Double { let v = UserDefaults.standard.double(forKey: "scrub.bulletExitFraction"); return v > 0 ? v : 0.35 }
-    /// 곡선 위치 q(0 = 가장 느림 … 1 = 기준 이득)에 해당하는 탐색 속도 (영상 초 / 실제 초)
-    private func bulletRate(_ q: Double) -> Double {
-        let floor = ScrubSettings.slowFactor(frameDur: frameDur)
-        // 이득 = floor + (1 − floor)·(1 − e^−(v/v0)^p) → (1 − e^−x) = q 인 손가락 속도 v
-        let v = ScrubSettings.curveSpeed * pow(-log(1 - min(max(q, 0.001), 0.999)), 1 / ScrubSettings.curveExponent)
-        return v * ScrubSettings.secondsPerPoint * (floor + (1 - floor) * q)
-    }
-    var bulletEnter: Double { bulletRate(Self.bulletEnterFraction) }
-    var bulletExit: Double { bulletRate(Self.bulletExitFraction) }
-    @Published var bulletTime = false
-    private var mediaRate = 0.0              // 탐색 속도: 영상 초 / 실제 초 (평활)
-    private var belowSince: Double?
-    private func updateBulletTime(step: Double, dt: Double, shift: Bool, now: Double) {
-        let inst = abs(step) / dt
-        mediaRate = mediaRate == 0 ? inst : mediaRate * 0.6 + inst * 0.4
-        var on = bulletTime
-        if !TrackpadContact.fingersDown { on = false; belowSince = nil }
-        else if shift { on = true }
-        else if on { if mediaRate > bulletExit { on = false; belowSince = nil } }
-        else if mediaRate < bulletEnter {
-            if belowSince == nil { belowSince = now }
-            if now - belowSince! >= Self.gestureQuiet { on = true }
-        } else { belowSince = nil }
-        if on != bulletTime { withAnimation(PlaybackClock.knobAnimation) { bulletTime = on; clock.bulletTime = on }; soft?.bullet = on }
-    }
     private var changeRunStart: Double?
     private var stillTimer: Timer?
     private func swipeFrameChanged() {
@@ -696,7 +737,6 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         guard swipeStrip else { return }
         withAnimation(.easeOut(duration: Self.gestureQuiet)) { swipeStrip = false }
         swipeStripFaded = false
-        bulletTime = false; clock.bulletTime = false; soft?.bullet = false; mediaRate = 0; belowSince = nil
     }
 }
 

@@ -749,7 +749,7 @@ struct PlayerPane: View {
         ZStack {
             if item.isVideo {
                 VideoDetail(url: item.url, rotation: rotation, fill: fill, zoom: $zoom, over: over, standIn: $standIn,
-                            onConverted: { onNav(MediaItem(url: $0, isVideo: true)) }).id(item.url)
+                            onConverted: { onNav(MediaItem(url: $0, isVideo: true)) }, onEdge: { go($0) }).id(item.url)
             } else { ImageDetail(url: item.url, rotation: rotation, fill: fill, zoom: $zoom).id(item.url) }
         }
         .overlay(alignment: .top) {      // 그리드와 같은 요소·크기: 좌상단 형식·코덱, 우상단 해상도·비트레이트
@@ -870,18 +870,19 @@ struct VideoDetail: View {
     let over: Bool          // 커서가 영상 영역 위에 있는가
     @Binding var standIn: String?     // 대신 띄운 프레임 표시 (상단 형식 칩 옆, MediaDetail 이 그린다)
     let onConverted: (URL) -> Void
+    var onEdge: (Int) -> Void = { _ in }      // 재생 경계 너머로 스와이프: 이전/다음 파일
     @State private var navigating = false       // 방금 탐색함
     @State private var nearBottom = false       // 커서가 아래쪽에 있음
-    init(url: URL, rotation: Int, fill: Bool, zoom: Binding<ZoomState>, over: Bool, standIn: Binding<String?>, onConverted: @escaping (URL) -> Void) {
+    init(url: URL, rotation: Int, fill: Bool, zoom: Binding<ZoomState>, over: Bool, standIn: Binding<String?>, onConverted: @escaping (URL) -> Void, onEdge: @escaping (Int) -> Void = { _ in }) {
         _m = StateObject(wrappedValue: VideoModel(url: url)); self.rotation = rotation; self.fill = fill; _zoom = zoom; self.over = over
         _standIn = standIn
-        self.onConverted = onConverted
+        self.onConverted = onConverted; self.onEdge = onEdge
     }
     /// 아래쪽 판(탐색 바): 마우스가 아래쪽에 있거나, 키로 탐색하거나, 스와이프하는 동안
     private var controls: Bool { navigating || nearBottom || m.swipeStrip }
     private static let sheetHeight: CGFloat = 110
 
-    /// 영상 아래에 뜨는 어두운 판: 안내/변환, 파일 이름, 재생 조작 (키프레임 줄은 스와이프할 때 가운데에)
+    /// 영상 아래에 뜨는 어두운 판: 안내/변환, 파일 이름, 재생 조작 (키프레임 줄은 스와이프 중 커서가 아래쪽에 있을 때)
     private var sheet: some View {
         VStack(alignment: .leading, spacing: 4) {
             if let pr = m.problem {
@@ -891,7 +892,7 @@ struct VideoDetail: View {
                     if let e = m.convertError { Text(e).font(.caption2).foregroundStyle(.red).lineLimit(2) }
                     Spacer()
                     if m.converting { ProgressView().controlSize(.small) }
-                    // 디코딩하지 못하는 코덱은 변환 없이 FFmpeg 로 보고, bullet time 의 프록시는 저절로 만든다 (SoftFrameSource)
+                    // 디코딩하지 못하는 코덱은 변환 없이 FFmpeg 로 보고, 프록시는 저절로 만든다 (SoftFrameSource)
                     if !m.undecodable {
                         Button("열화 없이 변환") {
                             m.converting = true; m.convertError = nil
@@ -903,6 +904,10 @@ struct VideoDetail: View {
                         }.controlSize(.small).disabled(m.converting)
                     }
                 }.padding(.horizontal, 8)
+            }
+            // 키프레임 줄: 스와이프 중이고 커서가 탐색 바가 뜨는 아래쪽에 있을 때만 (평소에는 영상을 가리지 않게)
+            if m.swipeStrip && nearBottom {
+                CenterKeyframeStrip(m: m).transition(.move(edge: .bottom).combined(with: .opacity))
             }
             HStack {
                 Text(m.url.lastPathComponent).lineLimit(1)
@@ -927,12 +932,8 @@ struct VideoDetail: View {
             .frame(width: g.size.width, height: g.size.height)
             .zoomable($zoom)
             .overlay(alignment: .bottom) { sheet.opacity(controls ? 1 : 0).allowsHitTesting(controls) }
-            .overlay(alignment: .center) {      // 스와이프 중: 가운데 반투명 키프레임 줄
-                if m.swipeStrip {
-                    CenterKeyframeStrip(m: m).opacity(m.bulletTime ? 0 : m.swipeStripFaded ? CenterKeyframeStrip.fadedOpacity : 1).allowsHitTesting(false).transition(.opacity)
-                }
-            }
             .animation(.easeOut(duration: 0.18), value: controls)
+            .animation(.easeOut(duration: 0.15), value: m.swipeStrip && nearBottom)
             .contentShape(Rectangle())
             .onContinuousHover { phase in
                 if case .active(let p) = phase { nearBottom = p.y > g.size.height - Self.sheetHeight } else { nearBottom = false }
@@ -975,7 +976,7 @@ struct VideoDetail: View {
             default: break
             }
         }
-        .onScrollX(enabled: over) { dx, shift, t in m.scrub(dx: dx, shift: shift, time: t) }
+        .onScrollX(enabled: over) { dx, shift, t in m.onEdge = onEdge; m.scrub(dx: dx, shift: shift, time: t) }
         .onDisappear { m.player.pause() }
     }
 }
