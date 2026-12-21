@@ -75,7 +75,7 @@ Unless decided otherwise, the minor version stays the same and only the patch ve
      tolerance more cheaply, add it on our side, and pin that case in the test-file collection.
 2. **Decide by measurement.** Engines and techniques are chosen from numbers measured on real files (throughput,
    CPU, seek latency, frame accuracy), not from guesses.
-3. **Swift for Apple-only technology, and eventually Zig for platform-independent byte processing.**
+3. **Swift only.** The app is Swift plus the bundled FFmpeg; no other language in the build.
 
 ## Layers
 
@@ -89,8 +89,8 @@ VideoModel        ─ playback and seek state; picks one of two paths
                                  │
                     ┌────────────┴──────────────┐
          packet source (VideoPacketSource)   decode engine (picked per file by measured speed)
-         today: FFmpeg libavformat           ├─ hardware: async VideoToolbox (H.264, HEVC, VP9)
-         (to be replaced by a Zig parser)    │            + Metal (MPS Lanczos) downscale
+         FFmpeg libavformat, or native       ├─ hardware: async VideoToolbox (H.264, HEVC, VP9)
+         sample table (H.264/HEVC MP4/MOV)   │            + Metal (MPS Lanczos) downscale
                                              └─ software: FFmpeg libavcodec (AV1 = dav1d)
                                                           + swscale downscale
 ```
@@ -173,8 +173,6 @@ M1 Max, 4K test clips, decode plus downscale to 1600 px.
 
 - Swipe seeking (4K H.264): CPU 258% → 23%, with no backward steps, jumps or stalls.
 - Hover previews: CPU 39–48% → 7–11%.
-- A Zig spike (`experiments/zig-vt-spike`) gave the same result: the gain comes from the technique (async decode +
-  GPU downscale), not the language.
 
 ## Roadmap
 
@@ -182,20 +180,12 @@ M1 Max, 4K test clips, decode plus downscale to 1600 px.
 2. ~~Separate file reading behind a **packet source** boundary~~: the video path (hardware and software decoders,
    keyframe scan, thumbnails, previews, proxies) sees only packets from `VideoPacketSource`. Audio and lossless
    remux still use the FFmpeg container directly.
-3. **A container parser in Zig**: MKV/WebM first, then MP4/MOV. Verify it against FFmpeg packet by packet on the
+3. **A container parser**: MKV/WebM first, then MP4/MOV. Verify it against FFmpeg packet by packet on the
    same files (position, timestamps, keyframe flag, bytes), and measure open time, keyframe listing and seek latency
    side by side with FFmpeg. Read container indexes directly (MKV Cues, MP4 `stss`) to remove full-file scans.
 4. Once the parser passes the test-file collection and the diff checks, demote FFmpeg to the fallback path and
    eventually remove it, which also removes the LGPL obligations. AV1 would use dav1d (BSD), and Opus/Vorbis would
    use libopus/libvorbis directly from C. AAC and similar codecs would use AudioToolbox.
-
-### Why Zig only for the parser
-VideoToolbox, Metal and CoreVideo are Apple-only, and Metal is an Objective-C API. Moving the decode and display
-layers to Zig would add a language without adding portability. Container parsing, on the other hand, is
-platform-independent byte processing: Zig, with direct memory control, fits it, and the parser can be reused in other
-tools. Zig 0.17 has no `@cImport`, so headers are converted ahead of time with `zig translate-c`. Converting large
-headers in one go hangs, so they are converted in pieces. On this Mac, C linking fails with the macOS 27 SDK, so the
-26 SDK is specified.
 
 ## License
 
