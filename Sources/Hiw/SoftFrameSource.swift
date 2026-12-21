@@ -59,7 +59,8 @@ final class SoftFrameSource: @unchecked Sendable {
     private var maxHardware = 1
     var allowHardware = true                    // false: 소프트웨어만 (비교 시험용)
     private var hwBusy = 0, swBusy = 0
-    private var planCenter = -1                       // 미리 채우기 계획을 짠 중심 구간
+    private var planCenter = -1
+    private var planSeq = 0                           // 미리 채우기 계획 순번 (먼저 계획한 구간이 먼저)                       // 미리 채우기 계획을 짠 중심 구간
     private var lastReq: (idx: Int, at: Double)?      // 직전 요청 (스와이프 속도 측정)
     /// 비교 측정용: HIW_PREFETCH_LEGACY=1 이면 예전 고정 범위로 미리 푼다
     static let legacyPrefetch = ProcessInfo.processInfo.environment["HIW_PREFETCH_LEGACY"] == "1"
@@ -424,14 +425,23 @@ final class SoftFrameSource: @unchecked Sendable {
         // (같은 구간 안의 요청마다 버리고 다시 잡으면 — 재생은 프레임마다 요청한다 — 미리 채우기가 시작도 못 하고 되풀이된다)
         if k != planCenter {
             planCenter = k
+            if PTrace.on {
+                PTrace.log("plan center=\(k) gops=" + gops.sorted { $0.key < $1.key }.map { "\($0.key):\($0.value.background ? "b" : "f")\($0.value.waiting ? "w" : "")\($0.value.cancelled ? "x" : "")\($0.value.done ? "d" : "")\($0.value.engines.isEmpty ? "" : "e")" }.joined(separator: ","))
+            }
             for (gk, g) in gops where g.background && g.waiting && !g.cancelled { g.cancelled = true; gops[gk] = nil }
         }
         let queued = gops.values.filter { $0.background && !$0.cancelled && !$0.done }.count
         guard queued < 2 else { return }
         _indexedSnapshot = indexed
         let d = lastRequest?.1 ?? 0
-        for (r, (g, mask)) in fillPlan(k, d, kf, limit: 2 - queued).enumerated() {
-            touch(g, background: true, rank: r, tiers: mask, kf)
+        let planned = fillPlan(k, d, kf, limit: 2 - queued)
+        if PTrace.on, !planned.isEmpty {
+            PTrace.log("plan center=\(k) playing=\(playingNow) pick=\(planned.map(\.0)) gops=" + gops.sorted { $0.key < $1.key }.prefix(6).map { "\($0.key):\($0.value.background ? "b" : "f")\($0.value.waiting ? "w" : "")\($0.value.cancelled ? "x" : "")\($0.value.done ? "d" : "")" }.joined(separator: ","))
+        }
+        // 순위는 계획한 순서 그대로 이어 매긴다: 계획마다 0 부터 다시 매기면 먼저 잡혀 기다리던 구간이 새 계획에 끝없이 밀린다
+        for (g, mask) in planned {
+            planSeq += 1
+            touch(g, background: true, rank: planSeq, tiers: mask, kf)
         }
     }
 
