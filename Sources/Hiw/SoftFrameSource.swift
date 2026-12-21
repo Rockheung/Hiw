@@ -59,6 +59,7 @@ final class SoftFrameSource: @unchecked Sendable {
     private var maxHardware = 1
     var allowHardware = true                    // false: 소프트웨어만 (비교 시험용)
     private var hwBusy = 0, swBusy = 0
+    private var planCenter = -1                       // 미리 채우기 계획을 짠 중심 구간
     private var lastReq: (idx: Int, at: Double)?      // 직전 요청 (스와이프 속도 측정)
     private(set) var scrubFPS = 0.0                   // 지금 스와이프 속도 (프레임/초, 직전 두 요청에서 잰 값)
     private var hwFPS = 0.0, swFPS = 0.0         // 이 파일에서 엔진별로 잰 디코딩 속도 (프레임/초, 평활)
@@ -88,7 +89,9 @@ final class SoftFrameSource: @unchecked Sendable {
     private var accelIdle: [SoftwareVideoReader] = []   // 보정 파일 미리 채우기 (VideoToolbox 가속)
     private var bgIdle: [SoftwareVideoReader] = []      // 미리 채우기 전용 (스레드를 코어의 7할로)
     /// 미리 채우기 소프트웨어 디코더의 스레드 수: 코어의 5할
-    static let fillThreads = max(1, ProcessInfo.processInfo.activeProcessorCount * 5 / 10)      // 압축·파일 쓰기 몫을 남겨 전체 7할 안으로
+    /// 미리 채우기 CPU 스레드: 사용자 지정 상한 (시스템 자원의 7할). 동시 디코더 수는 1: 잰 처리량이 디코더 수와 무관 (M1 Max 4K60 AV1:
+    /// 1개 10스레드 176fps, 2개 193, 3개 188, 6개 173 — DecodeThroughputTests)
+    static let fillThreads = max(1, ProcessInfo.processInfo.activeProcessorCount * 7 / 10)
     private var bgBusy = 0
     private var current = -1          // 지금 볼 구간 (마지막 request)
     private var lastRequest: (Int, Int)?
@@ -378,7 +381,9 @@ final class SoftFrameSource: @unchecked Sendable {
             if dir != 0, d != 0, (d > 0) == (dir > 0) { e *= 0.75 }  // 진행 방향
             return e
         }
-        let order = kf.indices.filter { !openTail($0) && (gops[$0].map { $0.cancelled } ?? true) && (fillTries[$0] ?? 0) < 3 }
+        // 재생 중: 지금 구간과 다음 구간은 재생 디코딩이 맡는다 (미리 채우기로 잡으면 재생이 기다리거나 같은 구간을 두 번 푼다)
+        let playOwn: Set<Int> = playingNow ? [center, center + 1] : []
+        let order = kf.indices.filter { !openTail($0) && !playOwn.contains($0) && (gops[$0].map { $0.cancelled } ?? true) && (fillTries[$0] ?? 0) < 3 }
             .sorted { eff($0) < eff($1) }
         var missing: [Int: Set<Int>] = [:]
         for (t, tier) in proxy.tiers.enumerated() {
@@ -406,18 +411,20 @@ final class SoftFrameSource: @unchecked Sendable {
 
     /// lock 안에서: 미리 채우기 대기열을 (최대 2 구간) 채우고 배정한다. 재생 중에는 하지 않는다.
     private func refill() {
-        guard proxy != nil, !playingNow else { return }
-        // 아직 시작하지 않은 미리 채우기는 버리고 지금 위치로 다시 짠다 (예전 계획이 남아 새 계획에 밀리거나 엉뚱한 곳을 채우지 않게)
-        for (k, g) in gops where g.background && g.waiting && !g.cancelled {
-            g.cancelled = true; gops[k] = nil
+        guard proxy != nil else { return }      // 재생 중에도: 재생 디코딩이 쉬는 동안 채운다 (돌 때는 schedule 이 멈춘다)
+        let kf = keyframes
+        if focusIdx == nil, let a = focusAt { focusIdx = index(at: a) }
+        let k = gopIndex(forFrame: focusIdx ?? lastRequest?.0 ?? 0)
+        // 중심 구간이 바뀌었을 때만: 아직 시작하지 않은 미리 채우기는 버리고 지금 위치로 다시 짠다
+        // (같은 구간 안의 요청마다 버리고 다시 잡으면 — 재생은 프레임마다 요청한다 — 미리 채우기가 시작도 못 하고 되풀이된다)
+        if k != planCenter {
+            planCenter = k
+            for (gk, g) in gops where g.background && g.waiting && !g.cancelled { g.cancelled = true; gops[gk] = nil }
         }
         let queued = gops.values.filter { $0.background && !$0.cancelled && !$0.done }.count
         guard queued < 2 else { return }
-        let kf = keyframes
-        if focusIdx == nil, let a = focusAt { focusIdx = index(at: a) }
         _indexedSnapshot = indexed
         let d = lastRequest?.1 ?? 0
-        let k = gopIndex(forFrame: focusIdx ?? lastRequest?.0 ?? 0)
         for (r, (g, mask)) in fillPlan(k, d, kf, limit: 2 - queued).enumerated() {
             touch(g, background: true, rank: r, tiers: mask, kf)
         }
@@ -469,6 +476,7 @@ final class SoftFrameSource: @unchecked Sendable {
         // 아직 속도를 재지 못했으면(0) 바로 준비한다
         func reachBeforeDecoded(_ g: Int, framesToEdge: Int) -> Bool {
             guard keyframes.indices.contains(g) else { return false }
+            if playing { return true }      // 재생: 다음 구간은 지금 구간이 끝나는 대로 바로 (재생에 닿기 전까지 남는 시간은 미리 채우기가 쓴다)
             let (lo, hi) = range(g, keyframes)
             let fps = playing ? 1 / frameDur : scrubFPS
             guard decodeFPS > 0, fps > 0 else { return true }
@@ -481,7 +489,7 @@ final class SoftFrameSource: @unchecked Sendable {
         if dir <= 0 { if next { want.append(k + 1) }; if prev { want.append(k - 1) } }      // 멈춰 있으면 뒤쪽 먼저 (역방향이 비싸다)
         else { if prev { want.append(k - 1) }; if next { want.append(k + 1) } }
         // 미리 채우는 중인 구간은 (이웃이 되지 않는 한) 그대로 둔다: 배정 규칙(schedule)이 화면 쪽 일을 위해 소프트웨어 엔진에서 내린다
-        let bg = playing ? [] : gops.filter { $0.value.background && !$0.value.cancelled && !want.contains($0.key) }.map(\.key)
+        let bg = gops.filter { $0.value.background && !$0.value.cancelled && !want.contains($0.key) }.map(\.key)
         lastRequest = (idx, dir); focusIdx = idx
         swipingUntil = dir != 0 && !playing ? Date().addingTimeInterval(Self.swipeQuiet) : .distantPast
         if dir != 0, !playing {      // 손이 멈추면 미리 채우기를 다시 연다
@@ -501,7 +509,6 @@ final class SoftFrameSource: @unchecked Sendable {
         for g in want { touch(g, urgent: g == k, keyframes) }
         lru.removeAll { $0 == k }; lru.append(k)      // 버릴 때는 지금 구간이 가장 최근
         current = k
-        if playing { for gk in bg { gops[gk]?.cancelled = true } }      // 재생 중에는 미리 채우지 않는다 (재생 디코딩과 CPU 를 나누지 않게)
         refill()
         schedule()      // 모두 등록한 뒤 한 번에 배정 (등록하자마자 배정하면 먼저 등록한 이웃이 자리를 차지한다)
         evict(keep: Set(want))
@@ -625,7 +632,7 @@ final class SoftFrameSource: @unchecked Sendable {
         let foreground = gops.values.contains { !$0.background && !$0.cancelled && !$0.done && ($0.waiting || !$0.engines.isEmpty) }
         // 하드웨어 엔진은 따로라 미리 채우기가 계속 돈다 (놀리지 않는다). 소프트웨어(CPU)만 화면 쪽 일에 바로 내준다.
         if foreground {
-            for g in gops.values where g.background && !g.waiting && !g.cancelled && !g.done && g.engines.contains(false) && !g.accel { g.cancelled = true }
+            // 취소하지 않고 멈춘다 (아래 busyFront): 받던 디코더 상태를 두고, 화면 쪽이 끝나면 키프레임부터 다시 풀지 않고 이어서
         }
         let hwFaster = swFPS == 0 || hwFPS >= swFPS
         // CPU 디코딩: 지금 볼 구간이 다 디코딩되기 전에는 다른 구간을 소프트웨어로 같이 돌리지 않는다.
@@ -648,7 +655,8 @@ final class SoftFrameSource: @unchecked Sendable {
         // 네이티브 (세션 여럿): 화면 쪽 디코딩이 도는 동안 미리 채우기 세션은 잠시 멈춘다 (하드웨어 디코더를 나눠 쓰면 지금 볼 구간이 절반 속도)
         let busyFront = gops.values.contains { !$0.background && !$0.cancelled && !$0.done && !$0.paused && ($0.waiting || !$0.engines.isEmpty) }
         // 디코드 엔진은 하나: 화면 쪽 디코딩이 도는 동안만 미리 채우기를 멈춘다. 스와이프 중이라도 화면 쪽이 쉬면 엔진을 놀리지 않는다
-        if maxHardware > 1, busyFront { for g in gops.values where g.background && g.engines.contains(true) { g.paused = true } }
+        // 화면 쪽(재생 포함) 디코딩이 도는 동안은 미리 채우기를 멈춰 엔진(하드웨어·CPU)을 모두 넘긴다. 끝나면 이어서 (재생 중 남는 시간을 놀리지 않는다)
+        if busyFront { for g in gops.values where g.background { g.paused = true } }
         var bgSoft = gops.values.filter { $0.background && $0.engines.contains(false) && !$0.accel }.count
         var accelBusy = gops.values.filter { $0.accel && !$0.engines.isEmpty }.count
         let curPending = !targetShown && cur.map { c in

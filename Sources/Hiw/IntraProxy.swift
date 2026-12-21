@@ -158,11 +158,28 @@ final class IntraProxy: @unchecked Sendable {
         encodeQueue.async { [weak self] in self?.encode(idx, pb, gen) }
     }
 
+    /// 줄이기: GPU(Metal) 비동기로 (VTPixelTransfer 동기 축소는 4K→270 에 p50 8ms 라 압축 대기열이 디코딩을 못 따라갔다). 안 되는 형식은 VTPixelTransfer
     private func encode(_ idx: Int, _ pb: CVPixelBuffer, _ gen: Int) {
         let size = CVPixelBufferGetDataSize(pb)
-        defer { lock.lock(); inFlight -= 1; inFlightBytes -= size; lock.unlock() }
+        let release: @Sendable () -> Void = { [weak self] in guard let self else { return }; self.lock.lock(); self.inFlight -= 1; self.inFlightBytes -= size; self.lock.unlock() }
         lock.lock(); let stale = gen != generation; lock.unlock()
-        guard !stale, let encoder, let src = fit(pb) else { lock.lock(); if gen == generation { pending.remove(idx) }; lock.unlock(); return }
+        let dropPending: @Sendable () -> Void = { [weak self] in guard let self else { return }; self.lock.lock(); if gen == self.generation { self.pending.remove(idx) }; self.lock.unlock() }
+        guard !stale, encoder != nil else { dropPending(); release(); return }
+        if CVPixelBufferGetWidth(pb) == width && CVPixelBufferGetHeight(pb) == height { submit(idx, pb, gen); release(); return }
+        let w = width, h = height, t0 = Perf.now()
+        GPUScaler.shared.scale(pb, width: w, height: h) { [weak self] small in
+            Perf.record("proxy.fit.\(w)", Perf.now() - t0)
+            guard let self else { release(); return }
+            let out = small ?? self.encodeQueue.sync { self.fit(pb) }
+            if let out { self.encodeQueue.async { self.submit(idx, out, gen); release() } } else { dropPending(); release() }
+        }
+    }
+
+    private func submit(_ idx: Int, _ src: CVPixelBuffer, _ gen: Int) {
+        let w = width
+        guard let encoder else { lock.lock(); if gen == generation { pending.remove(idx) }; lock.unlock(); return }
+        let encAt = Perf.now()
+        defer { Perf.record("proxy.submit.\(w)", Perf.now() - encAt) }
         let rc = VTCompressionSessionEncodeFrame(encoder, imageBuffer: src, presentationTimeStamp: CMTime(value: Int64(idx), timescale: 1),
                                                  duration: .invalid, frameProperties: nil, infoFlagsOut: nil) { [weak self] status, _, sample in
             guard let self else { return }
