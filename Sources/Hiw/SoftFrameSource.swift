@@ -61,6 +61,8 @@ final class SoftFrameSource: @unchecked Sendable {
     private var hwBusy = 0, swBusy = 0
     private var planCenter = -1                       // 미리 채우기 계획을 짠 중심 구간
     private var lastReq: (idx: Int, at: Double)?      // 직전 요청 (스와이프 속도 측정)
+    /// 비교 측정용: HIW_PREFETCH_LEGACY=1 이면 예전 고정 범위로 미리 푼다
+    static let legacyPrefetch = ProcessInfo.processInfo.environment["HIW_PREFETCH_LEGACY"] == "1"
     private(set) var scrubFPS = 0.0
     private var reqStep = 0, reqInterval = 0.0        // 직전 두 요청 사이의 프레임 차·시간                   // 지금 스와이프 속도 (프레임/초, 직전 두 요청에서 잰 값)
     private var hwFPS = 0.0, swFPS = 0.0         // 이 파일에서 엔진별로 잰 디코딩 속도 (프레임/초, 평활)
@@ -523,7 +525,8 @@ final class SoftFrameSource: @unchecked Sendable {
             let d = px.decodeSeconds
             let count = dir == 0 || reqInterval <= 0 || d <= 0 ? 1 : Int((d / reqInterval).rounded(.up)) + 1
             let step = dir == 0 ? 1 : (reqStep != 0 ? reqStep : dir)
-            let ahead = dir == 0 ? [1, -1] : (1...count).map { $0 * step }
+            let ahead = Self.legacyPrefetch ? (dir == 0 ? [1, -1, 2, -2, 3, -3] : (1...10).map { $0 * (dir > 0 ? 1 : -1) } + [-dir])
+                : dir == 0 ? [1, -1] : (1...count).map { $0 * step }
             px.prefetch(([0] + ahead).map { idx + $0 }.filter { i in
                 i >= 0 && gops[gopIndex(forFrame: i)]?.frames[i] == nil
             })
