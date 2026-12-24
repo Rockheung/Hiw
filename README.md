@@ -234,6 +234,7 @@ M1 Max, 4K test clips, decode plus downscale to 1600 px.
 | `HIW_PERF=1` | Timing distributions (p50/p95/max) on stderr every 5 s; orange Dock icon with a badge |
 | `HIW_TRACE_PROXY=<file>` | One line per event: requests, segment start/done, fill plans, proxy stored/dropped, screen |
 | `HIW_AUTOSWIPE="wait:dx:count:ms;…"` | Drives swipes without a hand, for repeatable measurements |
+| `HIW_AUTOFILTER="wait\|add:kw\|add:/re/\|off:kw\|on:kw\|del:kw\|clear"` | Drives the custom name filters (same functions as the filter popover), logged to the trace |
 | `HIW_PREFETCH_LEGACY=1` | The old fixed proxy prefetch range, for A/B comparison |
 | `HIW_HW=0`, `HIW_NATIVE=0`, `HIW_PROXY=0` | Turn off hardware decoding, native scrubbing, proxies |
 | `HIW_VT_SESSIONS`, `HIW_PROXY_MEM_MB`, `HIW_PROXY_DISK_GB`, `HIW_PROXY_CODEC` | Override sessions, budgets, proxy codec |
