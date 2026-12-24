@@ -43,27 +43,64 @@ struct FileMeta {
     }
 }
 
-/// 필터 조건: 체크를 끈 확장자·코덱 (끈 것만 기억하므로 새로 생긴 값은 기본으로 보인다)
+/// 사용자 정의 이름 필터. `/…/` 면 정규식, 아니면 키워드 포함 (SQL `like '%…%'` 처럼, 대소문자 무관)
+struct CustomFilter: Codable, Hashable, Identifiable {
+    var text: String
+    var on = true
+    var id: String { text }
+    var isRegex: Bool { text.count >= 2 && text.hasPrefix("/") && text.hasSuffix("/") }
+    /// 정규식이 틀렸으면 nil
+    func matcher() -> ((String) -> Bool)? {
+        if isRegex {
+            guard let re = try? NSRegularExpression(pattern: String(text.dropFirst().dropLast())) else { return nil }
+            return { n in re.firstMatch(in: n, range: NSRange(n.startIndex..., in: n)) != nil }
+        }
+        let k = text
+        return { $0.localizedStandardContains(k) }
+    }
+}
+
+/// 필터 조건: 체크를 끈 확장자·코덱 (끈 것만 기억하므로 새로 생긴 값은 기본으로 보인다), 켠 사용자 정의 필터 (모두 맞아야 보인다)
 struct ItemFilter: Equatable {
     var hiddenExts: Set<String> = []
     var hiddenCodecs: Set<String> = []
-    /// 이름 검색 (대소문자·한글 조합 무관, 부분 일치)
-    var query: String = ""
-    var active: Bool { !hiddenExts.isEmpty || !hiddenCodecs.isEmpty || !query.isEmpty }
-    /// 필터 아이콘 강조는 체크 조건만
-    var faceted: Bool { !hiddenExts.isEmpty || !hiddenCodecs.isEmpty }
+    var custom: [CustomFilter] = []
+    var active: Bool { !hiddenExts.isEmpty || !hiddenCodecs.isEmpty || custom.contains(where: \.on) }
+    /// 켠 사용자 정의 필터의 판정 (한 번만 컴파일)
+    func nameMatchers() -> [(String) -> Bool] { custom.filter(\.on).compactMap { $0.matcher() } }
     /// codec: 아직 모르거나 없으면(이미지) nil — 코덱 조건으로는 거르지 않는다
-    func passes(_ it: MediaItem, codec: String?) -> Bool {
+    func passes(_ it: MediaItem, codec: String?, names: [(String) -> Bool]) -> Bool {
         if hiddenExts.contains(it.url.pathExtension.lowercased()) { return false }
         if let c = codec, hiddenCodecs.contains(c) { return false }
-        if !query.isEmpty, !it.url.lastPathComponent.localizedStandardContains(query) { return false }
-        return true
+        let n = it.url.lastPathComponent
+        return names.allSatisfy { $0(n) }
+    }
+    /// 추가: 틀린 정규식이면 오류 문구. 이미 있으면 다시 켠다
+    mutating func add(_ raw: String) -> String? {
+        let t = raw.trimmingCharacters(in: .whitespaces)
+        guard !t.isEmpty else { return "비어 있음" }
+        let c = CustomFilter(text: t)
+        guard c.matcher() != nil else { PTrace.log("filter addfail \(t)"); return "정규식이 올바르지 않음" }
+        if let i = custom.firstIndex(where: { $0.id == c.id }) { custom[i].on = true } else { custom.append(c) }
+        PTrace.log("filter add \(t) regex=\(c.isRegex)")
+        return nil
+    }
+    mutating func remove(_ id: String) { custom.removeAll { $0.id == id }; PTrace.log("filter del \(id)") }
+    mutating func set(_ id: String, on: Bool) {
+        guard let i = custom.firstIndex(where: { $0.id == id }) else { return }
+        custom[i].on = on; PTrace.log("filter \(on ? "on" : "off") \(id)")
+    }
+    /// 모두 보기: 조건을 다 끈다 (사용자 정의 필터 목록은 남긴다)
+    mutating func clear() {
+        hiddenExts = []; hiddenCodecs = []
+        for i in custom.indices { custom[i].on = false }
     }
 }
 
 /// 필터 → 정렬. 같으면 이름으로 (순서가 흔들리지 않게).
 func arrange(_ items: [MediaItem], key: SortKey, ascending: Bool, filter: ItemFilter = .init(), codecs: [URL: String] = [:]) -> [MediaItem] {
-    let filtered = filter.active ? items.filter { filter.passes($0, codec: codecs[$0.url]) } : items
+    let names = filter.nameMatchers()
+    let filtered = filter.active ? items.filter { filter.passes($0, codec: codecs[$0.url], names: names) } : items
     func byName(_ a: MediaItem, _ b: MediaItem) -> ComparisonResult { a.url.path.localizedStandardCompare(b.url.path) }
     return filtered.sorted { a, b in
         let r: ComparisonResult
@@ -101,7 +138,7 @@ struct FilterButton: View {
 
     var body: some View {
         Button { open.toggle() } label: {
-            Image(systemName: "line.3.horizontal.decrease").foregroundStyle(filter.faceted ? Color.accentColor : .secondary)
+            Image(systemName: "line.3.horizontal.decrease")
                 .foregroundStyle(filter.active ? Color.accentColor : .secondary)
         }
         .buttonStyle(.plain).help("필터")
@@ -117,13 +154,47 @@ struct FilterButton: View {
                 Divider()
                 section("코덱", cods, \.hiddenCodecs)
                 if pending > 0 { Text("코덱 확인 중… \(pending)개 남음").font(.caption).foregroundStyle(.secondary) }
+                Divider()
+                customSection
                 if filter.active {
                     Divider()
-                    Button("모두 보기") { filter = .init() }
+                    Button("모두 보기") { filter.clear(); PTrace.log("filter clear") }
                 }
             }
             .padding(12).frame(minWidth: 180)
         }
+    }
+
+    @State private var draft = ""
+    @State private var draftError: String?
+
+    /// 사용자 정의: 켜고 끄기, 삭제, 추가
+    @ViewBuilder private var customSection: some View {
+        Text("이름 (/…/ 는 정규식)").font(.caption).foregroundStyle(.secondary)
+        ForEach($filter.custom) { $c in
+            HStack {
+                Toggle(isOn: Binding(get: { c.on }, set: { filter.set(c.id, on: $0) })) { Text(c.text).monospaced().lineLimit(1).truncationMode(.middle) }.toggleStyle(.checkbox)
+                Spacer()
+                Text("\(count(c))").foregroundStyle(.secondary).monospacedDigit()
+                Button { filter.remove(c.id) } label: { Image(systemName: "minus.circle") }
+                    .buttonStyle(.plain).foregroundStyle(.secondary).help("삭제")
+            }
+        }
+        HStack {
+            TextField("키워드 또는 /정규식/", text: $draft).textFieldStyle(.roundedBorder).onSubmit(add)
+                .onChange(of: draft) { _, _ in draftError = nil }
+            Button(action: add) { Image(systemName: "plus.circle") }.buttonStyle(.plain).disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty)
+        }
+        if let e = draftError { Text(e).font(.caption).foregroundStyle(.red) }
+    }
+
+    private func count(_ c: CustomFilter) -> Int {
+        guard let m = c.matcher() else { return 0 }
+        return items.reduce(0) { $0 + (m($1.url.lastPathComponent) ? 1 : 0) }
+    }
+
+    private func add() {
+        if let e = filter.add(draft) { draftError = e } else { draft = "" }
     }
 
     @ViewBuilder private func section(_ title: String, _ values: [(String, Int)], _ path: WritableKeyPath<ItemFilter, Set<String>>) -> some View {

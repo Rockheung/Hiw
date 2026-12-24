@@ -48,11 +48,8 @@ struct ContentView: View {
     @AppStorage("grid.sort") private var sortKey: SortKey = .name
     @AppStorage("grid.ascending") private var sortAscending = true
     @State private var filter = ItemFilter()
-    /// 검색 입력 (그리드 아래). 입력은 디바운스해 filter.query 로
-    @State private var searching = false
-    @State private var searchText = ""
-    @State private var searchTask: Task<Void, Never>?
-    @FocusState private var searchFocused: Bool
+    /// 사용자 정의 필터 목록 (켜짐 포함) 은 다음 실행에도 남긴다
+    @AppStorage("grid.customFilters") private var customFiltersJSON = ""
     /// 필터용 코덱. 관찰하지 않는다(코덱이 하나 확인될 때마다 그리드 전체를 다시 그리지 않게): 필터 창만 관찰하고,
     /// 코덱으로 거르는 중일 때만 onReceive 로 목록을 다시 짠다.
     @State private var codecIndex = CodecIndex()
@@ -66,7 +63,10 @@ struct ContentView: View {
         arrangeTask?.cancel()
         arrangeTask = Task {
             let r = await Task.detached(priority: .userInitiated) { arrange(its, key: k, ascending: asc, filter: f, codecs: c) }.value
-            if !Task.isCancelled { shown = r }
+            if !Task.isCancelled {
+                shown = r
+                PTrace.log("arrange items=\(its.count) shown=\(r.count) on=\(f.custom.filter(\.on).map(\.text)) first=\(r.prefix(5).map(\.url.lastPathComponent))")
+            }
         }
     }
 
@@ -113,9 +113,6 @@ struct ContentView: View {
                         onCollapse: opened != nil ? { collapseGrid(size) } : nil,
                         edge: gridEdge,
                         accessories: AnyView(HStack(spacing: 8) {
-                            Button { toggleSearch() } label: {
-                                Image(systemName: "magnifyingglass").foregroundStyle(searching || !filter.query.isEmpty ? Color.accentColor : .secondary)
-                            }.buttonStyle(.plain).help("이름으로 찾기 (⌘F)").keyboardShortcut("f", modifiers: .command)
                             FilterButton(filter: $filter, items: items, index: codecIndex)
                             SortButton(key: $sortKey, ascending: $sortAscending)
                         }))
@@ -131,41 +128,29 @@ struct ContentView: View {
                     .onEnded { _ in panelBase = nil } : nil)
             Divider()
             gridBody
-            if searching { searchBar }
         }
     }
 
-    private func toggleSearch() {
-        if searching && !searchFocused { searchFocused = true; return }
-        searching.toggle()
-        if searching { DispatchQueue.main.async { searchFocused = true } }
-        else { searchText = ""; searchTask?.cancel(); filter.query = ""; searchFocused = false; NSApp.keyWindow?.makeFirstResponder(nil) }
-    }
-
-    /// 그리드 아래 검색 입력: 입력마다 0.25초 디바운스로 이름 필터
-    private var searchBar: some View {
-        VStack(spacing: 0) {
-            Divider()
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("이름으로 찾기", text: $searchText)
-                    .textFieldStyle(.plain).focused($searchFocused)
-                    .onExitCommand { toggleSearch() }
-                    .onChange(of: searchText) { _, t in
-                        searchTask?.cancel()
-                        searchTask = Task { @MainActor in
-                            try? await Task.sleep(for: .milliseconds(250))
-                            if !Task.isCancelled { filter.query = t.trimmingCharacters(in: .whitespaces) }
-                        }
-                    }
-                if !searchText.isEmpty {
-                    Button { searchText = "" } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.plain).foregroundStyle(.secondary)
+    /// 측정·점검용: HIW_AUTOFILTER="대기초|add:키워드|add:/정규식/|off:키워드|on:키워드|del:키워드|clear" (| 로 구분, 0.5초 간격). 팝오버와 같은 함수를 부른다
+    private func startAutoFilter() {
+        guard let spec = ProcessInfo.processInfo.environment["HIW_AUTOFILTER"] else { return }
+        var steps = spec.components(separatedBy: "|")
+        let wait = Double(steps.removeFirst()) ?? 0
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(wait))
+            for st in steps {
+                let (op, arg) = st.firstIndex(of: ":").map { (String(st[..<$0]), String(st[st.index(after: $0)...])) } ?? (st, "")
+                switch op {
+                case "add": if let e = filter.add(arg) { PTrace.log("filter err \(e)") }
+                case "off": filter.set(arg, on: false)
+                case "on": filter.set(arg, on: true)
+                case "del": filter.remove(arg)
+                case "clear": filter.clear()
+                default: PTrace.log("filter unknown \(st)")
                 }
-                Button("닫기") { toggleSearch() }.buttonStyle(.plain).foregroundStyle(.secondary)
+                try? await Task.sleep(for: .milliseconds(500))
             }
-            .font(.system(size: 12))
-            .padding(.horizontal, 10).frame(height: 28)
+            PTrace.log("filter auto done saved=\(customFiltersJSON)")
         }
     }
 
@@ -293,7 +278,13 @@ struct ContentView: View {
         .background(StartSize())
         .modifier(arrangeHooks)
         .onChange(of: opened) { _, _ in hovered = nil }
+        .onChange(of: filter.custom) { _, c in
+            customFiltersJSON = (try? JSONEncoder().encode(c)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        }
         .onAppear {
+            if let d = customFiltersJSON.data(using: .utf8), let c = try? JSONDecoder().decode([CustomFilter].self, from: d) { filter.custom = c }
+            PTrace.log("filter load \(filter.custom.map { "\($0.text)=\($0.on)" })")
+            startAutoFilter()
             let args = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-") }.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
             if !args.isEmpty { openFiles(args) }
             if !requests.pending.isEmpty { openFiles(requests.pending); requests.pending = [] }

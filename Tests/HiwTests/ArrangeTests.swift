@@ -17,7 +17,7 @@ final class ArrangeTests: XCTestCase {
         return u
     }
 
-    func testSortFilterQuery() throws {
+    func testSortFilterCustom() throws {
         try make("b10.mp4", bytes: 300, modified: 100)
         try make("b2.mov", bytes: 100, modified: 300)
         try make("a.jpg", bytes: 200, modified: 200)
@@ -37,8 +37,14 @@ final class ArrangeTests: XCTestCase {
         let c = Dictionary(uniqueKeysWithValues: codecs.map { (byURL[$0.key.lastPathComponent]!, $0.value) })
         XCTAssertEqual(names(.name, true, ItemFilter(hiddenCodecs: ["hevc"]), c), ["a.jpg", "b10.mp4"])
         // 이름 검색: 부분 일치, 대소문자 무관, 다른 조건과 함께
-        XCTAssertEqual(names(.name, true, ItemFilter(query: "B")), ["b2.mov", "b10.mp4"])
-        XCTAssertEqual(names(.name, true, ItemFilter(hiddenExts: ["mov"], query: "b")), ["b10.mp4"])
+        XCTAssertEqual(names(.name, true, ItemFilter(custom: [CustomFilter(text: "B")])), ["b2.mov", "b10.mp4"])
+        XCTAssertEqual(names(.name, true, ItemFilter(hiddenExts: ["mov"], custom: [CustomFilter(text: "b")])), ["b10.mp4"])
+        // 정규식: /…/ , 꺼진 필터는 무시, 여러 개는 모두 맞아야
+        XCTAssertEqual(names(.name, true, ItemFilter(custom: [CustomFilter(text: "/^b\\d{2}\\./")])), ["b10.mp4"])
+        XCTAssertEqual(names(.name, true, ItemFilter(custom: [CustomFilter(text: "/^b\\d{2}\\./", on: false)])).count, 3)
+        XCTAssertEqual(names(.name, true, ItemFilter(custom: [CustomFilter(text: "b"), CustomFilter(text: "/mov$/")])), ["b2.mov"])
+        XCTAssertNil(CustomFilter(text: "/[/").matcher())
+        XCTAssertFalse(CustomFilter(text: "/").isRegex)
     }
 }
 

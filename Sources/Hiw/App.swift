@@ -9,12 +9,14 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func application(_ app: NSApplication, open urls: [URL]) {
         MainActor.assumeIsolated { OpenRequests.shared.pending = urls }
+        PTrace.log("app open urls=\(urls.count) windows=\(NSApp.windows.count)")
         NSApp.activate(ignoringOtherApps: true)
         // SwiftUI 가 파일 열기 때 창을 하나 더 만들면 닫는다 (창은 하나만 쓴다)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
             // 원래 있던(먼저 만든) 창이 요청을 처리하므로 그것을 남기고, 나중에 생긴 창을 닫는다
             let wins = NSApp.windows.filter { $0.isVisible && $0.contentView != nil && $0.frame.height > 200 }
                 .sorted { $0.windowNumber < $1.windowNumber }
+            PTrace.log("app open +0.3 visible=\(wins.count)")
             for w in wins.dropFirst() { w.close() }
             wins.first?.makeKeyAndOrderFront(nil)
         }
@@ -26,6 +28,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     init() {
         NSApplication.shared.setActivationPolicy(.regular); NSApplication.shared.activate(ignoringOtherApps: true)
         DevIcon.applyIfNeeded()
+        PTrace.log("app init")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { PTrace.log("app windows=\(NSApp.windows.map { "\(type(of: $0)) \($0.frame) vis=\($0.isVisible)" })") }
     }
     var body: some Scene { WindowGroup("Hiw") {
             ContentView()
