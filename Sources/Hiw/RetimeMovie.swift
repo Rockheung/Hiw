@@ -49,6 +49,35 @@ enum RetimeMovie {
         return s
     }
 
+    /// 형식 설명의 SPS (H.264, NAL 길이 4바이트만)
+    static func sps(_ fd: CMFormatDescription) throws -> SPS {
+        guard CMFormatDescriptionGetMediaSubType(fd) == kCMVideoCodecType_H264 else { throw Bail(why: "H.264 아님") }
+        var sp: UnsafePointer<UInt8>?; var sl = 0; var cnt = 0; var nalLen: Int32 = 0
+        guard CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fd, parameterSetIndex: 0, parameterSetPointerOut: &sp, parameterSetSizeOut: &sl,
+                                                                 parameterSetCountOut: &cnt, nalUnitHeaderLengthOut: &nalLen) == noErr, let sp, nalLen == 4
+        else { throw Bail(why: "SPS 없음") }
+        return try parseSPS(Array(UnsafeBufferPointer(start: sp, count: sl)))
+    }
+
+    /// 샘플 앞부분에서 첫 슬라이스의 POC lsb 와 IDR 여부
+    static func sliceHead(_ buf: ArraySlice<UInt8>, sps: SPS, sample: Int) throws -> (poc: Int, idr: Bool) {
+        let b = Array(buf); var p = 0
+        while p + 4 < b.count {
+            let n = Int(b[p]) << 24 | Int(b[p + 1]) << 16 | Int(b[p + 2]) << 8 | Int(b[p + 3]); let h = p + 4
+            let ty = Int(b[h] & 0x1f)
+            if ty == 1 || ty == 5 {
+                var r = Bits(b[(h + 1)..<min(h + 1 + 64, b.count)])
+                _ = try r.ue(); _ = try r.ue(); _ = try r.ue()
+                _ = try r.u(sps.log2MaxFrameNum)
+                if ty == 5 { _ = try r.ue() }
+                return (try r.u(sps.log2MaxPocLsb), ty == 5)
+            }
+            guard n > 0 else { break }
+            p = h + n
+        }
+        throw Bail(why: "슬라이스를 찾지 못함 (샘플 \(sample))")
+    }
+
     /// 디코딩 순서의 샘플마다 표시 순서 번호 (IDR 마다 POC 로 정렬)
     static func displayOrder(url: URL, track vt: AVAssetTrack, format fd: CMFormatDescription) throws -> (disp: [Int], offsets: [Int64], sizes: [Int], sync: [Bool], durations: [CMTime], firstDTS: CMTime) {
         guard CMFormatDescriptionGetMediaSubType(fd) == kCMVideoCodecType_H264 else { throw Bail(why: "H.264 아님") }

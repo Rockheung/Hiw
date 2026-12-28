@@ -1,9 +1,35 @@
 import AVFoundation
 import CFFmpeg
 
+/// 소프트 경로의 소리·재생 시계
+protocol PlaybackAudio: AnyObject {
+    var isPlaying: Bool { get }
+    var time: Double { get }
+    func play(from t: Double)
+    func pause()
+    func setVolume(_ v: Float, muted: Bool)
+}
+
+/// AVPlayer 로 원본 소리를 그대로 (영상 트랙은 꺼 둔다). 시각은 영화 시각 = 네이티브 샘플 표 시각
+final class PlayerAudio: PlaybackAudio {
+    let player: AVPlayer
+    private(set) var isPlaying = false
+    init(_ p: AVPlayer) { player = p }
+    var time: Double { player.currentTime().seconds }
+    func play(from t: Double) {
+        isPlaying = true
+        player.seek(to: CMTime(seconds: t, preferredTimescale: 600_000), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] done in
+            PTrace.log("audio seek \(t) done=\(done) now=\(self?.player.currentTime().seconds ?? -1) status=\(self?.player.currentItem?.status.rawValue ?? -1)")
+            DispatchQueue.main.async { if self?.isPlaying == true { self?.player.play() } }
+        }
+    }
+    func pause() { isPlaying = false; player.pause() }
+    func setVolume(_ v: Float, muted: Bool) {}      // player 에 바로 (applyVolume)
+}
+
 /// FFmpeg 로 오디오를 디코딩해 바로 재생하고, 소프트 경로의 재생 시계가 된다.
 /// 시각은 파일의 pts 그대로라 영상 프레임 시각과 바로 비교할 수 있다. 오디오가 없으면 시계로만 동작한다.
-final class FFAudioPlayer: @unchecked Sendable {
+final class FFAudioPlayer: PlaybackAudio, @unchecked Sendable {
     private let url: URL
     private let sync = AVSampleBufferRenderSynchronizer()
     private let renderer = AVSampleBufferAudioRenderer()

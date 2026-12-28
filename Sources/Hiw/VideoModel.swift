@@ -154,7 +154,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     private var playTimer: Timer?
     private var endObserver: NSObjectProtocol?
     private var foreign = false            // AVFoundation 이 컨테이너를 못 여는 파일 (webm/mkv…)
-    private var audio: FFAudioPlayer?      // 소프트 경로의 소리·시계 (AVFoundation 경로는 player)
+    private var audio: PlaybackAudio?      // 소프트 경로의 소리·시계 (AVFoundation 경로는 player)
     private var isPlaying: Bool { soft != nil && !native ? audio?.isPlaying == true : player.timeControlStatus != .paused }
     private var autoplay = UserDefaults.standard.object(forKey: "play.autoplay") as? Bool ?? true      // 열면 자동 재생 — 사용자가 먼저 조작하면 취소
     private var closed = false
@@ -209,6 +209,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         Task {
             var useSoft = false
             var retimed = false          // 시간표 보정 파일 (B 프레임인데 pts == dts)
+            var lazyRetime = false
             var skipped = false          // 인덱스가 없어 분석을 건너뜀
             // AVFoundation 은 조각난 mp4 를 열 때 조각 색인을 끝까지 훑는다 (네트워크 저장소에서는 수십 초~수 분).
             // 1.5초 안에 못 열면 기다리지 않고 FFmpeg 경로로 (FFmpeg 도 느리면 색인 없이 빠르게 연다).
@@ -242,21 +243,9 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                    [kCMVideoCodecType_H264, kCMVideoCodecType_HEVC].contains(CMFormatDescriptionGetMediaSubType(fd)) {
                     let url = self.url
                     if await Task.detached(operation: { TimestampRepair.step(for: url) != nil }).value {
-                        // 네이티브: 표시 순서로 다시 짠 참조 영상(원본 바이트를 가리킨다)을 AVPlayer 로 — 하드웨어 디코딩·재생·탐색 그대로.
-                        // 만들지 못하면 (POC 종류 등) FFmpeg 경로에서 시각을 다시 매긴다
-                        let built = await Task.detached { () -> UncheckedBox<AVMutableMovie>? in
-                            (try? await RetimeMovie.build(url: url)).map(UncheckedBox.init)
-                        }.value
-                        retimed = true
-                        if let movie = built?.value {
-                            asset = movie; self.asset = movie
-                            let item = AVPlayerItem(asset: movie)
-                            player.currentItem?.remove(output); item.add(output)
-                            player.replaceCurrentItem(with: item); observeEnd(item)
-                            trace("retime: 참조 영상으로 AVPlayer")
-                        } else {
-                            useSoft = true; trace("retime: B 프레임인데 pts == dts → 소프트 경로")
-                        }
+                        // 표시 순서는 구간마다 디코딩할 때 정한다 (하드웨어 디코딩, 미리 훑지 않음): 영상은 직접 그리고 소리는 AVPlayer 가 원본 그대로
+                        retimed = true; useSoft = true; lazyRetime = true
+                        trace("retime: 구간마다 표시 순서 (네이티브)")
                     }
                 }
             } else {
@@ -269,9 +258,21 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                 // AVFoundation 으론 불가 → ffmpeg 소프트웨어 디코딩 (소리·시계는 AVPlayer 가 담당)
                 // 소리는 영상과 동시에, 메인 스레드 밖에서 연다 (느린 저장소에서는 몇 초 걸린다)
                 let url = self.url
-                let audioOpen = Task.detached { FFAudioPlayer(url: url) }
+                var sfs: SoftFrameSource?
+                if lazyRetime {
+                    do { sfs = try await SoftFrameSource.makeNative(url: url, retime: true) }
+                    catch { trace("retime native 실패 (\((error as? NativeSampleTable.Bail)?.why ?? "\(error)")) → FFmpeg 보정") }
+                }
+                let ownAudio = sfs != nil
+                if ownAudio, let item = player.currentItem {
+                    // 영상 트랙은 끈다 (디코딩 순서로 뒤섞여 보인다), 소리와 시계만
+                    for tr in item.tracks where tr.assetTrack?.mediaType == .video { tr.isEnabled = false }
+                }
+                let audioOpen = Task.detached { () -> PlaybackAudio? in ownAudio ? nil : FFAudioPlayer(url: url) }
                 do {
-                    let sfs = try await SoftFrameSource.make(url: url)
+                    let made: SoftFrameSource
+                    if let sfs { made = sfs } else { made = try await SoftFrameSource.make(url: url) }
+                    let sfs = made
                     frameDur = sfs.frameDur
                     natural = CGSize(width: sfs.outW, height: sfs.outH); xf = .identity
                     aspect = max(0.3, min(CGFloat(sfs.outW) / CGFloat(sfs.outH), 4))
@@ -283,7 +284,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                     loading = false
                     problem = nil      // FFmpeg 로 보는 것은 안내하지 않는다 (느린 구간은 화면 구석의 로딩 표시가 알린다)
                     present(0, dir: 0)
-                    audio = await audioOpen.value; applyVolume(); trace("audio ready")      // 소리와 재생 시계
+                    audio = await audioOpen.value ?? PlayerAudio(player); applyVolume(); trace("audio ready")      // 소리와 재생 시계
                     await autoPlay()
                     return
                 } catch {
@@ -373,6 +374,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
 
     /// 재생이 끝에 닿았을 때: 반복이 켜져 있으면 처음부터 다시 재생, 아니면 끝에서 정지.
     private func didPlayToEnd() {
+        if soft != nil, !native { return }      // 직접 그리는 재생: 끝·반복은 playTick 이 (AVPlayer 는 소리·시계뿐)
         guard loop else { stopPlayTimer(); return }
         player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
             Task { @MainActor in

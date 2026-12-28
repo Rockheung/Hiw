@@ -19,6 +19,9 @@ final class NativeSampleTable: @unchecked Sendable {
     /// 화면에 보이는 (편집 목록 안의) 프레임 시각, 키프레임 시각
     let visible: [Double], keys: [Double]
     let retimed: Bool
+    /// 시간표 보정을 구간마다 (미리 훑지 않음): 표시 순서는 리더가 구간(IDR~다음 IDR)을 읽을 때 POC 로 정한다.
+    /// 표의 pts 는 디코딩 순서 자리의 시각 — 구간이 닫혀 있으면 구간이 차지하는 시각들의 집합과 키프레임(IDR) 시각은 이것과 같다
+    private(set) var lazySPS: RetimeMovie.SPS?
 
     private init(url: URL, info: VideoStreamInfo, offsets: [Int64], sizes: [Int32], pts: [Double], dts: [Double], sync: [Bool],
                  start: Double, duration: Double, frameDur: Double, retimed: Bool) {
@@ -66,14 +69,24 @@ final class NativeSampleTable: @unchecked Sendable {
         let s0 = segs.first?.timeMapping
         var offs: [Int64] = [], sizes: [Int32] = [], pts: [Double] = [], dts: [Double] = [], sync: [Bool] = []
         var durs: [CMTime] = []
+        var lazy: RetimeMovie.SPS?
         if retime {
-            let o = try RetimeMovie.displayOrder(url: url, track: vt, format: fd)
-            let dur = o.durations[0]
-            guard dur.isNumeric, dur.value > 0, o.durations.allSatisfy({ $0 == dur }) else { throw Bail(why: "프레임 길이가 일정하지 않음") }
-            offs = o.offsets; sizes = o.sizes.map(Int32.init); sync = o.sync; durs = o.durations
-            for i in o.disp.indices {
-                pts.append(CMTimeAdd(o.firstDTS, CMTimeMultiply(dur, multiplier: Int32(o.disp[i]))).seconds)
-                dts.append(CMTimeAdd(o.firstDTS, CMTimeMultiply(dur, multiplier: Int32(i))).seconds)
+            lazy = try RetimeMovie.sps(fd)
+            guard let cur = vt.makeSampleCursorAtFirstSampleInDecodeOrder() else { throw Bail(why: "샘플 커서 없음") }
+            let first = cur.decodeTimeStamp
+            var i = 0
+            repeat {
+                let so = cur.currentSampleStorageRange
+                guard so.offset >= 0, so.length > 0 else { throw Bail(why: "샘플 위치 없음") }
+                offs.append(so.offset); sizes.append(Int32(so.length)); durs.append(cur.currentSampleDuration)
+                sync.append(cur.currentSampleSyncInfo.sampleIsFullSync.boolValue)
+                i += 1
+            } while cur.stepInDecodeOrder(byCount: 1) == 1
+            let dur = durs[0]
+            guard dur.isNumeric, dur.value > 0, durs.allSatisfy({ $0 == dur }) else { throw Bail(why: "프레임 길이가 일정하지 않음") }
+            for k in 0..<i {
+                let t = CMTimeAdd(first, CMTimeMultiply(dur, multiplier: Int32(k))).seconds
+                pts.append(t); dts.append(t)
             }
         } else {
             guard let cur = vt.makeSampleCursorAtFirstSampleInDecodeOrder() else { throw Bail(why: "샘플 커서 없음") }
@@ -97,6 +110,7 @@ final class NativeSampleTable: @unchecked Sendable {
         let fdur = ds.isEmpty ? 1.0 / 30 : ds[ds.count / 2]
         let t = NativeSampleTable(url: url, info: info, offsets: offs, sizes: sizes, pts: pts, dts: dts, sync: sync,
                                   start: start, duration: length, frameDur: fdur, retimed: retime)
+        t.lazySPS = lazy
         if ProcessInfo.processInfo.environment["HIW_TRACE"] != nil {
             print(String(format: "native table: %d 샘플, 키 %d, %.2fs%@", offs.count, t.keys.count, Date().timeIntervalSince(t0), retime ? " (보정)" : ""))
         }
@@ -129,14 +143,66 @@ final class NativePacketSource: VideoPacketSource {
     var timedOut: Bool { false }
     func limitReads(seconds: Double) {}
     func unlimitReads() {}
-    func seek(to t: Double) { next = table.seekIndex(t) }
+    func seek(to t: Double) { next = table.seekIndex(t); gop = [] }
+    /// 시간표 보정: 지금 구간의 패킷 (표시 순서 시각을 매긴 것)
+    private var gop: [VideoPacket] = []
     func read() -> VideoPacket? {
-        guard next < table.offsets.count else { return nil }
+        if let sps = table.lazySPS {
+            if gop.isEmpty, !readGOP(sps) { return nil }
+            return gop.isEmpty ? nil : gop.removeFirst()
+        }
+        guard next < table.offsets.count, let d = bytes(next) else { return nil }
         let i = next; next += 1
+        return VideoPacket(data: d, pts: table.pts[i], dts: table.dts[i], key: table.sync[i])
+    }
+    private func bytes(_ i: Int) -> Data? {
         let n = Int(table.sizes[i])
         var d = Data(count: n)
         let got = d.withUnsafeMutableBytes { pread(fd, $0.baseAddress, n, off_t(table.offsets[i])) }
-        guard got == n else { return nil }
-        return VideoPacket(data: d, pts: table.pts[i], dts: table.dts[i], key: table.sync[i])
+        return got == n ? d : nil
+    }
+    /// 구간 하나(다음 동기 샘플 앞까지)를 읽고, 슬라이스 머리의 POC 순서로 구간이 차지하는 시각들을 나눠 준다.
+    /// 디코딩에 어차피 읽는 바이트라 따로 읽지 않는다
+    private func readGOP(_ sps: RetimeMovie.SPS) -> Bool {
+        let n = table.offsets.count
+        guard next < n else { return false }
+        let s = next
+        var e = s + 1
+        while e < n, !table.sync[e] { e += 1 }
+        // 구간의 샘플은 파일에서 한데 모여 있다 (사이에는 그 구간의 소리만): 한 번에 읽는다 (샘플마다 읽으면 느린 저장소에서 왕복이 쌓인다)
+        let lo = (s..<e).map { table.offsets[$0] }.min()!, hi = (s..<e).map { table.offsets[$0] + Int64(table.sizes[$0]) }.max()!
+        var span = Data(count: Int(hi - lo))
+        let got = span.withUnsafeMutableBytes { pread(fd, $0.baseAddress, Int(hi - lo), off_t(lo)) }
+        guard got == Int(hi - lo) else { return false }
+        var data: [Data] = [], pocs: [Int] = [], ok = true
+        for i in s..<e {
+            let a = Int(table.offsets[i] - lo)
+            let d = span.subdata(in: a..<(a + Int(table.sizes[i])))
+            data.append(d)
+            if ok, let h = try? RetimeMovie.sliceHead(ArraySlice(d.prefix(4096)), sps: sps, sample: i) {
+                if i == s, !h.idr { ok = false }
+                pocs.append(h.poc)
+            } else { ok = false }
+        }
+        next = e
+        // POC lsb 넘김을 풀어 구간 안 순서 (IDR 에서 0 부터)
+        var order = Array(0..<(e - s))
+        if ok {
+            let m = 1 << sps.log2MaxPocLsb
+            var pm = 0, prev = 0, full: [Int] = []
+            for l in pocs {
+                if l < prev && prev - l >= m / 2 { pm += m } else if l > prev && l - prev > m / 2 { pm -= m }
+                full.append(pm + l); prev = l
+            }
+            order = order.sorted { full[$0] < full[$1] }
+        } else {
+            PTrace.log("retime gop \(s) 순서를 못 구함 (IDR 아님 또는 머리 해석 실패): 디코딩 순서 그대로")
+        }
+        var slot = [Int](repeating: 0, count: e - s)
+        for (k, j) in order.enumerated() { slot[j] = k }
+        gop = (0..<(e - s)).map { j in
+            VideoPacket(data: data[j], pts: table.pts[s + slot[j]], dts: table.dts[s + j], key: table.sync[s + j])
+        }
+        return true
     }
 }
