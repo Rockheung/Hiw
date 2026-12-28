@@ -193,3 +193,30 @@ final class NativeFillTraceTests: XCTestCase {
         print("SWIPETRACE hit \(hit)/\(n)")
     }
 }
+
+/// 연달아 스와이프해도 재생 중이었음을 잊지 않는가 (HIW_NATIVE_FILE, 수동)
+@MainActor final class GestureResumeTests: XCTestCase {
+    func testRapidSwipesKeepPlaying() async throws {
+        guard let path = ProcessInfo.processInfo.environment["HIW_NATIVE_FILE"] else { throw XCTSkip("HIW_NATIVE_FILE 없음") }
+        UserDefaults.standard.set(false, forKey: "play.autoplay")
+        let m = VideoModel(url: URL(fileURLWithPath: path))
+        defer { m.close() }
+        let t0 = Date()
+        while (m.loading || m.keyframes.count < 6) && Date().timeIntervalSince(t0) < 20 { try await Task.sleep(nanoseconds: 20_000_000) }
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        m.toggle()
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        XCTAssertTrue(m.clock.playing, "재생 시작")
+        // 묶음마다: 몇 번 문지르고, 제스처가 끝나 다시 재생을 거는 순간 직후에 다음 묶음 (gestureQuiet 를 살짝 넘겨서)
+        var resumedAfter: [Bool] = []
+        for k in 0..<8 {
+            for _ in 0..<6 { m.scrub(dx: 20, shift: false); try await Task.sleep(nanoseconds: 16_000_000) }
+            let wait = VideoModel.gestureQuiet + 0.005 * Double(k + 1)
+            try await Task.sleep(nanoseconds: UInt64(wait * 1e9))
+        }
+        try await Task.sleep(nanoseconds: UInt64((VideoModel.gestureQuiet + 1) * 1e9))
+        resumedAfter.append(m.clock.playing)
+        print("GESTURE playing after bursts: \(m.clock.playing) rate \(m.player.rate)")
+        XCTAssertTrue(m.clock.playing, "스와이프 묶음이 끝난 뒤 다시 재생")
+    }
+}
