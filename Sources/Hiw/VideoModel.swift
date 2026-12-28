@@ -320,7 +320,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     private func startNative(retime: Bool) async -> Bool {
         guard let tracks = try? await asset.loadTracks(withMediaType: .video), let tr = tracks.first,
               let fd = (try? await tr.load(.formatDescriptions))?.first,
-              [kCMVideoCodecType_H264, kCMVideoCodecType_HEVC].contains(CMFormatDescriptionGetMediaSubType(fd)) else { return false }
+              [kCMVideoCodecType_H264, kCMVideoCodecType_HEVC, kCMVideoCodecType_VP9].contains(CMFormatDescriptionGetMediaSubType(fd)) else { return false }
         let url = self.url, here = player.currentTime().seconds
         guard let box = await Task.detached(operation: { () -> UncheckedBox<SoftFrameSource>? in
             (try? await SoftFrameSource.makeNative(url: url, retime: retime, at: here.isFinite ? here : 0)).map(UncheckedBox.init)

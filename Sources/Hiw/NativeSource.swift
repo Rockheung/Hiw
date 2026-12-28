@@ -49,6 +49,7 @@ final class NativeSampleTable: @unchecked Sendable {
         switch sub {
         case kCMVideoCodecType_H264: codec = .h264; atomName = "avcC"
         case kCMVideoCodecType_HEVC: codec = .hevc; atomName = "hvcC"
+        case kCMVideoCodecType_VP9: codec = .vp9; atomName = "vpcC"
         default: throw Bail(why: "코덱")
         }
         guard VTVideoDecoder.supports(codec) else { throw Bail(why: "하드웨어 미지원") }
@@ -58,9 +59,16 @@ final class NativeSampleTable: @unchecked Sendable {
         let xf = try await vt.load(.preferredTransform)
         let deg = Int((atan2(Double(xf.b), Double(xf.a)) * 180 / .pi).rounded())
         let rotation = ((deg % 360) + 360) % 360
-        var info = VideoStreamInfo(codec: codec, codecName: codec == .h264 ? "h264" : "hevc", width: Int(dims.width), height: Int(dims.height),
+        var info = VideoStreamInfo(codec: codec, codecName: codec == .h264 ? "h264" : codec == .hevc ? "hevc" : "vp9", width: Int(dims.width), height: Int(dims.height),
                                    rotation: [0, 90, 180, 270].contains(rotation) ? rotation : 0, extradata: extra)
         if codec == .hevc, extra.count > 22 { info.bitDepth = Int(extra[19] & 7) + 8 }
+        // VP9: 디코더는 vpcC 를 스트림 정보로 다시 만든다 (HWDecode) → 상자(version 1)의 값을 옮긴다
+        if codec == .vp9 {
+            guard extra.count >= 12, extra[0] == 1 else { throw Bail(why: "vpcC 형식") }
+            info.profile = Int32(extra[4]); info.level = Int32(extra[5])
+            info.bitDepth = Int(extra[6] >> 4); info.fullRange = extra[6] & 1 == 1
+            info.primaries = Int32(extra[7]); info.transfer = Int32(extra[8]); info.matrix = Int32(extra[9])
+        }
         if let full = CMFormatDescriptionGetExtension(fd, extensionKey: kCMFormatDescriptionExtension_FullRangeVideo) as? Bool { info.fullRange = full }
         info.frameRate = Double(try await vt.load(.nominalFrameRate))
 
