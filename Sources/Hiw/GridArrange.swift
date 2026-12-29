@@ -53,11 +53,18 @@ struct CustomFilter: Codable, Hashable, Identifiable {
     var on = true
     var id: String { text }
     var isRegex: Bool { text.count >= 2 && text.hasPrefix("/") && text.hasSuffix("/") }
-    /// 정규식이 틀렸으면 nil
-    func matcher() -> ((String) -> Bool)? {
+    /// 정규식이 틀렸으면 nil. 정규식은 되짚기가 폭발하면 이름 하나에도 끝나지 않으므로(#36),
+    /// 매칭 도중에도 cancelled 를 물어 그만둔다 (그만두면 안 맞은 것으로 — 부른 쪽이 결과를 버린다)
+    func matcher(cancelled: @escaping @Sendable () -> Bool = { false }) -> ((String) -> Bool)? {
         if isRegex {
             guard let re = try? NSRegularExpression(pattern: String(text.dropFirst().dropLast())) else { return nil }
-            return { n in re.firstMatch(in: n, range: NSRange(n.startIndex..., in: n)) != nil }
+            return { n in
+                var hit = false
+                re.enumerateMatches(in: n, options: .reportProgress, range: NSRange(n.startIndex..., in: n)) { m, _, stop in
+                    if m != nil { hit = true; stop.pointee = true } else if cancelled() { stop.pointee = true }
+                }
+                return hit
+            }
         }
         let k = text
         return { $0.localizedStandardContains(k) }
@@ -71,7 +78,9 @@ struct ItemFilter: Equatable {
     var custom: [CustomFilter] = []
     var active: Bool { !hiddenExts.isEmpty || !hiddenCodecs.isEmpty || custom.contains(where: \.on) }
     /// 켠 사용자 정의 필터의 판정 (한 번만 컴파일)
-    func nameMatchers() -> [(String) -> Bool] { custom.filter(\.on).compactMap { $0.matcher() } }
+    func nameMatchers(cancelled: @escaping @Sendable () -> Bool = { false }) -> [(String) -> Bool] {
+        custom.filter(\.on).compactMap { $0.matcher(cancelled: cancelled) }
+    }
     /// codec: 아직 모르거나 없으면(이미지) nil — 코덱 조건으로는 거르지 않는다
     func passes(_ it: MediaItem, codec: String?, names: [(String) -> Bool]) -> Bool {
         if hiddenExts.contains(it.url.pathExtension.lowercased()) { return false }
@@ -102,9 +111,17 @@ struct ItemFilter: Equatable {
 }
 
 /// 필터 → 정렬. 같으면 이름으로 (순서가 흔들리지 않게).
-func arrange(_ items: [MediaItem], key: SortKey, ascending: Bool, filter: ItemFilter = .init(), codecs: [URL: String] = [:]) -> [MediaItem] {
-    let names = filter.nameMatchers()
-    let filtered = filter.active ? items.filter { filter.passes($0, codec: codecs[$0.url], names: names) } : items
+func arrange(_ items: [MediaItem], key: SortKey, ascending: Bool, filter: ItemFilter = .init(), codecs: [URL: String] = [:],
+             cancelled: @escaping @Sendable () -> Bool = { false }) -> [MediaItem] {
+    let names = filter.nameMatchers(cancelled: cancelled)
+    var filtered = items
+    if filter.active {
+        filtered = []
+        for it in items {
+            if cancelled() { return [] }       // 그만두라면 남은 이름은 보지 않는다 (부른 쪽이 결과를 버린다)
+            if filter.passes(it, codec: codecs[it.url], names: names) { filtered.append(it) }
+        }
+    }
     func byName(_ a: MediaItem, _ b: MediaItem) -> ComparisonResult { a.url.path.localizedStandardCompare(b.url.path) }
     return filtered.sorted { a, b in
         let r: ComparisonResult
@@ -166,6 +183,7 @@ struct FilterButton: View {
                 }
             }
             .padding(12).frame(minWidth: 180)
+            .task(id: CountKey(texts: filter.custom.map(\.text), items: items.map(\.url))) { await countCustom() }
         }
     }
 
@@ -179,7 +197,7 @@ struct FilterButton: View {
             HStack {
                 Toggle(isOn: Binding(get: { c.on }, set: { filter.set(c.id, on: $0) })) { Text(c.text).monospaced().lineLimit(1).truncationMode(.middle) }.toggleStyle(.checkbox)
                 Spacer()
-                Text("\(count(c))").foregroundStyle(.secondary).monospacedDigit()
+                Text(customCounts[c.text].map(String.init) ?? "…").foregroundStyle(.secondary).monospacedDigit()
                 Button { filter.remove(c.id) } label: { Image(systemName: "minus.circle") }
                     .buttonStyle(.plain).foregroundStyle(.secondary).help("삭제")
             }
@@ -192,9 +210,27 @@ struct FilterButton: View {
         if let e = draftError { Text(e).font(.caption).foregroundStyle(.red) }
     }
 
-    private func count(_ c: CustomFilter) -> Int {
-        guard let m = c.matcher() else { return 0 }
-        return items.reduce(0) { $0 + (m($1.url.lastPathComponent) ? 1 : 0) }
+    /// 사용자 정의 필터마다 맞는 개수. 메인 스레드 밖에서 세고, 필터 목록이나 항목이 바뀌면 하던 것을 그만둔다 (#36)
+    @State private var customCounts: [String: Int] = [:]
+    private func countCustom() async {
+        let (fs, names) = (filter.custom, items.map(\.url.lastPathComponent))
+        let flag = CancelFlag()
+        let r = await withTaskCancellationHandler {
+            await Task.detached(priority: .userInitiated) { () -> [String: Int]? in
+                var d: [String: Int] = [:]
+                for c in fs {
+                    guard let m = c.matcher(cancelled: flag.get) else { d[c.text] = 0; continue }
+                    let s = Date()
+                    var n = 0
+                    for x in names { if flag.get() { break }; if m(x) { n += 1 } }
+                    d[c.text] = n
+                    if flag.get() { PTrace.log("filter count cancel \(c.text) after=\(Int(Date().timeIntervalSince(s) * 1000))ms"); return nil }
+                    PTrace.log("filter count \(c.text) n=\(d[c.text]!) of=\(names.count) ms=\(Int(Date().timeIntervalSince(s) * 1000))")
+                }
+                return d
+            }.value
+        } onCancel: { flag.set() }
+        if let r { customCounts = r }
     }
 
     private func add() {
@@ -293,4 +329,13 @@ final class CodecIndex: ObservableObject {
             self?.task = nil
         }
     }
+}
+
+private struct CountKey: Equatable { let texts: [String]; let items: [URL] }
+
+/// 다른 스레드에서 그만두라고 알리는 깃발
+final class CancelFlag: @unchecked Sendable {
+    private let lock = NSLock(); private var v = false
+    func set() { lock.lock(); v = true; lock.unlock() }
+    @Sendable func get() -> Bool { lock.lock(); defer { lock.unlock() }; return v }
 }
