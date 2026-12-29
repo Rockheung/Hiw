@@ -5,20 +5,41 @@ import XCTest
 
 /// 시간표 보정 (B 프레임인데 ctts 없는 mp4) 감지와 표시 순서
 final class TimestampRepairTests: XCTestCase {
-    /// 분석에 쓴 잘린 파일 (없으면 건너뜀): clip.mp4 = ctts 없음, ctts.mp4 = ctts 를 붙여 고친 것
+    /// 분석에 쓴 잘린 파일 (없으면 만든 파일, synth): clip.mp4 = ctts 없음, ctts.mp4 = ctts 있음
     static let dir = ProcessInfo.processInfo.environment["HIW_RETIME_DIR"] ?? "/private/tmp/claude-501/s/679429314252/scratchpad/fc2"
 
+    /// 분석에 쓴 실제 파일이 있으면 그것, 없으면 만든 파일 (#37: 개인 파일 없이도 돈다)
     private func file(_ name: String) throws -> URL {
         let u = URL(fileURLWithPath: Self.dir).appendingPathComponent(name)
-        guard FileManager.default.fileExists(atPath: u.path) else { throw XCTSkip("\(u.path) 없음") }
-        return u
+        if FileManager.default.fileExists(atPath: u.path) { return u }
+        let m = try Self.synth()
+        return name == "ctts.mp4" ? m.good : m.bad
+    }
+    /// 만든 시간표 보정 파일: libx264 B 프레임 mp4 (good) 와, 같은 파일에서 ctts 상자 이름만 free 로 바꿔
+    /// 표시 시각을 지운 것 (bad: B 프레임인데 pts == dts — 문제의 파일과 같은 꼴)
+    static func synth() throws -> (good: URL, bad: URL) {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("hiw-retime-synth")
+        let good = dir.appendingPathComponent("ctts.mp4"), bad = dir.appendingPathComponent("clip.mp4")
+        if FileManager.default.fileExists(atPath: bad.path) { return (good, bad) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        guard let ff = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"].first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { throw XCTSkip("ffmpeg 없음 (시험 파일을 만들 수 없음)") }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: ff)
+        p.arguments = ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30000/1001:d=12", "-c:v", "libx264", "-bf", "3", "-g", "60", "-pix_fmt", "yuv420p", "-y", good.path]
+        try p.run(); p.waitUntilExit()
+        guard p.terminationStatus == 0 else { throw XCTSkip("libx264 로 만들지 못함") }
+        var d = try Data(contentsOf: good)
+        guard let r = d.range(of: Data("ctts".utf8)) else { throw XCTSkip("ctts 없음 (B 프레임이 안 생김)") }
+        d.replaceSubrange(r, with: Data("free".utf8))
+        try d.write(to: bad)
+        return (good, bad)
     }
 
     func testDetectsMissingCtts() throws {
-        let bad = try file("clip.mp4")
+        let bad = try file("clip.mp4"), good = try file("ctts.mp4")
         let step = try XCTUnwrap(TimestampRepair.detect(try FFPacketSource(bad)))
         XCTAssertEqual(step, 1001.0 / 30000, accuracy: 1e-4)
-        XCTAssertNil(TimestampRepair.detect(try FFPacketSource(try file("ctts.mp4"))))      // 같은 영상, ctts 있음
+        XCTAssertNil(TimestampRepair.detect(try FFPacketSource(good)))      // 같은 영상, ctts 있음
     }
 
     /// 정상 파일: B 프레임 있는 mp4 (ctts 있음), B 프레임 없는 mp4 — 둘 다 보정하지 않는다

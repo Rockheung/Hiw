@@ -86,6 +86,8 @@ final class SwipeLatency {
         var excessTime = 0.0, maxExcess = 0
         var refresh = 0.0
     }
+    /// 지금 시각 (시험에서는 정해진 시각으로 바꿔 끼운다: 스케줄링에 따라 결과가 흔들리지 않게)
+    var clock: () -> Double = { Perf.now() }
     private(set) var current = Summary()
     private(set) var last = Summary()
     /// 늘 남기는 기록: ~/Library/Logs/Hiw/swipe-latency.log (덧붙임)
@@ -112,7 +114,7 @@ final class SwipeLatency {
             current.gapTime += Double(abs(target - screen)) * dt
             current.maxGap = max(current.maxGap, abs(target - screen))
             // 기준 시각은 지금 (t 는 화면 갱신 목표 시각이라 미래: 그 기준으로 재면 움직임이 0 으로 잡힌다)
-            let ex = max(0, abs(target - screen) - motion(at: Perf.now()))
+            let ex = max(0, abs(target - screen) - motion(at: clock()))
             current.excessTime += Double(ex) * dt
             current.maxExcess = max(current.maxExcess, ex)
         }
@@ -120,7 +122,7 @@ final class SwipeLatency {
     }
     func requested(_ idx: Int) {
         guard idx != target else { return }
-        let now = Perf.now()
+        let now = clock()
         if mark == 0 { mark = now }
         advance(to: now)
         // 못 뜬 목표: 화면 갱신 한 번보다 오래 머문 것만 (그보다 짧으면 입력이 갱신보다 잦아 원래 띄울 수 없다)
@@ -130,14 +132,14 @@ final class SwipeLatency {
     }
     /// 표시 계층이 알려 준: 프레임 idx 가 화면에 뜬 시각
     func onScreen(_ idx: Int, at t: Double, refresh: Double) {
-        PTrace.log("screen \(idx) target=\(target) vsyncIn=\(String(format: "%.1f", (t - Perf.now()) * 1000))")
+        PTrace.log("screen \(idx) target=\(target) vsyncIn=\(String(format: "%.1f", (t - clock()) * 1000))")
         advance(to: t)
         screen = idx
         current.refresh = refresh
         if idx == target, at > 0 { current.shown.append(t - at); at = 0 }
     }
     func gestureEnded() {
-        advance(to: Perf.now())
+        advance(to: clock())
         guard !current.shown.isEmpty || !current.missed.isEmpty else { current = Summary(); mark = 0; return }
         last = current; current = Summary(); target = -1; at = 0; mark = 0; history = []
         func pct(_ v: [Double], _ p: Double) -> Double { v.isEmpty ? 0 : v.sorted()[min(v.count - 1, Int(Double(v.count) * p))] * 1000 }
