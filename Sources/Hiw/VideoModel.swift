@@ -129,6 +129,10 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     private var duration = 0.0
     private var frameDur = 1.0 / 30
     var debugFrameDur: Double { frameDur }       // 시험용
+    /// 시험용: 재생을 AVPlayer 가 하는가 (아니면 소프트 경로: 직접 그리고 시계는 clock)
+    var debugAVPlayerPlays: Bool { soft == nil || native }
+    /// 시험용: 프레임의 실제 시각 (프레임 길이가 고르지 않은 파일에서 번호 × 길이는 틀린다)
+    func debugTime(of i: Int) -> Double { soft.map { $0.time(of: i) } ?? origin + Double(i) * frameDur }
     private var origin = 0.0
     private var tick: Int32 = 600
     private var lastFrame = -1
@@ -637,6 +641,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                 let ticket = handoff
                 player.seek(to: t, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] done in
                     Task { @MainActor in
+                        self?.trace("play avf seek done=\(done) at=\(String(format: "%.3f", self?.player.currentTime().seconds ?? -1))")
                         guard let self, done, self.handoff == ticket, !self.closed else { return }
                         self.ownMode = false
                         self.player.play(); self.clock.playing = true

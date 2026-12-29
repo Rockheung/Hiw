@@ -1,3 +1,4 @@
+import VideoToolbox
 import AVFoundation
 import XCTest
 @testable import Hiw
@@ -115,6 +116,7 @@ final class NativeScrubTests: XCTestCase {
     func testStepAndHandoff() async throws {
         guard let path = ProcessInfo.processInfo.environment["HIW_NATIVE_FILE"] else { throw XCTSkip("HIW_NATIVE_FILE 없음") }
         UserDefaults.standard.set(false, forKey: "play.autoplay")
+        if ProcessInfo.processInfo.environment["HIW_REGISTER_VP9"] != nil { VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9) }
         let m = VideoModel(url: URL(fileURLWithPath: path))
         defer { m.close() }
         let t0 = Date()
@@ -135,19 +137,21 @@ final class NativeScrubTests: XCTestCase {
         let sorted = back.sorted()
         print(String(format: "MODEL back-1 med %.0f max %.0f ms (frame %d)", sorted[sorted.count / 2], sorted.last!, m.displayedIdx))
         // 재생 넘기기: 보던 프레임 시각에서 AVPlayer 가 이어 재생한다
-        let shownT = Double(m.displayedIdx) * m.debugFrameDur
+        let shownT = m.debugTime(of: m.displayedIdx)
         m.toggle()
         try await Task.sleep(nanoseconds: 1_000_000_000)
-        let pt = m.player.currentTime().seconds
-        print(String(format: "MODEL handoff shown≈%.2fs player %.2fs rate %.1f ownMode %d", shownT, pt, m.player.rate, m.ownMode ? 1 : 0))
-        XCTAssertGreaterThan(m.player.rate, 0)
+        // 소프트 경로(AVFoundation 이 못 여는 코덱 등)는 넘기지 않고 직접 재생한다: 그때는 재생 시계로 본다
+        let avf = m.debugAVPlayerPlays
+        let pt = avf ? m.player.currentTime().seconds : m.clock.position
+        print(String(format: "MODEL handoff (%@) shown≈%.2fs at %.2fs rate %.1f ownMode %d", avf ? "avplayer" : "soft", shownT, pt, m.player.rate, m.ownMode ? 1 : 0))
+        if avf { XCTAssertGreaterThan(m.player.rate, 0) } else { XCTAssertTrue(m.clock.playing) }
         XCTAssertEqual(pt, shownT + 1, accuracy: 0.6)
         m.toggle()
         try await Task.sleep(nanoseconds: 300_000_000)
-        let paused = m.player.currentTime().seconds
+        let paused = avf ? m.player.currentTime().seconds : m.clock.position
         _ = await settle(max(m.displayedIdx, 0))
         try await Task.sleep(nanoseconds: 500_000_000)
-        print(String(format: "MODEL pause at %.2fs → native frame %d (%.2fs)", paused, m.displayedIdx, Double(m.displayedIdx) * m.debugFrameDur))
+        print(String(format: "MODEL pause at %.2fs → native frame %d (%.2fs)", paused, m.displayedIdx, m.debugTime(of: m.displayedIdx)))
     }
 }
 
