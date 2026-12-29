@@ -81,7 +81,9 @@ final class IntraProxy: @unchecked Sendable {
                                   kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height]
         func make(_ type: CMVideoCodecType, hardware: Bool) -> VTCompressionSession? {
             var s: VTCompressionSession?
-            let spec: [String: Any]? = hardware ? [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true] : nil
+            // HIW_PROXY_SW_ENCODER=1: 시험용, 하드웨어 인코더를 쓰지 않는다 (하드웨어가 없는 Mac·가상 머신과 같은 조건)
+            let spec: [String: Any]? = hardware ? [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true]
+                : ProcessInfo.processInfo.environment["HIW_PROXY_SW_ENCODER"] != nil ? [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: false] : nil
             guard VTCompressionSessionCreate(allocator: nil, width: Int32(width), height: Int32(height), codecType: type,
                                              encoderSpecification: spec as CFDictionary?, imageBufferAttributes: src as CFDictionary,
                                              compressedDataAllocator: nil, outputCallback: nil, refcon: nil, compressionSessionOut: &s) == noErr else { return nil }
@@ -90,14 +92,15 @@ final class IntraProxy: @unchecked Sendable {
         let want = prefer ?? Codec(rawValue: ProcessInfo.processInfo.environment["HIW_PROXY_CODEC"] ?? "")
         let proresType = kCMVideoCodecType_AppleProRes422LT
         var chosen: (Codec, VTCompressionSession)?
-        if want != .jpeg, VTIsHardwareDecodeSupported(proresType), let s = make(proresType, hardware: want != .prores) { chosen = (.prores, s) }
+        // ProRes 는 하드웨어 인코더로만: 소프트웨어 인코더는 평균 밝기가 약 0.3 어두워진다 (VM·HIW_PROXY_SW_ENCODER 실측). 형식을 정해도 마찬가지
+        if want != .jpeg, VTIsHardwareDecodeSupported(proresType), let s = make(proresType, hardware: true) { chosen = (.prores, s) }
         if chosen == nil, want != .prores, let s = make(kCMVideoCodecType_JPEG, hardware: false) {
             VTSessionSetProperty(s, key: kVTCompressionPropertyKey_Quality, value: 0.8 as CFNumber)
             chosen = (.jpeg, s)
         }
         guard let (c, s) = chosen else { return nil }
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanFalse)
-        let hw = want != .prores
+        let hw = true
         makeSession = c == .prores ? {
             guard let n = make(proresType, hardware: hw) else { return nil }
             VTSessionSetProperty(n, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanFalse); return n
