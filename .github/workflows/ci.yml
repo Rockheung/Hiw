@@ -1,0 +1,36 @@
+# 빌드와 시험 (#37). 개인 파일이 필요한 시험은 건너뛴다.
+# FFmpeg·dav1d 는 scripts/build-ffmpeg.sh 로 빌드하고, 스크립트와 체크섬이 같으면 캐시를 쓴다.
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: FFmpeg 캐시
+        id: ff
+        uses: actions/cache@v4
+        with:
+          path: vendor/ffmpeg
+          key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-ffmpeg.sh', 'scripts/ffmpeg.sha256') }}
+      - name: FFmpeg 빌드
+        if: steps.ff.outputs.cache-hit != 'true'
+        run: scripts/build-ffmpeg.sh
+      - name: 시험용 ffmpeg (시간표 보정 시험 파일 만들기)
+        run: brew install ffmpeg || true
+      - name: 환경
+        run: |
+          sw_vers; swift --version; sysctl -n machdep.cpu.brand_string
+      - name: 빌드
+        run: swift build
+      - name: 시험
+        run: swift test 2>&1 | tee test.log; exit ${PIPESTATUS[0]}
+      - name: 앱 묶음 (스모크)
+        run: |
+          scripts/build-app.sh v0.0.0-ci
+          test -x build/Hiw.app/Contents/MacOS/Hiw
+          otool -L build/Hiw.app/Contents/MacOS/Hiw | grep -q '@rpath/libavcodec'

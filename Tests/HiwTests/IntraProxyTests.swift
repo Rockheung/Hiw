@@ -43,7 +43,11 @@ final class IntraProxyTests: XCTestCase {
     }
 
     func testRoundTripKeepsPixelsAndColorTags() throws {
-        for codec in IntraProxy.Codec.allCases { try roundTrip(codec) }
+        for codec in IntraProxy.Codec.allCases {
+            // ProRes 는 하드웨어 인코더가 있을 때만 만든다 (없는 Mac·가상 머신에서는 앱도 JPEG 를 쓴다)
+            if codec == .prores, IntraProxy(width: 320, height: 180, prefer: .prores)?.codec != .prores { print("roundtrip prores: 하드웨어 인코더 없음 → 건너뜀"); continue }
+            try roundTrip(codec)
+        }
     }
 
     private func roundTrip(_ codec: IntraProxy.Codec) throws {
