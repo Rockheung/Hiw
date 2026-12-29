@@ -35,7 +35,10 @@ extension View {
 struct HiwCommands: Commands {
     @ObservedObject var recent = RecentItems.shared
 
+    @Environment(\.openWindow) private var openWindow
     var body: some Commands {
+        // 창을 닫은 뒤 파일 열기가 오면 창을 다시 띄우는 데 쓴다 (AppDelegate 에는 openWindow 가 없다)
+        let _ = { [openWindow] in WindowOpener.open = { openWindow(id: "main") } }()
         CommandGroup(replacing: .newItem) {
             Button("열기…") { send(.open) }.keyboardShortcut("o")
             Button("위치(URI) 열기…") { send(.openURI) }.keyboardShortcut("l")

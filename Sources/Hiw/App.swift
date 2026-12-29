@@ -6,18 +6,23 @@ import SwiftUI
     @Published var pending: [URL] = []
 }
 
+/// 창 하나(Window scene)를 다시 띄운다
+@MainActor enum WindowOpener { static var open: (() -> Void)? }
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func application(_ app: NSApplication, open urls: [URL]) {
         MainActor.assumeIsolated { OpenRequests.shared.pending = urls }
         PTrace.log("app open urls=\(urls.count) windows=\(NSApp.windows.count)")
         NSApp.activate(ignoringOtherApps: true)
-        // SwiftUI 가 파일 열기 때 창을 하나 더 만들면 닫는다 (창은 하나만 쓴다)
+        MainActor.assumeIsolated {
+            let visible = NSApp.windows.contains { $0.isVisible && $0.contentView != nil && $0.frame.height > 200 }
+            if !visible { PTrace.log("app open: 창 없음 → 다시 띄움 opener=\(WindowOpener.open != nil)"); WindowOpener.open?() }
+        }
+        // 창은 하나(Window scene)라 SwiftUI 가 파일 열기 때 새 창을 만들지 않는다. 예전에는 WindowGroup 이 새 창을 만들고
+        // 그 창이 요청을 처리했는데, 창을 하나로 줄이려 나중 창을 닫다가 막 연 파일까지 닫혔다 (탐색 모드에서 열기가 씹힘)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-            // 원래 있던(먼저 만든) 창이 요청을 처리하므로 그것을 남기고, 나중에 생긴 창을 닫는다
             let wins = NSApp.windows.filter { $0.isVisible && $0.contentView != nil && $0.frame.height > 200 }
-                .sorted { $0.windowNumber < $1.windowNumber }
             PTrace.log("app open +0.3 visible=\(wins.count)")
-            for w in wins.dropFirst() { w.close() }
             wins.first?.makeKeyAndOrderFront(nil)
         }
     }
@@ -31,7 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         PTrace.log("app init")
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { PTrace.log("app windows=\(NSApp.windows.map { "\(type(of: $0)) \($0.frame) vis=\($0.isVisible)" })") }
     }
-    var body: some Scene { WindowGroup("Hiw") {
+    var body: some Scene { Window("Hiw", id: "main") {
             ContentView()
         }
             .windowStyle(.hiddenTitleBar)
