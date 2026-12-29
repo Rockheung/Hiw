@@ -141,6 +141,14 @@ final class SoftFrameSource: @unchecked Sendable {
     deinit { stopIndexing(); pressure?.cancel() }
     /// 뒤에서 하는 색인을 멈춘다 (화면을 떠날 때)
     func stopIndexing() { ix.lock(); scanStopped = true; ix.unlock() }
+    /// 영상을 닫았다: 색인을 멈추고 모든 구간(미리 채우기 포함)을 취소, 새로 시작하지 않는다.
+    /// 그러지 않으면 닫은 영상의 미리 채우기가 하드웨어 디코더를 20초 가까이 더 쓴다 (#33 측정)
+    func shutdown() {
+        stopIndexing()
+        lock.lock(); shut = true; for g in gops.values { g.cancelled = true; g.paused = false }; lock.unlock()
+        PTrace.log("source shutdown")
+    }
+    private var shut = false
 
     // MARK: 준비 (패킷만 훑어 프레임 시각·키프레임 수집 — 디코딩 없음)
     /// 앞부분(첫 GOP 남짓)만 훑고 바로 돌려준다. 나머지는 뒤에서 끝까지 훑으며 색인을 늘린다 (onIndex).
@@ -642,6 +650,7 @@ final class SoftFrameSource: @unchecked Sendable {
     /// 지금 보려는 구간은 이 파일에서 더 빠른 엔진으로, 미리 받는 이웃 구간은 남는 엔진으로.
     /// 엔진별 속도는 실제로 디코딩하며 잰다 (4K VP9 은 소프트웨어가, H.264 는 하드웨어가 빨랐음).
     private func schedule() {
+        if shut { return }
         let order = gops.filter { $0.value.waiting && !$0.value.cancelled }
             .sorted { a, b in
                 if a.value.urgent != b.value.urgent { return a.value.urgent }

@@ -29,6 +29,7 @@ func scan(_ urls: [URL], deep: Bool = true) -> [MediaItem] {
             while let f = e?.nextObject() as? URL { add(f) }
         } else { add(u) }
     }
+    FileMeta.forget(out.map(\.url))
     return out.sorted { $0.url.path.localizedStandardCompare($1.url.path) == .orderedAscending }
 }
 
@@ -62,8 +63,12 @@ struct ContentView: View {
         let c = f.hiddenCodecs.isEmpty ? [:] : codecIndex.codecs
         arrangeTask?.cancel()
         arrangeTask = Task {
-            let r = await Task.detached(priority: .userInitiated) { arrange(its, key: k, ascending: asc, filter: f, codecs: c) }.value
-            if !Task.isCancelled {
+            let flag = CancelFlag(), s = Date()
+            let r = await withTaskCancellationHandler {
+                await Task.detached(priority: .userInitiated) { arrange(its, key: k, ascending: asc, filter: f, codecs: c, cancelled: flag.get) }.value
+            } onCancel: { flag.set() }
+            if Task.isCancelled { PTrace.log("arrange cancel after=\(Int(Date().timeIntervalSince(s) * 1000))ms") }
+            else {
                 shown = r
                 PTrace.log("arrange items=\(its.count) shown=\(r.count) on=\(f.custom.filter(\.on).map(\.text)) first=\(r.prefix(5).map(\.url.lastPathComponent))")
             }

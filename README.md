@@ -262,5 +262,5 @@ Manual benchmarks: `HIW_BENCH_FILE=<video> swift test -c release --filter Decode
 
 ## License
 
-Hiw bundles FFmpeg 7.1.1 (LGPL 2.1 or later, built without `--enable-gpl` or `--enable-nonfree`) as shared
+Hiw bundles FFmpeg 9.1 (LGPL 2.1 or later, built without `--enable-gpl` or `--enable-nonfree`) as shared
 libraries, and dav1d 1.5.1 (BSD 2-Clause). See [`packaging/THIRD-PARTY.txt`](packaging/THIRD-PARTY.txt).
