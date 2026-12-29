@@ -615,7 +615,8 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         autoplay = false
         gestureResume = false      // 직접 누른 재생·멈춤이 제스처 뒤 되살리기보다 먼저
         if let soft, let audio {
-            if !audio.isPlaying {
+            // 실제 소리 상태가 아니라 재생하려는 뜻으로: 소리가 위치를 옮기는 동안은 멈춤으로 보여, 그 사이 누른 멈춤이 재생이 됐다 (#34)
+            if !playIntent {
                 // 소리는 조작하지 않는 이 시점에만: 보이는 프레임 위치부터 재생 (끝이면 처음부터)
                 let i = wanted >= soft.frameCount - 1 ? 0 : max(wanted, 0)
                 current = -1
@@ -652,6 +653,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             ownMode = false            // 재생 중에는 AVPlayerView
             player.play(); clock.playing = true; trace("play avf")
         } else {
+            handoff += 1           // 넘기는 중이면 옮기기가 끝나도 재생하지 않게 (#34)
             player.pause(); clock.playing = false; playIntent = false
             displayedIdx = -1
             present(idx(at: player.currentTime().seconds), dir: 0)
@@ -666,7 +668,8 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     }
     /// 클릭(첫 호출) 또는 끌기로 t 초 위치를 보여 준다. 끌기 시작 전에 재생 중이었으면 놓을 때 이어서 재생.
     func drag(to t: Double, first: Bool) {
-        if first { resumeAfterDrag = isPlaying; lastFrame = -1 }
+        // 실제 재생 상태가 아니라 재생하려는 뜻으로 (넘기는 중에는 멈춤으로 보인다). 뜻은 끄고 멈춘다: 놓을 때 toggle 이 '재생'이 되게 (#34)
+        if first { resumeAfterDrag = playIntent || autoplay; playIntent = false; lastFrame = -1; PTrace.log("drag start resume=\(resumeAfterDrag)") }
         autoplay = false
         activity += 1
         pausePlayback(); stopPlayTimer()
@@ -681,7 +684,9 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     func endDrag() {
         activity += 1
         lastFrame = -1
-        if resumeAfterDrag { resumeAfterDrag = false; toggle() }
+        PTrace.log("drag end resume=\(resumeAfterDrag)")
+        let resume = resumeAfterDrag; resumeAfterDrag = false
+        if resume, !closed, !playIntent { toggle() }
     }
 
     /// 스와이프 스크럽(QuickTime 규약): 손가락을 오른쪽으로 밀면 앞으로, 왼쪽이면 뒤로. Shift = 1/6 속도.
