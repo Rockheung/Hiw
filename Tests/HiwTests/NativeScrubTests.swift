@@ -122,6 +122,7 @@ final class NativeScrubTests: XCTestCase {
         let t0 = Date()
         while (m.loading || m.keyframes.count < 6 || m.scanning) && Date().timeIntervalSince(t0) < 20 { try await Task.sleep(nanoseconds: 20_000_000) }
         try await Task.sleep(nanoseconds: 1_500_000_000)
+        if m.keyframes.count < 6 { throw XCTSkip("키프레임 \(m.keyframes.count)개: 시험은 6개 이상인 파일로") }
         func settle(_ want: Int) async -> Double {
             let s = Date()
             while m.displayedIdx != want, Date().timeIntervalSince(s) < 5 { try? await Task.sleep(nanoseconds: 1_000_000) }
@@ -246,7 +247,7 @@ final class NativeFillTraceTests: XCTestCase {
         m.toggle(); m.toggle()                                          // 재생 → 바로 멈춤
         try await Task.sleep(nanoseconds: 1_500_000_000)
         print("INTENT pause-during-handoff: \(state(m))")
-        XCTAssertFalse(m.clock.playing); XCTAssertEqual(m.player.rate, 0, "소리·AVPlayer 도 멈춤")
+        XCTAssertFalse(m.clock.playing); XCTAssertFalse(m.debugSoundPlaying, "소리도 멈춤")
     }
 
     /// 재생 중 탐색 바를 끌었다 놓으면 이어서 재생한다
@@ -259,7 +260,7 @@ final class NativeFillTraceTests: XCTestCase {
         m.endDrag()
         try await Task.sleep(nanoseconds: 1_500_000_000)
         print("INTENT drag-while-playing: \(state(m))")
-        XCTAssertTrue(m.clock.playing, "끌기를 놓은 뒤 재생"); XCTAssertGreaterThan(m.player.rate, 0)
+        XCTAssertTrue(m.clock.playing, "끌기를 놓은 뒤 재생"); XCTAssertTrue(m.debugSoundPlaying)
     }
 
     /// 재생을 누른 직후(넘기는 중) 끌기 시작해도 재생하려던 뜻을 기억한다
@@ -270,9 +271,9 @@ final class NativeFillTraceTests: XCTestCase {
         m.drag(to: 5, first: true); m.endDrag()
         // AVPlayer 의 정확 탐색이 끝나야 재생된다 (VP9 4K 는 키프레임에서 먼 곳이면 수 초): 재생될 때까지 기다리며 잰다
         let s0 = Date()
-        while !(m.clock.playing && m.player.rate > 0), Date().timeIntervalSince(s0) < 15 { try await Task.sleep(nanoseconds: 20_000_000) }
+        while !(m.clock.playing && m.debugSoundPlaying), Date().timeIntervalSince(s0) < 15 { try await Task.sleep(nanoseconds: 20_000_000) }
         print(String(format: "INTENT drag-during-handoff: %@ after %.0fms", state(m), Date().timeIntervalSince(s0) * 1000))
-        XCTAssertTrue(m.clock.playing); XCTAssertGreaterThan(m.player.rate, 0, "표시만이 아니라 실제로 재생")
+        XCTAssertTrue(m.clock.playing); XCTAssertTrue(m.debugSoundPlaying, "표시만이 아니라 실제로 재생")
     }
 
     /// 멈춘 상태에서 끌었다 놓으면 멈춘 채

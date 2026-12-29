@@ -31,20 +31,20 @@ import Darwin
         let mid = (m.keyframes[k].seconds + m.keyframes[k + 1].seconds) / 2
         m.drag(to: mid, first: true); m.endDrag()
         try await Task.sleep(nanoseconds: 1_000_000_000)
-        let p0 = m.player.currentTime().seconds
+        let p0 = m.debugPosition
         let s0 = Date()
         m.toggle()
-        while !(m.clock.playing && m.player.rate > 0 && m.player.currentTime().seconds > p0 + 0.05), Date().timeIntervalSince(s0) < 15 {
+        while !(m.clock.playing && m.debugSoundPlaying && m.debugPosition > p0 + 0.05), Date().timeIntervalSince(s0) < 15 {
             try await Task.sleep(nanoseconds: 5_000_000)
         }
         let startMs = Date().timeIntervalSince(s0) * 1000
         // 재생 비용
         m.playStats.reset()
         let us0 = Self.userSys()
-        let c0 = Self.cpuSeconds(), w0 = Date(), a0 = m.player.currentTime().seconds
+        let c0 = Self.cpuSeconds(), w0 = Date(), a0 = m.debugPosition
         let drop0 = m.player.currentItem?.accessLog()?.events.last?.numberOfDroppedVideoFrames ?? 0
         try await Task.sleep(nanoseconds: UInt64(seconds * 1e9))
-        let cpu = Self.cpuSeconds() - c0, wall = Date().timeIntervalSince(w0), adv = m.player.currentTime().seconds - a0
+        let cpu = Self.cpuSeconds() - c0, wall = Date().timeIntervalSince(w0), adv = m.debugPosition - a0
         let drop = (m.player.currentItem?.accessLog()?.events.last?.numberOfDroppedVideoFrames ?? 0) - drop0
         let st = m.playStats
         let us1 = Self.userSys(); print(String(format: "PLAYCOST %@ user=%.2fs sys=%.2fs", mode, us1.0 - us0.0, us1.1 - us0.1))

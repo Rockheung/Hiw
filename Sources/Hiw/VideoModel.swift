@@ -129,6 +129,9 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     private var duration = 0.0
     private var frameDur = 1.0 / 30
     var debugFrameDur: Double { frameDur }       // 시험용
+    /// 시험용: 소리(재생 시계)가 실제로 흐르는가, 그 위치 — AVPlayer 든 FFmpeg 소리든
+    var debugSoundPlaying: Bool { audio.map { $0.isPlaying } ?? (player.rate > 0) }
+    var debugPosition: Double { audio.map { $0.time } ?? player.currentTime().seconds }
     /// 시험용: 재생을 AVPlayer 가 하는가 (아니면 소프트 경로: 직접 그리고 시계는 clock)
     var debugAVPlayerPlays: Bool { soft == nil || native }
     /// 시험용: 프레임의 실제 시각 (프레임 길이가 고르지 않은 파일에서 번호 × 길이는 틀린다)
@@ -166,7 +169,10 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     private var isPlaying: Bool { soft != nil && !native ? audio?.isPlaying == true : player.timeControlStatus != .paused }
     private var autoplay = UserDefaults.standard.object(forKey: "play.autoplay") as? Bool ?? true      // 열면 자동 재생 — 사용자가 먼저 조작하면 취소
     private var closed = false
-    static var ownPlayback: Bool { ProcessInfo.processInfo.environment["HIW_OWN_PLAYBACK"] == "1" }
+    /// AVFoundation 이 여는 H.264/HEVC/VP9 도 재생까지 직접 그린다 (VideoToolbox 하드웨어 디코딩, 소리·시계는 AVPlayer).
+    /// 탐색과 재생이 같은 프레임 경로라 재생을 누를 때 AVPlayer 가 키프레임부터 다시 풀 일이 없다
+    /// (4K60 VP9 실측: 넘기기 0.9~3초 → 수십 ms. CPU 는 코어 12% → 약 100%: 하드웨어 우선, CPU 는 후순위). HIW_OWN_PLAYBACK=0 이면 예전처럼 AVPlayer 재생
+    static var ownPlayback: Bool { ProcessInfo.processInfo.environment["HIW_OWN_PLAYBACK"] != "0" }
     /// 여는 작업: 닫으면 취소하고, 여는 도중 닫혔으면 뒤 단계(키프레임 훑기·네이티브 탐색·자동 재생)를 시작하지 않는다 (#33)
     private var openTask: Task<Void, Never>?
 
@@ -260,7 +266,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                         trace("retime: 구간마다 표시 순서 (네이티브)")
                     }
                 }
-                // 측정용 (HIW_OWN_PLAYBACK=1): AVFoundation 이 여는 H.264/HEVC/VP9 도 직접 그려 재생한다 (소리·시계는 AVPlayer)
+                // AVFoundation 이 여는 H.264/HEVC/VP9 도 직접 그려 재생한다 (ownPlayback)
                 if !useSoft, Self.ownPlayback, let fd = (try? await tr.load(.formatDescriptions))?.first,
                    [kCMVideoCodecType_H264, kCMVideoCodecType_HEVC, kCMVideoCodecType_VP9].contains(CMFormatDescriptionGetMediaSubType(fd)) {
                     useSoft = true; ownNative = true; trace("own playback (네이티브)")
@@ -272,13 +278,23 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             if !slowOpen, let d = try? await asset.load(.duration).seconds, d.isFinite { duration = d }
             clock.duration = duration
             if closed { trace("open: 여는 도중 닫힘 → 멈춤"); PTrace.log("model open abort closed"); return }
+            // 직접 그리기를 못 만들면 (샘플 표·하드웨어 경로 불가) FFmpeg 가 아니라 AVPlayer 재생으로
+            var ownSource: SoftFrameSource?
+            if ownNative {
+                do { ownSource = try await SoftFrameSource.makeNative(url: url, retime: false) }
+                catch {
+                    useSoft = false; ownNative = false
+                    trace("own playback 못 만듦 (\((error as? NativeSampleTable.Bail)?.why ?? "\(error)")) → AVPlayer 재생")
+                    PTrace.log("own playback fail → avplayer")
+                }
+            }
             if useSoft {
                 // AVFoundation 으론 불가 → ffmpeg 소프트웨어 디코딩 (소리·시계는 AVPlayer 가 담당)
                 // 소리는 영상과 동시에, 메인 스레드 밖에서 연다 (느린 저장소에서는 몇 초 걸린다)
                 let url = self.url
-                var sfs: SoftFrameSource?
-                if lazyRetime || ownNative {
-                    do { sfs = try await SoftFrameSource.makeNative(url: url, retime: lazyRetime) }
+                var sfs: SoftFrameSource? = ownSource
+                if lazyRetime {
+                    do { sfs = try await SoftFrameSource.makeNative(url: url, retime: true) }
                     catch { trace("retime native 실패 (\((error as? NativeSampleTable.Bail)?.why ?? "\(error)")) → FFmpeg 보정") }
                 }
                 let ownAudio = sfs != nil
@@ -607,7 +623,11 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         let i = min(max(idx(at: t), 0), maxIdx)
         wanted = i
         soft.request(i, dir: 1, playing: true)
-        if i != displayedIdx { playStats.due(i, late: soft.frame(i, wait: false) == nil, skew: t - soft.time(of: i)) }
+        if i != displayedIdx {
+            let late = soft.frame(i, wait: false) == nil
+            playStats.due(i, late: late, skew: t - soft.time(of: i))
+            if late, PTrace.on { PTrace.log("play late \(i) shown=\(displayedIdx) \(soft.debugState(i))") }
+        }
         if i != displayedIdx, let pb = soft.frame(i, wait: false) {
             display.show(pb, tag: i); displayedIdx = i; displayedExact = true; ownMode = true      // 재생 중에는 원본으로 바꾸지 않는다
             updateShown(seconds: soft.time(of: i))
