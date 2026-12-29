@@ -162,6 +162,8 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     private var isPlaying: Bool { soft != nil && !native ? audio?.isPlaying == true : player.timeControlStatus != .paused }
     private var autoplay = UserDefaults.standard.object(forKey: "play.autoplay") as? Bool ?? true      // 열면 자동 재생 — 사용자가 먼저 조작하면 취소
     private var closed = false
+    /// 여는 작업: 닫으면 취소하고, 여는 도중 닫혔으면 뒤 단계(키프레임 훑기·네이티브 탐색·자동 재생)를 시작하지 않는다 (#33)
+    private var openTask: Task<Void, Never>?
 
     /// 준비가 되면 재생 시작. ffmpeg 경로는 앞부분(약 1초)이 디코딩될 때까지 기다린다.
     private func autoPlay() async {
@@ -178,7 +180,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     }
 
     /// 화면을 떠날 때: 대기 중인 자동 재생을 취소하고 소리를 멈춘다.
-    func close() { closed = true; playIntent = false; proxyMapTimer?.invalidate(); proxyMapTimer = nil; stillTimer?.invalidate(); scanTask?.cancel(); soft?.stopIndexing(); gestureTimer?.invalidate(); gestureTimer = nil; gestureResume = false; pausePlayback(); stopPlayTimer() }
+    func close() { closed = true; playIntent = false; proxyMapTimer?.invalidate(); proxyMapTimer = nil; stillTimer?.invalidate(); openTask?.cancel(); scanTask?.cancel(); soft?.stopIndexing(); PTrace.log("model close \(url.lastPathComponent) loading=\(loading) scanning=\(scanning)"); gestureTimer?.invalidate(); gestureTimer = nil; gestureResume = false; pausePlayback(); stopPlayTimer() }
     private func pausePlayback() { handoff += 1; player.pause(); audio?.pause(); clock.playing = false }
     private var poller: Timer?
     private var pollDeadline = Date.distantPast
@@ -210,7 +212,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                 if self.native, self.clock.playing, let soft = self.soft { soft.follow(self.idx(at: t.seconds)) }      // 미리 채우기가 재생 위치를 따라간다
             }
         }
-        Task {
+        openTask = Task {
             var useSoft = false
             var retimed = false          // 시간표 보정 파일 (B 프레임인데 pts == dts)
             var lazyRetime = false
@@ -258,6 +260,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             }
             if !slowOpen, let d = try? await asset.load(.duration).seconds, d.isFinite { duration = d }
             clock.duration = duration
+            if closed { trace("open: 여는 도중 닫힘 → 멈춤"); PTrace.log("model open abort closed"); return }
             if useSoft {
                 // AVFoundation 으론 불가 → ffmpeg 소프트웨어 디코딩 (소리·시계는 AVPlayer 가 담당)
                 // 소리는 영상과 동시에, 메인 스레드 밖에서 연다 (느린 저장소에서는 몇 초 걸린다)
@@ -283,6 +286,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                     sfs.onFrames = { [weak self] in DispatchQueue.main.async { self?.softTick() } }
                     // 나머지 색인은 뒤에서: 늘어날 때마다 키프레임 줄·탐색 바 길이를 갱신
                     sfs.onIndex = { [weak self] in DispatchQueue.main.async { self?.softIndexed() } }
+                    if closed { sfs.stopIndexing(); PTrace.log("model open abort closed (soft)"); return }
                     soft = sfs; startProxyMap(); startAutoSwipe()
                     softIndexed()
                     loading = false
@@ -298,13 +302,14 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                 }
             }
             loading = false
-            if skipped || undecodable || slowOpen { return }
+            if skipped || undecodable || slowOpen || closed { return }
             // 탐색용 네이티브 공급자는 뒤에서 (표 만들기 0.05~0.5초): 재생은 기다리지 않는다. 그 전까지는 AVPlayer 정확 탐색
             if Self.nativeScrub { Task { [weak self] in _ = await self?.startNative(retime: retimed) } }
             // 재생은 AVPlayer 가 하므로 키프레임을 기다리지 않는다. 색인은 뒤에서 모으며 조금씩 반영.
             scanning = true
-            scanTask = Task { [weak self, asset] in
-                let r = try? await Keyframes.times(of: asset) { times in
+            // 훑기는 플레이어와 따로 연 asset 으로: 같은 asset 을 쓰면 영상을 닫은 뒤 읽기가 끝나지 않고 멈춰 남았다 (#33)
+            scanTask = Task { [weak self, url] in
+                let r = try? await Keyframes.times(of: AVURLAsset(url: url)) { times in
                     await MainActor.run { self?.setKeyframes(times) }
                 }
                 guard let self, !Task.isCancelled else { return }
