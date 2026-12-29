@@ -166,6 +166,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     private var isPlaying: Bool { soft != nil && !native ? audio?.isPlaying == true : player.timeControlStatus != .paused }
     private var autoplay = UserDefaults.standard.object(forKey: "play.autoplay") as? Bool ?? true      // 열면 자동 재생 — 사용자가 먼저 조작하면 취소
     private var closed = false
+    static var ownPlayback: Bool { ProcessInfo.processInfo.environment["HIW_OWN_PLAYBACK"] == "1" }
     /// 여는 작업: 닫으면 취소하고, 여는 도중 닫혔으면 뒤 단계(키프레임 훑기·네이티브 탐색·자동 재생)를 시작하지 않는다 (#33)
     private var openTask: Task<Void, Never>?
 
@@ -220,6 +221,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             var useSoft = false
             var retimed = false          // 시간표 보정 파일 (B 프레임인데 pts == dts)
             var lazyRetime = false
+            var ownNative = false        // HIW_OWN_PLAYBACK
             var skipped = false          // 인덱스가 없어 분석을 건너뜀
             // AVFoundation 은 조각난 mp4 를 열 때 조각 색인을 끝까지 훑는다 (네트워크 저장소에서는 수십 초~수 분).
             // 1.5초 안에 못 열면 기다리지 않고 FFmpeg 경로로 (FFmpeg 도 느리면 색인 없이 빠르게 연다).
@@ -258,6 +260,11 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                         trace("retime: 구간마다 표시 순서 (네이티브)")
                     }
                 }
+                // 측정용 (HIW_OWN_PLAYBACK=1): AVFoundation 이 여는 H.264/HEVC/VP9 도 직접 그려 재생한다 (소리·시계는 AVPlayer)
+                if !useSoft, Self.ownPlayback, let fd = (try? await tr.load(.formatDescriptions))?.first,
+                   [kCMVideoCodecType_H264, kCMVideoCodecType_HEVC, kCMVideoCodecType_VP9].contains(CMFormatDescriptionGetMediaSubType(fd)) {
+                    useSoft = true; ownNative = true; trace("own playback (네이티브)")
+                }
             } else {
                 // AVFoundation 이 컨테이너 자체를 못 연다 (webm, mkv 등) → 전부 ffmpeg 로
                 useSoft = true; foreign = true; undecodable = true
@@ -270,8 +277,8 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                 // 소리는 영상과 동시에, 메인 스레드 밖에서 연다 (느린 저장소에서는 몇 초 걸린다)
                 let url = self.url
                 var sfs: SoftFrameSource?
-                if lazyRetime {
-                    do { sfs = try await SoftFrameSource.makeNative(url: url, retime: true) }
+                if lazyRetime || ownNative {
+                    do { sfs = try await SoftFrameSource.makeNative(url: url, retime: lazyRetime) }
                     catch { trace("retime native 실패 (\((error as? NativeSampleTable.Bail)?.why ?? "\(error)")) → FFmpeg 보정") }
                 }
                 let ownAudio = sfs != nil
@@ -600,12 +607,25 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         let i = min(max(idx(at: t), 0), maxIdx)
         wanted = i
         soft.request(i, dir: 1, playing: true)
+        if i != displayedIdx { playStats.due(i, late: soft.frame(i, wait: false) == nil, skew: t - soft.time(of: i)) }
         if i != displayedIdx, let pb = soft.frame(i, wait: false) {
             display.show(pb, tag: i); displayedIdx = i; displayedExact = true; ownMode = true      // 재생 중에는 원본으로 바꾸지 않는다
             updateShown(seconds: soft.time(of: i))
         }
         if standIn || refineTimer != nil { markStandIn() }
     }
+    /// 직접 그려 재생할 때의 통계 (시험·측정): 그려야 했던 프레임, 준비 안 돼 못 그린 것, 건너뛴 번호, 소리 시계와의 차
+    final class PlayStats {
+        private(set) var due = 0, late = 0, skipped = 0, maxSkew = 0.0, sumSkew = 0.0
+        private var last = -1
+        func due(_ i: Int, late l: Bool, skew: Double) {
+            due += 1; if l { late += 1 }
+            if last >= 0, i > last + 1 { skipped += i - last - 1 }
+            last = i; maxSkew = max(maxSkew, abs(skew)); sumSkew += abs(skew)
+        }
+        func reset() { due = 0; late = 0; skipped = 0; maxSkew = 0; sumSkew = 0; last = -1 }
+    }
+    let playStats = PlayStats()
     func thumb(at t: CMTime) async -> NSImage? {
         if let soft, !native { return await soft.thumbnail(at: t.seconds) }
         return await Keyframes.thumb(url: url, asset: asset, at: t)
