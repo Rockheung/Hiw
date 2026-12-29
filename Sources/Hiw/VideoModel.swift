@@ -25,13 +25,16 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     private var gestureObserver: NSObjectProtocol?
     private var resumeAfterDrag = false
     private var gestureResume = false
+    /// 재생하려는 뜻: 재생을 누른 순간 켜고, 직접 멈추거나 끝에 닿아 멈출 때만 끈다.
+    /// 실제 재생 상태(AVPlayer 가 옮기는 동안은 멈춤으로 보인다)로 판단하면 연달아 스와이프할 때 재생 중이었음을 잊는다
+    private var playIntent = false
     private var gestureTimer: Timer?
     static let gestureQuiet = 0.25          // 마지막 입력 후 이 시간 동안 입력이 없으면 제스처가 끝난 것으로 본다 (관성 스크롤 포함)
 
     /// 스와이프·핀치 같은 제스처 입력: 재생 중이었으면 멈추고, 입력이 잠시(디바운스) 끊기면 다시 재생한다.
     func gestureActivity() {
-        autoplay = false
-        if gestureTimer == nil { gestureResume = isPlaying }       // 제스처 시작 시점의 재생 여부
+        if gestureTimer == nil { gestureResume = playIntent || autoplay; PTrace.log("gesture start resume=\(gestureResume)") }       // 제스처 시작 시점의 재생 뜻 (자동 재생 대기 포함)
+        autoplay = false; playIntent = false
         if isPlaying { pausePlayback(); stopPlayTimer() }
         armGestureTimer()
     }
@@ -46,7 +49,8 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                 self.latency.gestureEnded()
                 self.endSwipeStrip()
                 self.clock.scrubbing = false; self.clock.scrubFactor = 1; self.clock.scrubFloor = 1
-                if self.gestureResume, !self.closed, !self.isPlaying { self.gestureResume = false; self.toggle() }
+                PTrace.log("gesture end resume=\(self.gestureResume)")
+                if self.gestureResume, !self.closed, !self.playIntent { self.gestureResume = false; self.toggle() }
                 self.gestureResume = false
             }
         }
@@ -174,7 +178,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     }
 
     /// 화면을 떠날 때: 대기 중인 자동 재생을 취소하고 소리를 멈춘다.
-    func close() { closed = true; proxyMapTimer?.invalidate(); proxyMapTimer = nil; stillTimer?.invalidate(); scanTask?.cancel(); soft?.stopIndexing(); gestureTimer?.invalidate(); gestureTimer = nil; gestureResume = false; pausePlayback(); stopPlayTimer() }
+    func close() { closed = true; playIntent = false; proxyMapTimer?.invalidate(); proxyMapTimer = nil; stillTimer?.invalidate(); scanTask?.cancel(); soft?.stopIndexing(); gestureTimer?.invalidate(); gestureTimer = nil; gestureResume = false; pausePlayback(); stopPlayTimer() }
     private func pausePlayback() { handoff += 1; player.pause(); audio?.pause(); clock.playing = false }
     private var poller: Timer?
     private var pollDeadline = Date.distantPast
@@ -375,7 +379,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     /// 재생이 끝에 닿았을 때: 반복이 켜져 있으면 처음부터 다시 재생, 아니면 끝에서 정지.
     private func didPlayToEnd() {
         if soft != nil, !native { return }      // 직접 그리는 재생: 끝·반복은 playTick 이 (AVPlayer 는 소리·시계뿐)
-        guard loop else { stopPlayTimer(); return }
+        guard loop else { stopPlayTimer(); playIntent = false; return }
         player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.loop else { return }
@@ -581,7 +585,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         if !audio.isPlaying { stopPlayTimer(); return }
         let t = audio.time
         if t >= soft.duration, soft.indexed {      // 끝: 반복이면 처음부터 (색인 중에는 길이가 아직 늘어나는 중)
-            if loop { audio.play(from: soft.time(of: 0)); displayedIdx = -1 } else { audio.pause(); stopPlayTimer(); clock.playing = false }
+            if loop { audio.play(from: soft.time(of: 0)); displayedIdx = -1 } else { audio.pause(); stopPlayTimer(); clock.playing = false; playIntent = false }
             return
         }
         let i = min(max(idx(at: t), 0), maxIdx)
@@ -600,6 +604,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
 
     func toggle() {
         autoplay = false
+        gestureResume = false      // 직접 누른 재생·멈춤이 제스처 뒤 되살리기보다 먼저
         if let soft, let audio {
             if !audio.isPlaying {
                 // 소리는 조작하지 않는 이 시점에만: 보이는 프레임 위치부터 재생 (끝이면 처음부터)
@@ -607,15 +612,16 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                 current = -1
                 audio.play(from: soft.time(of: i))
                 startPlayTimer()
-                clock.playing = true; trace("play soft frames=\(soft.frameCount)")
+                clock.playing = true; playIntent = true; trace("play soft frames=\(soft.frameCount)")
             } else {
                 let t = audio.time
-                audio.pause(); stopPlayTimer(); clock.playing = false
+                audio.pause(); stopPlayTimer(); clock.playing = false; playIntent = false
                 present(idx(at: t), dir: 0)
             }
             return
         }
-        if player.timeControlStatus == .paused {
+        if !playIntent {
+            playIntent = true
             poller?.invalidate(); poller = nil     // 남은 탐색 폴링이 재생 화면을 덮지 않게
             if native, let soft, ownMode, wanted >= 0 {
                 // 네이티브로 그리던 프레임에서 재생: AVPlayer 를 그 프레임으로 옮긴 뒤 넘긴다 (옮기는 동안은 그리던 프레임을 그대로)
@@ -636,7 +642,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             ownMode = false            // 재생 중에는 AVPlayerView
             player.play(); clock.playing = true; trace("play avf")
         } else {
-            player.pause(); clock.playing = false
+            player.pause(); clock.playing = false; playIntent = false
             displayedIdx = -1
             present(idx(at: player.currentTime().seconds), dir: 0)
         }
