@@ -180,7 +180,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     }
 
     /// 화면을 떠날 때: 대기 중인 자동 재생을 취소하고 소리를 멈춘다.
-    func close() { closed = true; playIntent = false; proxyMapTimer?.invalidate(); proxyMapTimer = nil; stillTimer?.invalidate(); openTask?.cancel(); scanTask?.cancel(); soft?.stopIndexing(); PTrace.log("model close \(url.lastPathComponent) loading=\(loading) scanning=\(scanning)"); gestureTimer?.invalidate(); gestureTimer = nil; gestureResume = false; pausePlayback(); stopPlayTimer() }
+    func close() { closed = true; playIntent = false; proxyMapTimer?.invalidate(); proxyMapTimer = nil; stillTimer?.invalidate(); openTask?.cancel(); scanTask?.cancel(); soft?.shutdown(); PTrace.log("model close \(url.lastPathComponent) loading=\(loading) scanning=\(scanning)"); gestureTimer?.invalidate(); gestureTimer = nil; gestureResume = false; pausePlayback(); stopPlayTimer() }
     private func pausePlayback() { handoff += 1; player.pause(); audio?.pause(); clock.playing = false }
     private var poller: Timer?
     private var pollDeadline = Date.distantPast
