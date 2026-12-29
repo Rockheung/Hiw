@@ -129,6 +129,13 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     private var duration = 0.0
     private var frameDur = 1.0 / 30
     var debugFrameDur: Double { frameDur }       // 시험용
+    /// 시험용: 소리(재생 시계)가 실제로 흐르는가, 그 위치 — AVPlayer 든 FFmpeg 소리든
+    var debugSoundPlaying: Bool { audio.map { $0.isPlaying } ?? (player.rate > 0) }
+    var debugPosition: Double { audio.map { $0.time } ?? player.currentTime().seconds }
+    /// 시험용: 재생을 AVPlayer 가 하는가 (아니면 소프트 경로: 직접 그리고 시계는 clock)
+    var debugAVPlayerPlays: Bool { soft == nil || native }
+    /// 시험용: 프레임의 실제 시각 (프레임 길이가 고르지 않은 파일에서 번호 × 길이는 틀린다)
+    func debugTime(of i: Int) -> Double { soft.map { $0.time(of: i) } ?? origin + Double(i) * frameDur }
     private var origin = 0.0
     private var tick: Int32 = 600
     private var lastFrame = -1
@@ -162,6 +169,10 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     private var isPlaying: Bool { soft != nil && !native ? audio?.isPlaying == true : player.timeControlStatus != .paused }
     private var autoplay = UserDefaults.standard.object(forKey: "play.autoplay") as? Bool ?? true      // 열면 자동 재생 — 사용자가 먼저 조작하면 취소
     private var closed = false
+    /// AVFoundation 이 여는 H.264/HEVC/VP9 도 재생까지 직접 그린다 (VideoToolbox 하드웨어 디코딩, 소리·시계는 AVPlayer).
+    /// 탐색과 재생이 같은 프레임 경로라 재생을 누를 때 AVPlayer 가 키프레임부터 다시 풀 일이 없다
+    /// (4K60 VP9 실측: 넘기기 0.9~3초 → 수십 ms. CPU 는 코어 12% → 약 100%: 하드웨어 우선, CPU 는 후순위). HIW_OWN_PLAYBACK=0 이면 예전처럼 AVPlayer 재생
+    static var ownPlayback: Bool { ProcessInfo.processInfo.environment["HIW_OWN_PLAYBACK"] != "0" }
     /// 여는 작업: 닫으면 취소하고, 여는 도중 닫혔으면 뒤 단계(키프레임 훑기·네이티브 탐색·자동 재생)를 시작하지 않는다 (#33)
     private var openTask: Task<Void, Never>?
 
@@ -216,6 +227,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             var useSoft = false
             var retimed = false          // 시간표 보정 파일 (B 프레임인데 pts == dts)
             var lazyRetime = false
+            var ownNative = false        // HIW_OWN_PLAYBACK
             var skipped = false          // 인덱스가 없어 분석을 건너뜀
             // AVFoundation 은 조각난 mp4 를 열 때 조각 색인을 끝까지 훑는다 (네트워크 저장소에서는 수십 초~수 분).
             // 1.5초 안에 못 열면 기다리지 않고 FFmpeg 경로로 (FFmpeg 도 느리면 색인 없이 빠르게 연다).
@@ -254,6 +266,11 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                         trace("retime: 구간마다 표시 순서 (네이티브)")
                     }
                 }
+                // AVFoundation 이 여는 H.264/HEVC/VP9 도 직접 그려 재생한다 (ownPlayback)
+                if !useSoft, Self.ownPlayback, let fd = (try? await tr.load(.formatDescriptions))?.first,
+                   [kCMVideoCodecType_H264, kCMVideoCodecType_HEVC, kCMVideoCodecType_VP9].contains(CMFormatDescriptionGetMediaSubType(fd)) {
+                    useSoft = true; ownNative = true; trace("own playback (네이티브)")
+                }
             } else {
                 // AVFoundation 이 컨테이너 자체를 못 연다 (webm, mkv 등) → 전부 ffmpeg 로
                 useSoft = true; foreign = true; undecodable = true
@@ -261,11 +278,21 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             if !slowOpen, let d = try? await asset.load(.duration).seconds, d.isFinite { duration = d }
             clock.duration = duration
             if closed { trace("open: 여는 도중 닫힘 → 멈춤"); PTrace.log("model open abort closed"); return }
+            // 직접 그리기를 못 만들면 (샘플 표·하드웨어 경로 불가) FFmpeg 가 아니라 AVPlayer 재생으로
+            var ownSource: SoftFrameSource?
+            if ownNative {
+                do { ownSource = try await SoftFrameSource.makeNative(url: url, retime: false) }
+                catch {
+                    useSoft = false; ownNative = false
+                    trace("own playback 못 만듦 (\((error as? NativeSampleTable.Bail)?.why ?? "\(error)")) → AVPlayer 재생")
+                    PTrace.log("own playback fail → avplayer")
+                }
+            }
             if useSoft {
                 // AVFoundation 으론 불가 → ffmpeg 소프트웨어 디코딩 (소리·시계는 AVPlayer 가 담당)
                 // 소리는 영상과 동시에, 메인 스레드 밖에서 연다 (느린 저장소에서는 몇 초 걸린다)
                 let url = self.url
-                var sfs: SoftFrameSource?
+                var sfs: SoftFrameSource? = ownSource
                 if lazyRetime {
                     do { sfs = try await SoftFrameSource.makeNative(url: url, retime: true) }
                     catch { trace("retime native 실패 (\((error as? NativeSampleTable.Bail)?.why ?? "\(error)")) → FFmpeg 보정") }
@@ -596,12 +623,29 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         let i = min(max(idx(at: t), 0), maxIdx)
         wanted = i
         soft.request(i, dir: 1, playing: true)
+        if i != displayedIdx {
+            let late = soft.frame(i, wait: false) == nil
+            playStats.due(i, late: late, skew: t - soft.time(of: i))
+            if late, PTrace.on { PTrace.log("play late \(i) shown=\(displayedIdx) \(soft.debugState(i))") }
+        }
         if i != displayedIdx, let pb = soft.frame(i, wait: false) {
             display.show(pb, tag: i); displayedIdx = i; displayedExact = true; ownMode = true      // 재생 중에는 원본으로 바꾸지 않는다
             updateShown(seconds: soft.time(of: i))
         }
         if standIn || refineTimer != nil { markStandIn() }
     }
+    /// 직접 그려 재생할 때의 통계 (시험·측정): 그려야 했던 프레임, 준비 안 돼 못 그린 것, 건너뛴 번호, 소리 시계와의 차
+    final class PlayStats {
+        private(set) var due = 0, late = 0, skipped = 0, maxSkew = 0.0, sumSkew = 0.0
+        private var last = -1
+        func due(_ i: Int, late l: Bool, skew: Double) {
+            due += 1; if l { late += 1 }
+            if last >= 0, i > last + 1 { skipped += i - last - 1 }
+            last = i; maxSkew = max(maxSkew, abs(skew)); sumSkew += abs(skew)
+        }
+        func reset() { due = 0; late = 0; skipped = 0; maxSkew = 0; sumSkew = 0; last = -1 }
+    }
+    let playStats = PlayStats()
     func thumb(at t: CMTime) async -> NSImage? {
         if let soft, !native { return await soft.thumbnail(at: t.seconds) }
         return await Keyframes.thumb(url: url, asset: asset, at: t)
@@ -611,7 +655,8 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         autoplay = false
         gestureResume = false      // 직접 누른 재생·멈춤이 제스처 뒤 되살리기보다 먼저
         if let soft, let audio {
-            if !audio.isPlaying {
+            // 실제 소리 상태가 아니라 재생하려는 뜻으로: 소리가 위치를 옮기는 동안은 멈춤으로 보여, 그 사이 누른 멈춤이 재생이 됐다 (#34)
+            if !playIntent {
                 // 소리는 조작하지 않는 이 시점에만: 보이는 프레임 위치부터 재생 (끝이면 처음부터)
                 let i = wanted >= soft.frameCount - 1 ? 0 : max(wanted, 0)
                 current = -1
@@ -637,6 +682,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                 let ticket = handoff
                 player.seek(to: t, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] done in
                     Task { @MainActor in
+                        self?.trace("play avf seek done=\(done) at=\(String(format: "%.3f", self?.player.currentTime().seconds ?? -1))")
                         guard let self, done, self.handoff == ticket, !self.closed else { return }
                         self.ownMode = false
                         self.player.play(); self.clock.playing = true
@@ -647,6 +693,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
             ownMode = false            // 재생 중에는 AVPlayerView
             player.play(); clock.playing = true; trace("play avf")
         } else {
+            handoff += 1           // 넘기는 중이면 옮기기가 끝나도 재생하지 않게 (#34)
             player.pause(); clock.playing = false; playIntent = false
             displayedIdx = -1
             present(idx(at: player.currentTime().seconds), dir: 0)
@@ -661,7 +708,8 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     }
     /// 클릭(첫 호출) 또는 끌기로 t 초 위치를 보여 준다. 끌기 시작 전에 재생 중이었으면 놓을 때 이어서 재생.
     func drag(to t: Double, first: Bool) {
-        if first { resumeAfterDrag = isPlaying; lastFrame = -1 }
+        // 실제 재생 상태가 아니라 재생하려는 뜻으로 (넘기는 중에는 멈춤으로 보인다). 뜻은 끄고 멈춘다: 놓을 때 toggle 이 '재생'이 되게 (#34)
+        if first { resumeAfterDrag = playIntent || autoplay; playIntent = false; lastFrame = -1; PTrace.log("drag start resume=\(resumeAfterDrag)") }
         autoplay = false
         activity += 1
         pausePlayback(); stopPlayTimer()
@@ -676,7 +724,9 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     func endDrag() {
         activity += 1
         lastFrame = -1
-        if resumeAfterDrag { resumeAfterDrag = false; toggle() }
+        PTrace.log("drag end resume=\(resumeAfterDrag)")
+        let resume = resumeAfterDrag; resumeAfterDrag = false
+        if resume, !closed, !playIntent { toggle() }
     }
 
     /// 스와이프 스크럽(QuickTime 규약): 손가락을 오른쪽으로 밀면 앞으로, 왼쪽이면 뒤로. Shift = 1/6 속도.

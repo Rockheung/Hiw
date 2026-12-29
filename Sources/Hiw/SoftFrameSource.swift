@@ -347,6 +347,13 @@ final class SoftFrameSource: @unchecked Sendable {
     }
 
     /// wait: false 면 프록시는 미리 풀어 둔 것만 꺼낸다 (화면 스레드에서 풀지 않는다. 풀리면 onFrames 로 다시 묻는다)
+    /// 추적용: 이 프레임이 든 구간의 상태
+    func debugState(_ idx: Int) -> String {
+        let k = gopIndex(forFrame: idx)
+        lock.lock(); defer { lock.unlock() }
+        guard let g = gops[k] else { return "gop=\(k) none cur=\(current)" }
+        return "gop=\(k) have=\(g.frames.count) waiting=\(g.waiting) engines=\(g.engines.count) paused=\(g.paused) bg=\(g.background) done=\(g.done) cancelled=\(g.cancelled) px=\(proxy?.has(idx) ?? false)"
+    }
     func frame(_ idx: Int, wait: Bool = true) -> CVPixelBuffer? {
         let k = gopIndex(forFrame: idx)
         lock.lock(); let pb = gops[k]?.frames[idx]; let px = proxy; lock.unlock()
@@ -588,7 +595,8 @@ final class SoftFrameSource: @unchecked Sendable {
 
     private func touch(_ k: Int, urgent: Bool = false, background: Bool = false, rank: Int = 0, tiers: Set<Int>? = nil, _ kf: [Double]) {
         // 프록시에 구간 전체가 있으면 디코딩하지 않는다 (frame() 이 프록시에서 꺼낸다)
-        if !background, gops[k] == nil, let proxy, kf.indices.contains(k), !openTail(k) {
+        // 재생 중에는 예외: 프록시에서 한 장씩 풀면 매번 늦고(4K 아닌 H.264 30fps 에서도 그려야 할 때의 8할이 늦음) 화질도 압축본이다 → 원본을 하드웨어로
+        if !background, !playingNow, gops[k] == nil, let proxy, kf.indices.contains(k), !openTail(k) {
             let (lo, hi) = range(k, kf)
             if proxy.tiers[proxy.tiers.count - 1].covers(lo, hi) { return }      // 맨 위 단계(화면 크기)로 다 있을 때만: 낮은 단계만 있으면 원본을 디코딩한다 (스와이프 대기 화질)
         }
