@@ -17,6 +17,18 @@ final class ArrangeTests: XCTestCase {
         return u
     }
 
+    /// 같은 경로의 파일이 바뀐 뒤 목록을 다시 훑으면 새 크기·날짜로 정렬한다 (#35)
+    func testMetaRefreshesOnRescan() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let f = dir.appendingPathComponent("a.mp4")
+        try Data(count: 10).write(to: f)
+        XCTAssertEqual(scan([dir]).first?.meta.size, 10)
+        try Data(count: 20).write(to: f)
+        XCTAssertEqual(scan([dir]).first?.meta.size, 20)
+    }
+
     func testSortFilterCustom() throws {
         try make("b10.mp4", bytes: 300, modified: 100)
         try make("b2.mov", bytes: 100, modified: 300)

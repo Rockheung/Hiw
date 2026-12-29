@@ -29,6 +29,7 @@ func scan(_ urls: [URL], deep: Bool = true) -> [MediaItem] {
             while let f = e?.nextObject() as? URL { add(f) }
         } else { add(u) }
     }
+    FileMeta.forget(out.map(\.url))
     return out.sorted { $0.url.path.localizedStandardCompare($1.url.path) == .orderedAscending }
 }
 

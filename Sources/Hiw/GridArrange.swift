@@ -35,6 +35,10 @@ struct FileMeta {
         lock.lock(); cache[url] = m; lock.unlock()
         return m
     }
+    /// 목록을 다시 훑을 때 그 파일들의 기억을 버린다: 같은 경로의 파일이 바뀌었으면 다음에 물을 때 새로 읽는다
+    static func forget(_ urls: [URL]) {
+        lock.lock(); for u in urls { cache[u] = nil }; lock.unlock()
+    }
     init(_ url: URL) {
         guard let v = try? url.resourceValues(forKeys: Self.keys) else { return }
         size = Int64(v.fileSize ?? 0)
