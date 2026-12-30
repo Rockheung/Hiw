@@ -10,6 +10,8 @@ The app's interface is currently in Korean.
 
 - **Browse**: a square-tile grid of a folder's videos and images. Hovering a tile enlarges it to the video's
   aspect ratio and plays it silently on loop. Each tile has a badge for format, codec, resolution class and bitrate.
+- **Move between folders**: subfolders appear before the files, and a `..` tile leads to the parent folder. Folder
+  navigation keeps the open video playing. A button in the top bar flattens the folder, showing the media of all its subfolders.
 - **Open anything Finder can**: Hiw registers for Finder's *Open With* for videos, images and folders. *Open Location*
   (⌘L) takes a path or a `smb://`, `afp://`, `nfs://`, `ftp://` or `webdav://` URI and mounts the share through NetFS
   without opening a Finder window. Opening a single file lists its folder, so the neighboring files are one step away.
@@ -43,6 +45,8 @@ The app's interface is currently in Korean.
 | 0 | Reset zoom |
 | S | Swap the player to the other side |
 | Esc | Close the player |
+| ⌘↑ / ⌘↓ | Parent folder / open the selected item |
+| ⌘[ / ⌘] | Back / forward |
 | ⌘O / ⌘L | Open… / Open location (URI)… |
 
 ## Install
