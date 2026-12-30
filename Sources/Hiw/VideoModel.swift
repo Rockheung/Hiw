@@ -438,7 +438,8 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     private func currentSeconds() -> Double {
         if let soft, ownMode, wanted >= 0 { return soft.time(of: wanted) }
         if ownMode, wanted >= 0 { return origin + (Double(wanted) + 0.5) * frameDur }
-        return player.currentTime().seconds
+        let t = player.currentTime().seconds
+        return t.isFinite ? t : 0                                   // 열리기 전 (항목 미준비) 은 .invalid → NaN
     }
 
     // MARK: 표시: 요청 → 시크 → 출력 폴링 → 방향 필터 → 직접 그리기
@@ -731,6 +732,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
 
     /// 스와이프 스크럽(QuickTime 규약): 손가락을 오른쪽으로 밀면 앞으로, 왼쪽이면 뒤로. Shift = 1/6 속도.
     func scrub(dx: CGFloat, shift: Bool, time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard duration > 0 else { PTrace.log("scrub ignored: not open (duration=\(duration))"); return }   // 아직 열리는 중: 시간 격자가 없다
         gestureActivity()
         if !swipeStrip { swipeStrip = true; swipeStripFaded = false }      // 스와이프 시작: 가운데 키프레임 줄 (아래쪽 판은 띄우지 않는다)
         pausePlayback()
