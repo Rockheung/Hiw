@@ -853,15 +853,21 @@ struct ImageDetail: View {
     }
 }
 
+/// AVPlayer 의 영상만 그린다. AVPlayerView 는 controlsStyle 이 .none 이어도 여는 동안·못 여는 파일에서 자체 표시를 그리므로 쓰지 않는다.
 struct PlayerLayer: NSViewRepresentable {
     let player: AVPlayer
     let fill: Bool
-    /// 마우스 이벤트를 가져가지 않는다 (확대 중 끌어서 이동·탭 등은 SwiftUI 가 받는다)
-    final class PassThrough: AVPlayerView { override func hitTest(_ point: NSPoint) -> NSView? { nil } }
-    func makeNSView(context: Context) -> AVPlayerView {
-        let v = PassThrough(); v.player = player; v.controlsStyle = .none; return v
+    final class Host: NSView {
+        override init(frame: NSRect) { super.init(frame: frame); wantsLayer = true }
+        required init?(coder: NSCoder) { fatalError() }
+        override func makeBackingLayer() -> CALayer { AVPlayerLayer() }      // 백킹 레이어라야 뷰 크기를 따라간다
+        /// 마우스 이벤트를 가져가지 않는다 (확대 중 끌어서 이동·탭 등은 SwiftUI 가 받는다)
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        var playerLayer: AVPlayerLayer? { layer as? AVPlayerLayer }
     }
-    func updateNSView(_ v: AVPlayerView, context: Context) { v.videoGravity = fill ? .resizeAspectFill : .resizeAspect }
+    func makeNSView(context: Context) -> Host { let v = Host(); v.playerLayer?.player = player; return v }
+    func updateNSView(_ v: Host, context: Context) { v.playerLayer?.videoGravity = fill ? .resizeAspectFill : .resizeAspect }
+    static func dismantleNSView(_ v: Host, coordinator: ()) { v.playerLayer?.player = nil }
 }
 
 

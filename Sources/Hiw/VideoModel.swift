@@ -117,7 +117,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         audio?.setVolume(volume, muted: muted)
     }
     @Published var loop = UserDefaults.standard.object(forKey: "play.loop") as? Bool ?? true      // 반복 재생 (끝에 닿으면 처음부터)
-    @Published var ownMode = false     // true: 직접 그린 프레임 표시, false: AVPlayerView (재생 중)
+    @Published var ownMode = false     // true: 직접 그린 프레임 표시, false: AVPlayer 레이어 (재생 중)
     @Published var activity = 0        // 탐색 조작 횟수 — 키프레임 줄을 잠깐 띄운다
     @Published var natural = CGSize(width: 16, height: 9)
     @Published var xf = CGAffineTransform.identity
@@ -691,7 +691,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
                 }
                 return
             }
-            ownMode = false            // 재생 중에는 AVPlayerView
+            ownMode = false            // 재생 중에는 AVPlayer 레이어
             player.play(); clock.playing = true; trace("play avf")
         } else {
             handoff += 1           // 넘기는 중이면 옮기기가 끝나도 재생하지 않게 (#34)
