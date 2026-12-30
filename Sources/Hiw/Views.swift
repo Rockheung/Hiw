@@ -13,20 +13,24 @@ struct MediaItem: Identifiable, Hashable {
     func hash(into h: inout Hasher) { h.combine(url) }
 }
 
-func scan(_ urls: [URL], deep: Bool = true) -> [MediaItem] {
+/// 확장자로 본 미디어 (아니면 nil)
+func mediaItem(_ u: URL) -> MediaItem? {
+    if videoExts.contains(u.pathExtension.lowercased()) { return .init(url: u, isVideo: true) }
+    guard let t = UTType(filenameExtension: u.pathExtension) else { return nil }
+    if t.conforms(to: .movie) || t.conforms(to: .video) { return .init(url: u, isVideo: true) }
+    return t.conforms(to: .image) ? .init(url: u, isVideo: false) : nil
+}
+
+/// cancelled 가 참이 되면 훑기를 그만둔다 (부른 쪽이 결과를 버린다)
+func scan(_ urls: [URL], deep: Bool = true, cancelled: () -> Bool = { false }) -> [MediaItem] {
     var out: [MediaItem] = []
-    func add(_ u: URL) {
-        if videoExts.contains(u.pathExtension.lowercased()) { out.append(.init(url: u, isVideo: true)); return }
-        guard let t = UTType(filenameExtension: u.pathExtension) else { return }
-        if t.conforms(to: .movie) || t.conforms(to: .video) { out.append(.init(url: u, isVideo: true)) }
-        else if t.conforms(to: .image) { out.append(.init(url: u, isVideo: false)) }
-    }
+    func add(_ u: URL) { if let m = mediaItem(u) { out.append(m) } }
     for u in urls {
         var isDir: ObjCBool = false
         FileManager.default.fileExists(atPath: u.path, isDirectory: &isDir)
         if isDir.boolValue {
-            let e = FileManager.default.enumerator(at: u, includingPropertiesForKeys: Array(FileMeta.keys), options: deep ? [.skipsHiddenFiles] : [.skipsHiddenFiles, .skipsSubdirectoryDescendants])
-            while let f = e?.nextObject() as? URL { add(f) }
+            let e = FileManager.default.enumerator(at: realFolder(u), includingPropertiesForKeys: Array(FileMeta.keys), options: deep ? [.skipsHiddenFiles] : [.skipsHiddenFiles, .skipsSubdirectoryDescendants])
+            while !cancelled(), let f = e?.nextObject() as? URL { add(f) }
         } else { add(u) }
     }
     FileMeta.forget(out.map(\.url))
@@ -61,20 +65,52 @@ struct ContentView: View {
     /// 보이는 목록 (필터·정렬 후). 그리드·이전/다음·방향키 모두 이 순서를 따른다.
     @State private var shown: [MediaItem] = []
     @State private var arrangeTask: Task<Void, Never>?
+    /// 보고 있는 폴더. nil: 고른 파일들이나 여러 폴더
+    @State private var folder: URL?
+    @State private var folders: [URL] = []
+    @State private var expanded = false        // 하위 폴더까지 펼쳐 보는 중
+    @State private var history = FolderHistory()
+    @State private var loadTask: Task<Void, Never>?
+    @State private var loading = false
+    @State private var loadingDeep = false
+    /// 그리드 칸 (.. · 폴더 · 보이는 미디어)과 그 칸들의 폴더. 정렬이 끝날 때 함께 바뀐다
+    @State private var entries: [GridEntry] = []
+    @State private var entriesFolder: URL?
+    @State private var scrollTarget: URL?       // 보이게 할 칸 (방향키로 고른 칸, 새 목록의 고른 폴더나 열린 파일)
+    @State private var scrollAnimated = false   // 방향키로 옮길 때만
+    @State private var pendingScroll = false
+    @State private var pendingSelect: String?  // 새 폴더가 그려지면 고를 폴더 이름
+    /// 이전/다음이 따르는 목록: 열린 파일이 있던 목록 (목록만 다른 폴더로 옮겨도 이어진다)
+    @State private var playList: [MediaItem] = []
     /// 필터·정렬은 메인 스레드 밖에서 (파일이 많으면 정렬과 크기·날짜 읽기가 무겁다). 마지막 요청만 반영한다.
     private func rearrange() {
         let (its, k, asc, f) = (items, sortKey, sortAscending, filter)
+        let (dir, dirs) = (folder, folders)
         let c = f.hiddenCodecs.isEmpty ? [:] : codecIndex.codecs
         arrangeTask?.cancel()
         arrangeTask = Task {
             let flag = CancelFlag(), s = Date()
             let r = await withTaskCancellationHandler {
-                await Task.detached(priority: .userInitiated) { arrange(its, key: k, ascending: asc, filter: f, codecs: c, cancelled: flag.get) }.value
+                await Task.detached(priority: .userInitiated) {
+                    (arrange(its, key: k, ascending: asc, filter: f, codecs: c, cancelled: flag.get), arrangeFolders(dirs, key: k, ascending: asc))
+                }.value
             } onCancel: { flag.set() }
             if Task.isCancelled { PTrace.log("arrange cancel after=\(Int(Date().timeIntervalSince(s) * 1000))ms") }
             else {
-                shown = r
-                PTrace.log("arrange items=\(its.count) shown=\(r.count) on=\(f.custom.filter(\.on).map(\.text)) first=\(r.prefix(5).map(\.url.lastPathComponent))")
+                let (media, sub) = r
+                shown = media
+                entries = (dir.flatMap(parentFolder).map { [.up($0)] } ?? []) + sub.map { .folder($0) } + media.map { .media($0) }
+                entriesFolder = dir
+                keepPlayList()
+                if pendingScroll {
+                    let u = pendingSelect.flatMap { n in sub.first { $0.lastPathComponent == n } }
+                    pendingScroll = false; pendingSelect = nil
+                    DispatchQueue.main.async {      // 새 그리드가 그려진 뒤에 해야 그 칸까지 스크롤된다
+                        if let u { selected = u }
+                        scrollTarget = u ?? opened.flatMap { o in media.contains(o) ? o.url : nil }
+                    }
+                }
+                PTrace.log("arrange items=\(its.count) folders=\(sub.count) shown=\(media.count) on=\(f.custom.filter(\.on).map(\.text)) first=\(media.prefix(5).map(\.url.lastPathComponent))")
             }
         }
     }
@@ -97,6 +133,7 @@ struct ContentView: View {
     }
     /// 지금 보고 있는 위치 (목록 맨 위에 표시)
     private var location: String? {
+        if let folder { return folder.path }
         if !lastLocation.isEmpty, items.isEmpty || items.allSatisfy({ $0.url.path.hasPrefix(lastLocation + "/") }) { return lastLocation }
         return commonFolder(items.map(\.url))
     }
@@ -105,7 +142,7 @@ struct ContentView: View {
         ZStack {
             Color.black
             if let m = opened {
-                PlayerPane(item: m, items: shown, fill: fill, underTrafficLights: r.minX < 1 && r.minY < 1, onNav: { opened = $0 })
+                PlayerPane(item: m, items: playList, fill: fill, underTrafficLights: r.minX < 1 && r.minY < 1, onNav: { opened = $0 })
             }
         }
         .frame(width: max(r.width, 0), height: max(r.height, 0))
@@ -118,6 +155,7 @@ struct ContentView: View {
         VStack(spacing: 0) {
             LocationBar(path: location, leadingInset: underLights ? 78 : 10,
                         picked: picked ? items.count : nil,
+                        expanded: folder == nil ? nil : expanded, loading: loading, onExpand: toggleExpanded,
                         onLoadAll: { if let l = location { loadAll(l) } },
                         onCollapse: opened != nil ? { collapseGrid(size) } : nil,
                         edge: gridEdge,
@@ -167,34 +205,47 @@ struct ContentView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 6)], spacing: 6) {
-                    ForEach(shown) { it in
-                        GridCell(item: it, hoverEnabled: opened == nil, hovered: $hovered)
-                            .overlay {
-                                if opened == it { Rectangle().stroke(Color.accentColor, lineWidth: 3).allowsHitTesting(false) }
-                                else if selected == it.url { Rectangle().stroke(Color.accentColor.opacity(0.6), style: StrokeStyle(lineWidth: 2, dash: [5, 3])).allowsHitTesting(false) }
-                            }
-                            .onTapGesture { selected = it.url; opened = it }
-                            .contextMenu { ItemContextMenu(item: it) }
-                            .id(it.id)
-                    }
+                    ForEach(entries) { cell($0) }
                 }.padding(6)
             }
+            .id(entriesFolder)      // 다른 폴더로 옮기면 맨 위부터
             .background(Color.black.opacity(hovered != nil ? 0.3 : 0))      // 칸 사이·바탕도 함께 어둡게
             .animation(.easeOut(duration: GridCell.zoomDuration), value: hovered)
             .onChange(of: opened) { _, o in if let o { proxy.scrollTo(o.id) } }
-            .onChange(of: selected) { _, s in if let s { withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(s) } } }
+            .onChange(of: scrollTarget) { _, t in
+                guard let t else { return }
+                withAnimation(scrollAnimated ? .easeOut(duration: 0.15) : nil) { proxy.scrollTo(t) }
+                scrollTarget = nil; scrollAnimated = false
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay {
-            if !items.isEmpty, shown.isEmpty {
+            if !items.isEmpty, shown.isEmpty, folders.isEmpty {
                 Text("조건에 맞는 항목 없음").foregroundStyle(.secondary).allowsHitTesting(false)
-            } else if items.isEmpty {
+            } else if folder != nil {
+                if items.isEmpty, folders.isEmpty { Text("미디어 없음").foregroundStyle(.secondary).allowsHitTesting(false) }
+            } else if items.isEmpty, !loading {
                 VStack(spacing: 12) {
                     Image(systemName: "photo.on.rectangle.angled").font(.system(size: 48))
                     Text("폴더/파일을 드롭하거나 ⌘O")
                 }.foregroundStyle(.secondary).allowsHitTesting(false)
             }
         }
+    }
+
+    @ViewBuilder private func cell(_ e: GridEntry) -> some View {
+        Group {
+            switch e {
+            case .up(let u): FolderCell(url: u, up: true, dimmed: hovered != nil)
+            case .folder(let u): FolderCell(url: u, up: false, dimmed: hovered != nil).contextMenu { ItemContextMenu(url: u, folder: true) }
+            case .media(let it): GridCell(item: it, hoverEnabled: opened == nil, hovered: $hovered).contextMenu { ItemContextMenu(url: it.url) }
+            }
+        }
+        .overlay {
+            if opened?.url == e.url { Rectangle().stroke(Color.accentColor, lineWidth: 3).allowsHitTesting(false) }
+            else if selected == e.url { Rectangle().stroke(Color.accentColor.opacity(0.6), style: StrokeStyle(lineWidth: 2, dash: [5, 3])).allowsHitTesting(false) }
+        }
+        .onTapGesture { selected = e.url; activate(e) }
     }
 
     // MARK: 목록 접기·펼치기
@@ -286,7 +337,7 @@ struct ContentView: View {
         .frame(minWidth: 800, minHeight: 400)
         .background(StartSize())
         .modifier(arrangeHooks)
-        .onChange(of: opened) { _, _ in hovered = nil }
+        .onChange(of: opened) { _, _ in hovered = nil; keepPlayList() }
         .onChange(of: filter.custom) { _, c in
             customFiltersJSON = (try? JSONEncoder().encode(c)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
         }
@@ -299,11 +350,8 @@ struct ContentView: View {
             PTrace.log("view \(viewID) appear pending=\(requests.pending.count) items=\(items.count)")
             if !requests.pending.isEmpty { openFiles(requests.pending); requests.pending = [] }
             // 열 것이 없으면 마지막으로 연 위치 (설정에서 끌 수 있음)
-            if items.isEmpty, restoreLast, !lastLocation.isEmpty, FileManager.default.fileExists(atPath: lastLocation) {
-                let u = URL(fileURLWithPath: lastLocation)
-                var dir: ObjCBool = false
-                FileManager.default.fileExists(atPath: u.path, isDirectory: &dir)
-                items = scan([u]); opened = nil; picked = false
+            if items.isEmpty, !loading, restoreLast, !lastLocation.isEmpty, FileManager.default.fileExists(atPath: lastLocation) {
+                go(URL(fileURLWithPath: lastLocation), then: .close)
             }
         }
         .onChange(of: requests.pending) { _, urls in
@@ -315,6 +363,10 @@ struct ContentView: View {
         .onCommand { c in
             switch c {
             case .open: open()
+            case .goUp: goUp()
+            case .goBack: goBack()
+            case .goForward: goForward()
+            case .openSelected: _ = openSelected()
             case .openURI: showURI = true
             case .closePlayer: opened = nil
             case .toggleFill: fill.toggle()
@@ -331,8 +383,8 @@ struct ContentView: View {
             case 5 where opened != nil: toggleGrid(windowSize)      // G: 목록 접기·펼치기
             case 6: fill.toggle()               // Z: 전체 보기 ↔ 가득 채우기
             // 목록만 보일 때: 방향키로 선택, Return·space 로 열기
-            case 123, 124, 125, 126 where opened == nil && !shown.isEmpty: moveSelection(code)
-            case 36, 49 where opened == nil: if let s = selected, let it = shown.first(where: { $0.url == s }) { opened = it } else { return false }
+            case 123, 124, 125, 126 where opened == nil && !entries.isEmpty: moveSelection(code)
+            case 36, 49 where opened == nil: return openSelected()
             default: return false
             }
             return true
@@ -345,7 +397,90 @@ struct ContentView: View {
         .alert("실패", isPresented: .constant(error != nil)) { Button("확인") { error = nil } } message: { Text(error ?? "") }
     }
 
-    /// 파일 하나: 그 폴더를 목록으로 보여 주고 그 파일을 연다 (이전/다음으로 이웃 파일 탐색). 여러 개·폴더: 그것들을 목록으로.
+    // MARK: 폴더 탐색
+    /// 목록을 바꾼 뒤 재생 영역: 그대로 / 닫기 / 첫 항목 열기 / 이 파일 열기
+    private enum Then { case keep, close, first, file(URL) }
+
+    /// 디스크를 메인 스레드 밖에서 읽고, 마지막 요청만 반영한다 (느린 저장소에서도 화면이 멈추지 않게)
+    private func load<T: Sendable>(deep: Bool = false, _ read: @escaping @Sendable (CancelFlag) throws -> T, apply: @escaping (T) -> Void) {
+        loadTask?.cancel(); loading = true; loadingDeep = deep
+        loadTask = Task {
+            let flag = CancelFlag()
+            let r = await withTaskCancellationHandler {
+                await Task.detached(priority: .userInitiated) { Result { try read(flag) } }.value
+            } onCancel: { flag.set() }
+            if Task.isCancelled { return }
+            loading = false; loadingDeep = false
+            switch r {
+            case .success(let v): apply(v)
+            case .failure(let e): error = "폴더를 열지 못했습니다: \(e.localizedDescription)"
+            }
+        }
+    }
+
+    /// 폴더로 이동. deep 이면 하위 폴더의 미디어까지 펼친다. next 는 뒤로·앞으로가 쓴다 (없으면 방문으로 기록)
+    private func go(_ to: URL, deep: Bool = false, next: FolderHistory? = nil, then: Then = .keep) {
+        let target = to.standardizedFileURL
+        PTrace.log("view \(viewID) go deep=\(deep)")
+        load(deep: deep) { flag in
+            deep ? FolderListing(items: scan([target], cancelled: flag.get)) : try FolderListing.read(target)
+        } apply: { l in
+            var h = next ?? history
+            if next == nil { h.visit(target, from: folder) }
+            history = h
+            if case .file = then { pendingSelect = nil } else { pendingSelect = folder.flatMap { childName(toward: $0, in: target) } }
+            selected = nil; hovered = nil
+            folder = target; folders = l.folders; expanded = deep; picked = false
+            lastLocation = target.path
+            setItems(l.items, then: then)
+        }
+    }
+
+    /// 고른 파일들이나 여러 폴더 (폴더는 하위까지)
+    private func openSet(_ urls: [URL], then: Then) {
+        load(deep: true) { flag in (scan(urls, cancelled: flag.get), !urls.contains(where: isFolder)) } apply: { found, onlyFiles in
+            guard !found.isEmpty else { return }
+            remember(urls)
+            selected = nil; hovered = nil
+            folder = nil; folders = []; expanded = false; picked = onlyFiles
+            setItems(found, then: then)
+        }
+    }
+
+    private func setItems(_ list: [MediaItem], then: Then) {
+        var list = list
+        switch then {
+        case .keep: break
+        case .close: opened = nil
+        case .first: opened = list.first ?? opened
+        case .file(let u): if !list.contains(where: { sameFile($0.url, u) }), let m = mediaItem(u) { list.append(m) }      // 숨김 파일 등
+        }
+        // 열린 파일은 같은 URL 로 둔다 (표기만 달라도 재생이 처음부터 다시 열린다)
+        if let o = opened, let i = list.firstIndex(where: { sameFile($0.url, o.url) }) { list[i] = o }
+        items = list; pendingScroll = true
+        rearrange()      // 미디어는 같고 폴더만 다를 수도 있다
+    }
+
+    private func keepPlayList() { if let o = opened, shown.contains(o) { playList = shown } }
+
+    private func goUp() { if let u = folder.flatMap(parentFolder) { go(u) } }
+    private func goBack() { var h = history; if let u = h.goBack(from: folder) { go(u, next: h) } }
+    private func goForward() { var h = history; if let u = h.goForward(from: folder) { go(u, next: h) } }
+    private func toggleExpanded() {
+        if loadingDeep { loadTask?.cancel(); loading = false; loadingDeep = false; return }      // 훑는 중에 다시 누르면 그만둔다
+        if let folder { go(folder, deep: !expanded) }
+    }
+    private func activate(_ e: GridEntry) {
+        switch e {
+        case .up(let u), .folder(let u): go(u)
+        case .media(let m): opened = m
+        }
+    }
+    private func openSelected() -> Bool {
+        guard let s = selected, let e = entries.first(where: { $0.url == s }) else { return false }
+        activate(e); return true
+    }
+
     /// 끌어다 놓은 항목으로 목록을 바꾼다. 파일만 놓았으면 '폴더의 파일 N개' 상태. play 면 첫 항목을 바로 연다 (영상 영역에 놓았을 때).
     private func dropped(_ providers: [NSItemProvider], play: Bool) -> Bool {
         Task {
@@ -354,36 +489,29 @@ struct ContentView: View {
                 if let d = try? await p.loadItem(forTypeIdentifier: "public.file-url") as? Data,
                    let u = URL(dataRepresentation: d, relativeTo: nil) { urls.append(u) }
             }
-            let found = scan(urls)
-            guard !found.isEmpty else { return }
-            remember(urls)
-            items = found
-            picked = !urls.contains { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
-            opened = play ? found.first : nil
+            show(urls, then: play ? .first : .close)
         }
         return true
     }
 
-    /// 폴더의 미디어 전체로 목록을 바꾼다 (하위 폴더 제외). 열려 있는 영상은 그대로 둔다.
-    private func loadAll(_ folder: String) {
-        let all = scan([URL(fileURLWithPath: folder)], deep: false)
-        guard !all.isEmpty else { return }
-        withAnimation(Self.spring) { items = all; picked = false }
-        if let o = opened { opened = all.first { $0.url.standardizedFileURL == o.url.standardizedFileURL } ?? o }
+    /// 폴더 하나면 그 폴더로, 아니면 고른 것들만
+    private func show(_ urls: [URL], then: Then) {
+        if urls.count == 1, isFolder(urls[0]) { remember(urls); go(urls[0], then: then) } else if !urls.isEmpty { openSet(urls, then: then) }
     }
 
+    /// 폴더의 미디어 전체로 목록을 바꾼다. 열려 있는 영상은 그대로 둔다.
+    private func loadAll(_ path: String) { go(URL(fileURLWithPath: path)) }
+
+    /// 파일 하나: 그 파일을 열고 그 폴더를 목록으로 보여 준다 (이전/다음으로 이웃 파일 탐색). 여러 개·폴더: 그것들을 목록으로.
     func openFiles(_ urls: [URL]) {
         PTrace.log("view \(viewID) openFiles \(urls.count)")
-        remember(urls); picked = false
-        var dir: ObjCBool = false
-        if urls.count == 1, FileManager.default.fileExists(atPath: urls[0].path, isDirectory: &dir), !dir.boolValue {
+        if urls.count == 1, !isFolder(urls[0]) {
             let file = urls[0].standardizedFileURL
-            let all = scan([file.deletingLastPathComponent()], deep: false)      // 같은 폴더만 (하위 폴더는 훑지 않음)
-            items = all.contains { $0.url.standardizedFileURL == file } ? all : scan([file])
-            opened = items.first { $0.url.standardizedFileURL == file }
-        } else {
-            items = scan(urls); opened = nil
-        }
+            remember(urls)
+            opened = FileManager.default.fileExists(atPath: file.path) ? mediaItem(file) : nil
+            playList = opened.map { [$0] } ?? []
+            go(file.deletingLastPathComponent(), then: opened == nil ? .keep : .file(file))
+        } else { show(urls, then: .close) }
     }
 
     /// 최근 항목에 남기고, 다음 시작 때 열 위치(폴더)를 기억한다
@@ -406,17 +534,17 @@ struct ContentView: View {
     /// 방향키로 선택 이동. 위·아래는 한 줄(열 수)만큼.
     private func moveSelection(_ key: UInt16) {
         let cols = max(1, Int((gridWidth - 12 + 6) / (160 + 6)))
-        let list = shown
+        let list = entries
         let i = selected.flatMap { s in list.firstIndex { $0.url == s } } ?? -1
         let step = key == 123 ? -1 : key == 124 ? 1 : key == 126 ? -cols : cols
         let n = i < 0 ? 0 : min(max(i + step, 0), list.count - 1)
-        selected = list[n].url
+        selected = list[n].url; scrollAnimated = true; scrollTarget = selected
     }
 
     func openURI() {
         let input = uri
         Task {
-            do { let u = try await URIResolver.resolve(input); remember([u]); items = scan([u]); opened = nil; picked = false }
+            do { let u = try await URIResolver.resolve(input); show([u], then: .close) }
             catch { self.error = error.localizedDescription }
         }
     }
@@ -425,8 +553,7 @@ struct ContentView: View {
         let p = NSOpenPanel()
         p.canChooseDirectories = true; p.canChooseFiles = true; p.allowsMultipleSelection = true
         if p.runModal() == .OK {
-            remember(p.urls); items = scan(p.urls); opened = nil
-            picked = !p.urls.contains { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+            show(p.urls, then: .close)
         }
     }
 }

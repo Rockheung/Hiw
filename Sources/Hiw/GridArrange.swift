@@ -280,18 +280,19 @@ struct SortButton: View {
 
 /// 칸 우클릭 메뉴
 struct ItemContextMenu: View {
-    let item: MediaItem
+    let url: URL
+    var folder = false
     var body: some View {
-        Button("Finder 에서 보기") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
-        Button("기본 앱으로 열기") { NSWorkspace.shared.open(item.url) }
+        Button("Finder 에서 보기") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+        if !folder { Button("기본 앱으로 열기") { NSWorkspace.shared.open(url) } }
         Divider()
         Button("경로 복사") {
             NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(item.url.path, forType: .string)
+            NSPasteboard.general.setString(url.path, forType: .string)
         }
         Button("이름 복사") {
             NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(item.url.lastPathComponent, forType: .string)
+            NSPasteboard.general.setString(url.lastPathComponent, forType: .string)
         }
     }
 }

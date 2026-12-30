@@ -4,6 +4,7 @@ import SwiftUI
 /// 단축키는 화면의 키 처리기가 먼저 받으므로, 메뉴는 기능을 찾고 단축키를 익히는 용도다.
 enum HiwCommand: String {
     case open, openURI, closePlayer
+    case goUp, goBack, goForward, openSelected
     case togglePlay, nextKeyframe, prevKeyframe, nextFrame, prevFrame, toggleLoop
     case rotateCW, rotateCCW, toggleFill, swapSide, resetZoom, toggleGrid
 }
@@ -51,6 +52,13 @@ struct HiwCommands: Commands {
             }
             Divider()
             Button("재생 영역 닫기") { send(.closePlayer) }.keyboardShortcut(.escape, modifiers: [])
+        }
+        CommandMenu("이동") {      // 단축키는 Finder 와 같다
+            Button("뒤로") { send(.goBack) }.keyboardShortcut("[")
+            Button("앞으로") { send(.goForward) }.keyboardShortcut("]")
+            Divider()
+            Button("상위 폴더") { send(.goUp) }.keyboardShortcut(.upArrow)
+            Button("선택한 항목 열기") { send(.openSelected) }.keyboardShortcut(.downArrow)
         }
         CommandMenu("재생") {
             Button("재생 / 일시정지") { send(.togglePlay) }.keyboardShortcut(.space, modifiers: [])
