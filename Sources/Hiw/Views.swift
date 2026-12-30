@@ -41,6 +41,10 @@ struct ContentView: View {
     @State private var uri = ""
     @State private var error: String?
     @ObservedObject private var requests = OpenRequests.shared
+    /// 추적용: 창(ContentView)마다 번호
+    @State private var viewID = ContentView.nextID()
+    private static var counter = 0
+    private static func nextID() -> Int { counter += 1; return counter }
     @State private var hovered: URL?      // 호버 중인 영상 칸 — 나머지를 어둡게
     @State private var selected: URL?     // 키보드로 고른 칸
     @State private var gridWidth: CGFloat = 800
@@ -292,6 +296,7 @@ struct ContentView: View {
             startAutoFilter()
             let args = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-") }.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
             if !args.isEmpty { openFiles(args) }
+            PTrace.log("view \(viewID) appear pending=\(requests.pending.count) items=\(items.count)")
             if !requests.pending.isEmpty { openFiles(requests.pending); requests.pending = [] }
             // 열 것이 없으면 마지막으로 연 위치 (설정에서 끌 수 있음)
             if items.isEmpty, restoreLast, !lastLocation.isEmpty, FileManager.default.fileExists(atPath: lastLocation) {
@@ -303,6 +308,7 @@ struct ContentView: View {
         }
         .onChange(of: requests.pending) { _, urls in
             guard !urls.isEmpty else { return }
+            PTrace.log("view \(viewID) pending=\(urls.count) opened=\(opened != nil)")
             openFiles(urls); requests.pending = []
         }
         .onDrop(of: [.fileURL], isTargeted: nil) { dropped($0, play: false) }
@@ -367,6 +373,7 @@ struct ContentView: View {
     }
 
     func openFiles(_ urls: [URL]) {
+        PTrace.log("view \(viewID) openFiles \(urls.count)")
         remember(urls); picked = false
         var dir: ObjCBool = false
         if urls.count == 1, FileManager.default.fileExists(atPath: urls[0].path, isDirectory: &dir), !dir.boolValue {
