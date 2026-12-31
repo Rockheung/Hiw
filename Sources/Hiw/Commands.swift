@@ -1,12 +1,13 @@
 import SwiftUI
 
 /// 메뉴에서 보내는 명령. 해당 화면(목록·재생 영역·영상)이 받아서 처리한다.
-/// 단축키는 화면의 키 처리기가 먼저 받으므로, 메뉴는 기능을 찾고 단축키를 익히는 용도다.
+/// 단축키는 Keymap 이 먼저 받으므로, 메뉴는 기능을 찾고 단축키를 익히는 용도다 (표기는 Keymap 과 맞춘다).
 enum HiwCommand: String {
     case open, openURI, closePlayer
     case goUp, goBack, goForward, openSelected
-    case togglePlay, nextKeyframe, prevKeyframe, nextFrame, prevFrame, toggleLoop
-    case rotateCW, rotateCCW, toggleFill, swapSide, resetZoom, toggleGrid
+    case togglePlay, skipForward, skipBack, nextKeyframe, prevKeyframe, nextFrame, prevFrame, goToStart, goToEnd, toggleLoop
+    case nextFile, prevFile, volumeUp, volumeDown, toggleMute
+    case rotateCW, rotateCCW, toggleFill, swapSide, resetZoom, toggleGrid, toggleFullScreen
 }
 
 extension Notification.Name { static let hiwCommand = Notification.Name("hiw.command") }
@@ -63,10 +64,25 @@ struct HiwCommands: Commands {
         CommandMenu("재생") {
             Button("재생 / 일시정지") { send(.togglePlay) }.keyboardShortcut(.space, modifiers: [])
             Divider()
-            Button("다음 키프레임") { send(.nextKeyframe) }.keyboardShortcut(.rightArrow, modifiers: [])
-            Button("이전 키프레임") { send(.prevKeyframe) }.keyboardShortcut(.leftArrow, modifiers: [])
-            Button("다음 프레임") { send(.nextFrame) }.keyboardShortcut("f", modifiers: [])
-            Button("이전 프레임") { send(.prevFrame) }.keyboardShortcut("f", modifiers: .shift)
+            Group {
+                Button("5초 앞으로") { send(.skipForward) }.keyboardShortcut(.rightArrow, modifiers: [])
+                Button("5초 뒤로") { send(.skipBack) }.keyboardShortcut(.leftArrow, modifiers: [])
+                Button("다음 키프레임") { send(.nextKeyframe) }.keyboardShortcut(.rightArrow, modifiers: .shift)
+                Button("이전 키프레임") { send(.prevKeyframe) }.keyboardShortcut(.leftArrow, modifiers: .shift)
+                Button("다음 프레임") { send(.nextFrame) }.keyboardShortcut(".", modifiers: [])
+                Button("이전 프레임") { send(.prevFrame) }.keyboardShortcut(",", modifiers: [])
+                Button("처음으로") { send(.goToStart) }.keyboardShortcut(.home, modifiers: [])
+                Button("끝으로") { send(.goToEnd) }.keyboardShortcut(.end, modifiers: [])
+            }
+            Divider()
+            Button("다음 파일") { send(.nextFile) }.keyboardShortcut(.rightArrow)
+            Button("이전 파일") { send(.prevFile) }.keyboardShortcut(.leftArrow)
+            Divider()
+            Group {
+                Button("음량 높이기") { send(.volumeUp) }.keyboardShortcut(.upArrow, modifiers: [])
+                Button("음량 낮추기") { send(.volumeDown) }.keyboardShortcut(.downArrow, modifiers: [])
+                Button("음소거") { send(.toggleMute) }.keyboardShortcut("m", modifiers: [])
+            }
             Divider()
             Button("반복 재생") { send(.toggleLoop) }.keyboardShortcut("l", modifiers: [])
         }

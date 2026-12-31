@@ -37,14 +37,21 @@ The app's interface is currently in Korean.
 | Key | Action |
 |---|---|
 | Space | Play / pause |
-| ← / → | Previous / next keyframe |
-| Shift-F / F | Previous / next frame |
+| ← / → | Back / forward 5 seconds (images: previous / next file) |
+| ⇧← / ⇧→ | Previous / next keyframe |
+| `,` / `.` or ⌥← / ⌥→ | Previous / next frame |
+| Home / End | Start / end of the video |
+| ⌘← / ⌘→ | Previous / next file |
+| ↑ / ↓ | Volume up / down (images: previous / next file) |
+| M | Mute |
 | L | Toggle loop |
+| F | Full screen |
 | R / Shift-R | Rotate clockwise / counter-clockwise |
 | Z | Fill / fit |
 | 0 | Reset zoom |
 | S | Swap the player to the other side |
-| Esc | Close the player |
+| G | Collapse / expand the grid |
+| Esc | Leave full screen, then close the player |
 | ⌘↑ / ⌘↓ | Parent folder / open the selected item |
 | ⌘[ / ⌘] | Back / forward |
 | ⌘O / ⌘L | Open… / Open location (URI)… |

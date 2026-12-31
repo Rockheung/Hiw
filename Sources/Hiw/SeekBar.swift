@@ -37,7 +37,7 @@ struct ControlBar: View {
             Text(timeText(clock.duration)).monospacedDigit().foregroundStyle(.secondary)
             Button { m.loop.toggle() } label: { Image(systemName: "repeat") }
                 .foregroundStyle(m.loop ? Color.accentColor : Color.secondary)
-                .help("반복 재생 (L)  ·  ←/→ 키프레임  F/⇧F 프레임  M 음소거  R 회전  Z 채우기  S 목록 반대쪽  G 목록 접기")
+                .help("반복 재생 (L)  ·  ←/→ 5초  ⇧←/⇧→ 키프레임  ,/. 프레임  ⌘←/⌘→ 파일  ↑/↓ 음량  M 음소거  F 전체 화면")
         }
         .buttonStyle(.plain).font(.caption)
     }
@@ -48,6 +48,7 @@ struct VolumeControl: View {
     @ObservedObject var m: VideoModel
     @State private var hover = false
     @State private var editing = false
+    @State private var keyed = false      // 키로 막 바꿈
 
     private var icon: String {
         if m.muted || m.volume <= 0 { return "speaker.slash.fill" }
@@ -57,7 +58,7 @@ struct VolumeControl: View {
         HStack(spacing: 6) {
             Button { m.muted.toggle() } label: { Image(systemName: icon).frame(width: 20, alignment: .leading) }
                 .help(m.muted ? "음소거 해제 (M)" : "음소거 (M)")
-            if hover || editing {
+            if hover || editing || keyed {
                 Slider(value: Binding(get: { Double(m.muted ? 0 : m.volume) },
                                       set: { m.volume = Float($0); if m.muted, $0 > 0 { m.muted = false } }),
                        in: 0...1) { e in editing = e }
@@ -68,6 +69,12 @@ struct VolumeControl: View {
         }
         .contentShape(Rectangle())
         .onHover { h in withAnimation(.easeOut(duration: 0.15)) { hover = h } }
+        .task(id: m.volumeKeys) {
+            guard m.volumeKeys > 0 else { return }
+            keyed = true
+            try? await Task.sleep(nanoseconds: 1_500_000_000)      // 아래쪽 판이 떠 있는 시간과 같다
+            if !Task.isCancelled { keyed = false }
+        }
     }
 }
 
