@@ -118,6 +118,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     }
     @Published var loop = UserDefaults.standard.object(forKey: "play.loop") as? Bool ?? true      // 반복 재생 (끝에 닿으면 처음부터)
     @Published var ownMode = false     // true: 직접 그린 프레임 표시, false: AVPlayer 레이어 (재생 중)
+    @Published var volumeKeys = 0      // 키로 음량을 바꾼 횟수 — 음량 막대를 잠깐 띄운다
     @Published var activity = 0        // 탐색 조작 횟수 — 키프레임 줄을 잠깐 띄운다
     @Published var natural = CGSize(width: 16, height: 9)
     @Published var xf = CGAffineTransform.identity
@@ -531,6 +532,33 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
         if current < 0, d < 0, i >= 0 { target = i }   // 키프레임 사이에 있을 때 '이전' = 바로 앞 키프레임
         seek(toKeyframe: min(max(target, 0), keyframes.count - 1))
     }
+    /// 키 한 번에 옮기는 시간·음량: IINA 기본값 (seek 5, add volume 5 — 음량은 100 기준)
+    static let skipSeconds = 5.0, volumeStep: Float = 0.05
+    private var skipTime: Double?          // 연달아 누르는 동안의 목표 시각 (플레이어가 아직 옮기는 중이면 현재 시각은 옛값)
+    /// 앞뒤로 건너뛰기. 재생 중이었으면 입력이 멎은 뒤 이어서 재생한다 (키를 누르고 있어도 매번 재생을 다시 시작하지 않게 스와이프와 같은 방식).
+    func skip(_ d: Double) {
+        guard duration > 0 else { return }
+        if gestureTimer == nil { skipTime = nil }
+        let end = max(duration - 0.001, 0)
+        let t = min(max((skipTime ?? currentSeconds()) + d, 0), end)
+        go(to: t, dir: d > 0 ? 1 : -1)
+        skipTime = t
+        if t >= end, !loop { gestureResume = false }      // 끝에 닿으면 재생이 끝난 것과 같다 (이어서 재생하면 처음부터 다시 돈다)
+    }
+    func goToStart() { guard duration > 0 else { return }; go(to: 0, dir: -1); skipTime = 0 }
+    /// 마지막 프레임에서 멈춘다
+    func goToEnd() { guard duration > 0 else { return }; go(to: max(duration - 0.001, 0), dir: 1); skipTime = duration; gestureResume = false }
+    private func go(to t: Double, dir d: Int) {
+        gestureActivity()
+        activity += 1
+        current = -1; lastFrame = -1
+        present(idx(at: t), dir: d)
+    }
+    func changeVolume(_ d: Float) {
+        volume = min(max(((volume + d) * 100).rounded() / 100, 0), 1)
+        if muted, d > 0 { muted = false }
+        volumeKeys += 1; activity += 1
+    }
     func step(_ n: Int) {
         autoplay = false
         activity += 1
@@ -734,6 +762,7 @@ func withTimeout<T: Sendable>(_ sec: Double, _ op: @escaping @Sendable () async 
     func scrub(dx: CGFloat, shift: Bool, time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard duration > 0 else { PTrace.log("scrub ignored: not open (duration=\(duration))"); return }   // 아직 열리는 중: 시간 격자가 없다
         gestureActivity()
+        skipTime = nil
         if !swipeStrip { swipeStrip = true; swipeStripFaded = false }      // 스와이프 시작: 가운데 키프레임 줄 (아래쪽 판은 띄우지 않는다)
         pausePlayback()
         if Date().timeIntervalSince(lastScrub) > 0.4 { scrubTime = currentSeconds(); scrubSpeed = 0; lastScrubEvent = 0 }

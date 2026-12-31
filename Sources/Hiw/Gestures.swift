@@ -12,8 +12,12 @@ struct KeyModifier: ViewModifier {
             .onAppear {
                 monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
                     // 실제로 화면에 붙어 편집 중인 입력칸일 때만 통과 (검색칸을 닫아도 필드 편집기가 응답자로 남으면 space 등이 먹히지 않던 문제)
-                    if let t = NSApp.keyWindow?.firstResponder as? NSTextView, t.isEditable, t.window != nil, t.superview != nil,
-                       !(t.delegate is NSView && ((t.delegate as! NSView).window == nil || (t.delegate as! NSView).isHiddenOrHasHiddenAncestor)) { return e }
+                    if let t = e.window?.firstResponder as? NSTextView, t.isEditable, t.window != nil, t.superview != nil,
+                       !(t.delegate is NSView && ((t.delegate as! NSView).window == nil || (t.delegate as! NSView).isHiddenOrHasHiddenAncestor)) {
+                        // 커서 이동 키는 글자 편집이 먼저: 그냥 통과시키면 메뉴의 같은 단축키(←, ⌘← 등)가 가로챈다
+                        if [115, 119, 123, 124, 125, 126].contains(e.keyCode) { t.interpretKeyEvents([e]); return nil }
+                        return e
+                    }
                     return box.f(e.keyCode, e.modifierFlags) ? nil : e
                 }
             }

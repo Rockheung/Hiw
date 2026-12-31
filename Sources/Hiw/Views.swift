@@ -371,17 +371,17 @@ struct ContentView: View {
             case .closePlayer: opened = nil
             case .toggleFill: fill.toggle()
             case .swapSide: withAnimation(Self.spring) { gridEdgeRaw = gridEdge.opposite.rawValue }
-            case .toggleGrid: toggleGrid(windowSize)
+            case .toggleGrid: if opened != nil { toggleGrid(windowSize) }
+            case .toggleFullScreen: NSApp.mainWindow?.toggleFullScreen(nil)
             default: break
             }
         }
         .onKey { code, mods in
-            guard mods.intersection([.command, .control, .option, .shift]).isEmpty else { return false }
+            let plain = mods.intersection([.command, .control, .option, .shift]).isEmpty
+            if code == 53, plain, let w = NSApp.mainWindow, w.styleMask.contains(.fullScreen) { w.toggleFullScreen(nil); return true }      // Esc: 전체 화면부터 해제
+            if let c = Keymap.command(code, mods, viewing: opened.map { $0.isVideo ? .video : .image } ?? .list) { send(c); return true }
+            guard plain else { return false }
             switch code {
-            case 53 where opened != nil: opened = nil      // Esc: 영상 영역 닫기 (목록 전체 화면)
-            case 1: withAnimation(Self.spring) { gridEdgeRaw = gridEdge.opposite.rawValue }      // S: 목록을 반대쪽으로
-            case 5 where opened != nil: toggleGrid(windowSize)      // G: 목록 접기·펼치기
-            case 6: fill.toggle()               // Z: 전체 보기 ↔ 가득 채우기
             // 목록만 보일 때: 방향키로 선택, Return·space 로 열기
             case 123, 124, 125, 126 where opened == nil && !entries.isEmpty: moveSelection(code)
             case 36, 49 where opened == nil: return openSelected()
@@ -912,13 +912,6 @@ struct PlayerPane: View {
             badge = await MediaInfo.badge(for: item.url)
         }
         .onChange(of: item) { _, _ in rotation = 0; zoom = ZoomState() }
-        .onKey { code, mods in
-            if code == 15, mods.intersection([.command, .control, .option]).isEmpty {   // R
-                rotate(mods.contains(.shift) ? -1 : 1); return true
-            }
-            guard !item.isVideo, code == 123 || code == 124 else { return false }
-            go(code == 124 ? 1 : -1); return true
-        }
         .onSwipe(enabled: !item.isVideo && over) { d in go(d) }
         .onMagnify(enabled: over) { m, phase, loc, w in pinch(m, phase: phase, at: loc, window: w) }
         // 핀치를 이어 가며 손가락을 옮기면 확대된 화면을 옮긴다 (확대돼 있을 때만). 트랙패드에서 움직인 비율만큼 영상 영역에서 움직인다.
@@ -929,17 +922,13 @@ struct PlayerPane: View {
             zoom.offset.height -= dy * v.bounds.height          // 트랙패드는 위가 +, 화면은 아래가 +
             zoom.clamp(area: v.bounds.size)
         }
-        .onKey { code, mods in
-            guard mods.isEmpty, code == 29 else { return false }        // 0: 확대 초기화
-            zoom = ZoomState(); return true
-        }
         .onCommand { c in
             switch c {
             case .rotateCW: rotate(1)
             case .rotateCCW: rotate(-1)
             case .resetZoom: zoom = ZoomState()
-            case .nextKeyframe where !item.isVideo: go(1)          // 이미지: 다음/이전 파일
-            case .prevKeyframe where !item.isVideo: go(-1)
+            case .nextFile: go(1)
+            case .prevFile: go(-1)
             default: break
             }
         }
@@ -1084,26 +1073,16 @@ struct VideoDetail: View {
         .overlay(alignment: .center) { if m.loading { ProgressView().controlSize(.small) } }
         .onChange(of: m.standInText, initial: true) { _, v in standIn = v }
         .onDisappear { m.close(); standIn = nil }
-        .onKey { code, mods in
-            guard mods.intersection([.command, .control, .option]).isEmpty else { return false }
-            let shift = mods.contains(.shift)
-            switch code {
-            case 3: m.step(shift ? -1 : 1)                       // F / ⇧F: 다음 / 이전 프레임
-            case 123, 124:                                       // ←/→: 키프레임 (⇧ 조합은 사용하지 않음)
-                if shift { return false }
-                m.jump(code == 124 ? 1 : -1)
-            case 126: m.jump(-1)
-            case 125: m.jump(1)
-            case 49: m.toggle()
-            case 37: m.loop.toggle()                             // L: 반복 재생
-            case 46: m.muted.toggle()                            // M: 음소거
-            default: return false
-            }
-            return true
-        }
         .onCommand { c in
             switch c {
             case .togglePlay: m.toggle()
+            case .skipForward: m.skip(VideoModel.skipSeconds)
+            case .skipBack: m.skip(-VideoModel.skipSeconds)
+            case .goToStart: m.goToStart()
+            case .goToEnd: m.goToEnd()
+            case .volumeUp: m.changeVolume(VideoModel.volumeStep)
+            case .volumeDown: m.changeVolume(-VideoModel.volumeStep)
+            case .toggleMute: m.muted.toggle()
             case .nextKeyframe: m.jump(1)
             case .prevKeyframe: m.jump(-1)
             case .nextFrame: m.step(1)
